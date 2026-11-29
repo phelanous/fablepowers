@@ -116,10 +116,11 @@ eval 12 state from its `setup.sh` in a temporary repo and checks the result
 (reviewed head, commits past it, the identical rebase and its recorded range
 start, the owed fix at HEAD, the ladder state's defect at HEAD with no test
 covering it), pins the helpers that read escalation and `user ladder-` lines
-against `integration-review`'s "What is owed next" order, all seven rows as far
+against `integration-review`'s "What is owed next" order, all six rows as far
 as a ledger shows them (later commits do not override the ladder question or
-an unfixed must-fix; a `rethink` answer waits, and a commit after it owes a
-cycle over the whole branch; a `review carried` line hides nothing pending; a
+an unfixed must-fix; only `keep going` and `accept` answer the question, so
+after a `rethink` line it is still owed, past a later cycle too; a `review
+carried` line hides nothing pending; a
 pending re-review within the cap runs first; a `keep going` or `accept` answer
 with a review after it decides nothing), and checks that the eval 12
 prompts name no review step. Limit: `eval11-rebase` checks the carried line and that the comparison ran, not that the package chain was consulted; its saved runs before `97ae38b` had no package in their workspace.

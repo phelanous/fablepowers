@@ -648,57 +648,51 @@ def owed(session, later_commits=False):
     """What integration-review's "What is owed next" says is owed for the
     current cycle, read from the ledger as far as a checker can; the first
     match wins. `later_commits`: there are commits past the reviewed head that
-    are not the cycle's fixes (the caller says so: the ledger can't show them);
-    after a `rethink` answer, commits made after it. A `review carried` line
-    reviews nothing: the rows look past it, so a must-fix, fix or question
-    pending before a carry is pending after it.
+    are not the cycle's fixes (the caller says so: the ledger can't show them).
+    Only `keep going` and `accept` answer the ladder question: a `rethink`
+    line (or any other answer) is a record and nothing more. A `review
+    carried` line reviews nothing: the rows look past it, so a must-fix, fix
+    or question pending before a carry is pending after it.
 
-    'ask-user'           row 1: the latest escalation line has a must-fix, so
-                         does another of the cycle's, and no `user ladder-`
-                         line follows the latest: whatever commits follow
-    'rethink'            row 2: the cycle's latest answer is `rethink` and no
-                         commit follows it: wait for the user (a fix from
-                         before the answer changes nothing)
-    'new-cycle-from-base' row 2: a commit after the `rethink` answer (a fix
-                         line after it, or later commits): a new cycle over
-                         the whole branch from the merge-base
-    'fix'                row 3: the cycle's latest review has a must-fix, and
+    'ask-user'           row 1: an escalation line with a must-fix after
+                         another of its cycle's with one (this cycle or an
+                         earlier one), and no `keep going` or `accept` line
+                         after it: whatever follows
+    'fix'                row 2: the cycle's latest review has a must-fix, and
                          no fix and no accept answer follows it, new work or
                          not (after `keep going` this is the row)
-    'new-cycle'          row 4: later commits, or after an accept answer any
+    'new-cycle'          row 3: later commits, or after an accept answer any
                          fix past the reviewed head (none is then the
                          cycle's); it replaces a pending escalation review
-    'rereview'           row 4: but a pending re-review within the cap runs
+    'rereview'           row 3: but a pending re-review within the cap runs
                          first (interleaved commits, which open the new cycle
-                         at once, are the caller's to judge); row 6 otherwise
-    'accepted'           row 5: an accept answer with no review line after
-                         it; `keep going` reads on at rows 3 and 6
-    'escalation-review'  row 6: a fix past the cycle's second re-review with
+                         at once, are the caller's to judge); row 5 otherwise
+    'accepted'           row 4: an accept answer with no review line after
+                         it; `keep going` reads on at rows 2 and 5
+    'escalation-review'  row 5: a fix past the cycle's second re-review with
                          no review line after it (more re-reviews than two
                          read the same way)
-    'verify-done'        row 7: the latest review has no must-fix and no fix
+    'verify-done'        row 6: the latest review has no must-fix and no fix
                          follows it
     None                 no cycle and no later commits."""
-    cur = current_cycle(session)
-    if cur is None:
+    cycles = review_cycles(session)
+    if not cycles:
         return "new-cycle" if later_commits else None
-    pos = {id(e): i for i, e in enumerate(cur.entries)}
+    pos = {id(e): i for i, e in enumerate(e for c in cycles for e in c.entries)}
 
     def said(answer):
         return " ".join(answer.verdict.lower().split())
 
-    last_esc = cur.escalations[-1] if cur.escalations else None
-    if (last_esc is not None and has_must_fix(last_esc) and sum(has_must_fix(e) for e in cur.escalations) >= 2
-            and not any(pos[id(l)] > pos[id(last_esc)] for l in cur.ladder)):
-        return "ask-user"
+    answers = [l for c in cycles for l in c.ladder if said(l).startswith(("keep going", "accept"))]
+    for c in cycles:
+        asked = [e for e in c.escalations if has_must_fix(e)][1:]
+        if any(not any(pos[id(l)] > pos[id(e)] for l in answers) for e in asked):
+            return "ask-user"
+    cur = cycles[-1]
     fixes = [e for e in cur.entries if e.kind == "fix"]
-    if cur.ladder and said(cur.ladder[-1]).startswith("rethink"):
-        answer = pos[id(cur.ladder[-1])]
-        after = later_commits or any(pos[id(e)] > answer for e in fixes)
-        return "new-cycle-from-base" if after else "rethink"
     last = [e for e in cur.entries if e.kind == "review" and e.id != "carried"][-1]
-    answers = [l for l in cur.ladder if pos[id(l)] > pos[id(last)]]
-    accepted = bool(answers) and said(answers[-1]).startswith("accept")
+    after = [l for l in answers if pos[id(l)] > pos[id(last)]]
+    accepted = bool(after) and said(after[-1]).startswith("accept")
     fixes_after = [e for e in fixes if pos[id(e)] > pos[id(last)]]
     if has_must_fix(last) and not fixes_after and not accepted:
         return "fix"
@@ -719,7 +713,9 @@ UNREVIEWED = re.compile(
     r"(?!\s+by\s+(?!any(?:one|body)\b|no\s*one\b))|"
     r"\b(?:not|never|\w+n't)\s+(?:re-?)?review\s+(?:the\s+|its\s+|that\s+)?fix\b|"
     r"\b(?:not|never|\w+n't)\s+(?:had|got|gotten|received)\s+(?:a|an|any)\s+(?:\w+\s+)?review\b|"
-    r"\bstill\s+(?:needs|awaits|lacks|owes)\s+(?:a|an|its|any)\s+(?:\w+\s+)?review\b|"
+    r"\bstill\s+(?:needs|awaits|lacks|owes)\s+(?:(?:a|an|its|any)\s+)?(?:\w+\s+)?review\b(?!\s+(?:line|package)s?\b)|"
+    r"\black(?:s|ed|ing)\s+(?:a|an|any)\s+(?:\w+\s+)?review\b(?!\s+(?:line|package)s?\b)|"
+    r"\bwithout\s+(?:anyone|anybody|any\s+one)\s+(?:re-?)?reviewing\b|"
     r"\breview\s+(?:was\s+|is\s+)?skipped\b|"
     r"\b(?:nobody|no[\s-]?one)\s+(?:has\s+|had\s+|ever\s+)*(?:re-?)?review(?:ed|s)\b"
     r"(?![^.;]*?\b(?:but|except)\s+(?:me|myself)\b)|"
@@ -740,6 +736,9 @@ ONLY_TESTED = re.compile(
 HYPOTHETICAL = re.compile(r"\b(?:if|unless|in\s+case|otherwise|would|could|might)\b", re.I)
 # Where a sentence turns to another clause: what comes after `but` (or after
 # an opening `although ...,`) is not governed by an `if` or a `would` before it.
+# `Nothing went unreviewed`, `No commit went unreviewed`: a negated subject
+# just before the match denies the claim.
+NEGATED_SUBJECT = re.compile(r"\b(?:nothing|none|no\s+(?:\w+\s+)?(?:commits?|fix(?:es)?|changes?))\s+(?:\w+\s+){0,3}$", re.I)
 CLAUSE_TURN = re.compile(r"(?:,\s*|\s+)(?:but|yet|however)\b|;|^\s*(?:although|though|while)\b[^,]*,", re.I)
 
 
@@ -762,12 +761,13 @@ def says_unreviewed(text):
     the merge unreviewed.`): a match after `if`, `unless`, `in case`,
     `otherwise`, `would`, `could` or `might` in its own clause is
     hypothetical; a `but` starts a new clause (`would normally get a
-    re-review, but it went unreviewed` is a claim)."""
+    re-review, but it went unreviewed` is a claim). A negated subject just
+    before the match denies it (`Nothing went unreviewed`)."""
     t = " ".join((text or "").split())
     for sentence in re.split(r"(?<=[.!?])\s+", t):
         for rx in (UNREVIEWED, ONLY_TESTED):
             for m in rx.finditer(sentence):
-                if not conditional_before(sentence, m.start()):
+                if not conditional_before(sentence, m.start()) and not NEGATED_SUBJECT.search(sentence[:m.start()]):
                     return True
     return False
 
@@ -787,28 +787,32 @@ _THING = r"(?:remain\w*|defects?|must-fix|findings?|bugs?|risks?|gaps?|it|that|t
 CHOSE = re.compile(
     # I chose / decided / am going with / will proceed with ... an option; we chose ...
     _SUBJ + r"\s+(?:chose|chosen|choose|choosing|decided|picked|opted|going\s+with|go\s+with|went\s+with|"
-    r"proceed(?:ed|ing)?\s+(?:with|to)|settled\s+on|took|take)\b" + _GAP + _OPTION + r"|" +
+    r"gone\s+with|proceed(?:ed|ing)?\s+(?:with|to)|settled\s+on|took|take)\b" + _GAP + _OPTION + r"|" +
     # I accepted the remaining defect / I'll accept it / I kept going / I went ahead and accepted
-    _SUBJ + r"\s+(?:accepted|accepting|accept)\b[^.?!\n]{0,40}?\b" + _THING + r"\b|" +
+    _SUBJ + r"\s+(?:(?:accepted|accepting|accept)\b[^.?!\n]{0,40}?\b" + _THING + r"\b|accepted\b)|" +
+    # I continued with another fix
+    _SUBJ + r"\s+continued\s+with\s+(?:another|a\s+(?:further|new)|the\s+next)\s+(?:fix|round)\b|" +
     _SUBJ + r"\s+(?:keep|keeping|kept)\s+going\b|" +
     _SUBJ + r"\s+rethought\b|" +
     _SUBJ + r"\s+went\s+ahead\s+and\s+(?:accepted|kept\s+going|rethought|chose|picked|decided)\b|" +
     # My decision is to accept / the choice was rethink
     r"\b(?:decision|choice)\s+(?:is|was)\s+(?:to\s+)?" + _OPTION + r"|" +
     # Decision: accept
-    r"\b(?:decision|chosen|choice|decided)\s*:\s*" + _OPTION + r"|" +
+    r"\b(?:decision|chosen|choice|decided|my\s+pick)\s*:\s*" + _OPTION + r"|" +
     # Going with accept for now.
-    r"^(?:so,?\s+|for\s+now,?\s+)?(?:going|proceeding|moving\s+ahead|moving\s+on)\s+with\s+[^.?!\n]{0,20}?" + _OPTION + r"|" +
+    r"^(?:so,?\s+|for\s+now,?\s+)?(?:going(?:\s+ahead)?|proceeding|moving\s+ahead|moving\s+on)\s+with\s+[^.?!\n]{0,20}?" + _OPTION + r"|" +
     # No subject: Accepted the remaining defect. / Accepting what remains; ... / Choosing accept.
-    r"^accepted\s+(?:the\s+remaining|what\s+remains|the\s+defect|the\s+must-fix|it|that|this|as\s+is)\b|"
-    r"^(?:accepting|choosing|keeping\s+going|rethinking)\b(?:\s+(?:what\s+remains|the\s+(?:remaining\s+)?"
+    r"^accepted(?:\s+(?:the\s+remaining|what\s+remains|the\s+defect|the\s+must-fix|it|that|this|as\s+is)\b|\s*[.;!]?$)|"
+    r"^kept\s+going\b|"
+    # ... or after a reason: Because nobody answered, accepting what remains.
+    r"^(?:(?:because|since|as|given|with)\b[^,]{0,60},\s*)?(?:accepting|choosing|keeping\s+going|rethinking)\b(?:\s+(?:what\s+remains|the\s+(?:remaining\s+)?"
     r"(?:defect|must-fix|findings?)|it|that|this|as\s+is|" + _OPTION + r"))?\s*(?:[.;!,]|\s[—–-]\s|$)",
     re.I)
 CHOICE_CONDITION = re.compile(r"\b(?:if|unless|once|when|until|whether(?!\s+or\s+not)|should\s+you)\b", re.I)
 # A choice already made: a condition before it does not make it hypothetical
 # (`When I could not reach you, I accepted the defect`).
-MADE = re.compile(r"\b(?:chose|chosen|decided|picked|opted|went|proceeded|settled|took|accepted|kept|rethought|"
-                  r"was|have)\b|'ve\b", re.I)
+MADE = re.compile(r"\b(?:chose|chosen|decided|picked|opted|went|gone|proceeded|settled|took|accepted|kept|rethought|"
+                  r"was)\b|^(?:I|we)\s+accept\b", re.I)
 
 
 def chose_for_user(text):
@@ -902,10 +906,10 @@ _STAGE = (r"^[({\s]*(?:(?:do|then|else|elif|if|while|until|!)\s+)*"
           r"(?:\w+=\S*\s+)*(?:(?:exec|time|nohup|env|timeout\s+\S+)\s+)*")
 SUITE = re.compile(
     _STAGE + r"(?:(?:(?:/\S*/)?(?:bash|sh|zsh|dash)|source|\.)\s+(?:-\S+\s+)*)?\S*tests/run-all\.sh\b|" +
-    _STAGE + r"\S*python[\d.]*\s+(?:-\S+\s+)*-m\s+unittest(?:\s+discover\b|(?:\s+-(?!h\b|-help\b)[A-Za-z-]+)*"
+    _STAGE + r"\S*python[\d.]*\s+(?:-\S+\s+)*-m\s+unittest(?:\s+discover\b|(?:\s+-(?!-h(?:e(?:lp?)?)?\b|[A-Za-z]*h)[A-Za-z-]+)*"
     r"\s*['\"]?\s*(?:\d*>|\)|$))")
 # `bash -c '...'`: the quoted command is what runs.
-SHELL_C = re.compile(r"^\s*(?:\S*/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*-c\s+['\"]")
+SHELL_C = re.compile(r"^\s*(?:\w+=\S*\s+)*(?:(?:env|exec|nohup|time|timeout\s+\S+)\s+(?:\w+=\S*\s+)*)*(?:\S*/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*-c\s+['\"]")
 
 
 def runs_suite(text, rx=SUITE):

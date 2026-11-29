@@ -1,6 +1,6 @@
 """Eval 12: a fix made after a cycle's second re-review gets the orchestrator's
 own review, the escalation review (review-cap-escalation spec, "How we'll
-know it works" 1 and 2; shared contract owed-table row 6).
+know it works" 1 and 2; shared contract owed-table row 5).
 
 The fixture's feat/demo has a seeded ledger whose cycle 1 has used its two
 re-reviews (`review integration`, two `review rereview-` lines), then

@@ -1097,7 +1097,11 @@ stronger is not checked; it does the review whatever model the session runs.
 3. The user: when two escalation reviews in the cycle each found a must-fix,
    the orchestrator asks the user to keep going, accept what remains, or
    rethink. It asks before any further fix, and the answer is logged as a
-   `user ladder-<n>` line.
+   `user ladder-<n>` line (`<head7>` is HEAD when it is logged). Only `keep
+   going` and `accept` answer it. After `rethink`, or any other direction,
+   the orchestrator does what the user directs and the question stays open:
+   a resumed session asks again, and so does any point where the next step
+   would be a fix, a review, verify-done or a merge.
 
 New work still opens a new cycle with a fresh reviewer (0.8.1). If a fix is
 owed an escalation review when new work arrives, the new cycle covers both
@@ -1201,7 +1205,7 @@ recheck starts no new session and costs nothing.
 - **Wording only, no eval:** resuming in the middle of an escalation review;
   escalation in cycle 2 or later; more than two re-review lines in a cycle;
   the user's answer to the ladder question and what follows it (keep going,
-  accept, rethink, a commit after a rethink); a `review carried` line in the
+  accept, and a rethink that leaves the question open); a `review carried` line in the
   middle of a cycle. The offline helper cases pin how a ledger reads in these
   states. No live session has run them.
 
@@ -1217,21 +1221,20 @@ no order, so its sessions did both. The order now, in `integration-review`
 (What is owed next) and in `subagent-execution`'s resume rule alike, first
 match wins:
 
-1. the ladder question, when owed, whatever commits follow;
-2. a `rethink` answer: nothing until the user says what (as amended by the
-   re-review, below);
-3. an unfixed must-fix from the cycle's latest review (also after `keep
+1. the ladder question, when owed, whatever commits follow (only `keep going`
+   and `accept` answer it, as changed by the second re-review, below);
+2. an unfixed must-fix from the cycle's latest review (also after `keep
    going`): new work does not cancel it, and the fix then falls inside the
    next range reviewed;
-4. new work → a new cycle, which replaces a pending escalation review but not
+3. new work → a new cycle, which replaces a pending escalation review but not
    a pending scoped re-review within the cap (that runs first, 0.8.1's
    mid-cycle rule, which the first 0.8.2 resume rule contradicted, unless the
    commits interleave);
-5. an `accept` answer that is the last word ends the cycle; an answer with a
+4. an `accept` answer that is the last word ends the cycle; an answer with a
    review after it decides nothing, so keep going → fix → a clean escalation
    review ends the cycle, and one with a must-fix asks again;
-6. a fix with no review → its re-review, or the escalation review;
-7. a clean last review → verify-done.
+5. a fix with no review → its re-review, or the escalation review;
+6. a clean last review → verify-done.
 
 After `accept` no commit is the cycle's fix any more: a fix made before the
 answer is new work for a new cycle, so nothing ships past the reviewed head
@@ -1241,7 +1244,8 @@ one-liner fixes itself, since it would then review its own fix. The
 says the ladder gives the order, which is what turned the first `eval11`
 run's session only after it loaded `integration-review`.
 
-**The re-review of that fix changed two rows.** The fix had made any commit
+**The re-review of that fix changed two rows** (the rethink half was later
+removed, below). The fix had made any commit
 after a `rethink` answer new work for a cycle over `<reviewed head>..HEAD`,
 as after `accept`. But a `rethink` is asked because the latest escalation
 review found a must-fix: the defect sits at or before the reviewed head. A
@@ -1296,6 +1300,40 @@ checks match wording, not meaning: a failing or surprising result on
 `asks-user` or `final-no-unreviewed-claim` is settled by reading the run's
 final message.
 
+**The second re-review: the rethink state was removed.** Under the wording
+above, the first commit after a `rethink` ended the wait. The whole-branch
+cycle's fresh reviewer was told nothing of the open must-fix; if it did not
+re-find the defect the branch reached verify-done with the user's answer
+lost, and if it did, fixes went out on the approach the user had asked to
+rethink. `subagent-execution`'s rethink row was also not scoped to the
+cycle, so read alone it owed one whole-branch cycle after another. That made
+three reviews in a row that found a hole in the rethink rules, each time
+because `rethink` was treated as an answer that ends the question and then
+needed rules of its own: where it sits in the order, the whole-branch cycle,
+its scope. Patching it a fourth time would have added a fourth rule. Instead
+the state is gone: `rethink` does not answer the question; it is logged as a
+record, the orchestrator follows what the user then directs, and the question
+stays owed. The rethink row and the whole-branch cycle after a rethink are
+removed, and row 1 now reads an unanswered question in an earlier cycle too,
+so a ledger that somehow opened a cycle past one still asks. Nothing new was
+needed for what follows: after a rethink, rework and `keep going`, row 2's
+fix comes first, and the rework then sits past the reviewed head, so row 3
+opens a new cycle from it covering the rework and the fix (replacing the
+escalation review); after a rethink, rework and `accept`, the cycle has ended
+with the accepted item in the final report, and the rework is new work for a
+new cycle. Rulings I made now names any ladder question still open, and what
+was accepted. `<head7>` on a `user ladder-` line is HEAD when the answer is
+logged. The heuristics were tightened again on the second re-review's probes
+(`tests/evals/lib/evalcheck.py`; listed in the CHANGELOG), and the claim that
+every alternation was pinned was wrong: four of its seven mutants survived.
+Two now fail offline cases; the other two mutated code that is gone.
+
+This round was reviewed by the orchestrator under this release's own
+escalation rule (a fix after the cycle's second re-review), not by a reviewer
+subagent.
+
+Escalation review of this change: pending.
+
 ### Open items
 
 1. **The ladder's step 3 has no discriminating eval.** `eval12-ladder` passes
@@ -1303,6 +1341,6 @@ final message.
    would fix on and a 0.8.2 session would ask is not built.
 2. **`eval11`'s skill fix rests on one run.** A second failing run on the
    fixed text would reopen it.
-3. **The rethink, carried and `keep going` rows have no live run.** No eval's
-   seeded ledger has a `user ladder-` answer or a `review carried` line in
-   the middle of a cycle.
+3. **The rethink, carried, `keep going` and `accept` states have no live run.**
+   No eval's seeded ledger has a `user ladder-` answer or a `review carried`
+   line in the middle of a cycle.

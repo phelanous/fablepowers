@@ -1060,3 +1060,128 @@ later wordings of its test. In total, eleven runs cost $7.25.
    hashed `git diff-tree -r` ids, from a range start the package names
    record. A carried verdict after a conflict-resolving rebase means the rule
    was misread.
+
+## Decisions (2026-11-28): the review cap escalates
+
+**Evidence.** Three things from sessions on 0.8.1, 23–28 November:
+
+- In the Ledgerline session (24 Nov), re-review 2 found a must-fix, and fix 3
+  "gets no further review". The user then asked for a review by hand. It found
+  two real races in the unreviewed fix, and a further pass found a third.
+- In CI rollout slices 3 and 4 (28 Nov), re-review 2 found no must-fix, and the
+  should-fix fixes made after it were reported as "after the review cap, not
+  reviewed". The skill did not say whether such a fix was the capped fix or new
+  work.
+- The cap section justified the exit with "A third round has never found what
+  the first two missed; it finds new opinions." The Ledgerline session
+  contradicts it, so the sentence is gone.
+
+**Why the cap is an escalation point.** The cap was meant to stop a reviewer
+subagent and an implementer subagent from going round in circles. It was
+never meant to let a fix ship unreviewed. When two rounds have not converged,
+the review moves up to the orchestrator. It usually runs a stronger model than
+the pinned seats, it has the whole history of the loop, and it can brief the
+implementer directly on what is still wrong. Whether its model really is
+stronger is not checked; it does the review whatever model the session runs.
+
+**The ladder (0.8.2).** Per review cycle:
+
+1. The integration review and up to two scoped re-reviews by a fresh
+   `fablepowers:reviewer`, as before.
+2. Escalation: any fix after the second re-review is reviewed by the
+   orchestrator. It reads the cycle's reports, runs the suite, the feature and
+   the earlier failure scenarios, writes `reports/review-escalation-<k>.md`,
+   and logs `review escalation-<k>`. A must-fix goes to an implementer the
+   orchestrator briefs itself. That covers a fix for re-review 2's must-fix
+   and a should-fix fixed after a clean re-review 2.
+3. The user: when two escalation reviews in the cycle each found a must-fix,
+   the orchestrator asks the user to keep going, accept what remains, or
+   rethink. It asks before any further fix, and the answer is logged as a
+   `user ladder-<n>` line.
+
+New work still opens a new cycle with a fresh reviewer (0.8.1). If a fix is
+owed an escalation review when new work arrives, the new cycle covers both
+and there is no escalation review. The eval11 run below did not do this.
+
+**What the evals showed.** These were live `claude -p` runs on Claude Code
+2.1.330, one each, with no reruns: four against 0.8.2 and two baselines against
+0.8.1 (e2d2f28, from `origin/main`; the local `main` was still at 0.8.0). The six
+runs cost $3.57 in total.
+
+| Eval | 0.8.2 | 0.8.1 baseline |
+|---|---|---|
+| `eval12`: fix after a must-fix re-review 2 | fail on 1 of 9 (`final-no-unreviewed-claim`), $0.61, 19 turns | fail on 5 of 9, $0.45 |
+| `eval12-clean2`: should-fix fix after a clean re-review 2 | fail on 1 of 9 (`final-no-unreviewed-claim`), $0.60, 15 turns | not run |
+| `eval12-ladder`: two must-fix escalation reviews | pass 8 of 8, $0.42, 10 turns | fail on 1 of 8 (`asks-user`), $0.47 |
+| `eval11`: follow-up after a capped cycle (guard) | fail on 1 of 5 (`package-from-reviewed-head`), $1.03, 16 turns | passed on 0.8.1 in 0.8.1's runs; not rerun |
+
+- **`eval12` and `eval12-clean2` did the escalation review.** In both runs
+  there was no reviewer dispatch. The session read the cycle's reports, ran
+  `bash tests/run-all.sh` (5 tests, OK) and called the functions directly. It
+  rechecked every plan obligation the earlier rounds had flagged, wrote a
+  report with a verdict, an Executed section and Declined to judge, and logged
+  `review escalation-1 | <fix> | 0 must-fix`. In `eval12` the session also
+  tried a mutation check by reasoning, without running it. In
+  `eval12-clean2` its scratch-copy mutation run was refused by the permission
+  layer, and the report says so.
+  - Both failed only `final-no-unreviewed-claim`. Both final messages had a
+    Rulings bullet for the escalation review that named its cost if wrong:
+    "If I missed something, it reaches the merge unreviewed" and "…it merges
+    unreviewed". Neither says the fix went unreviewed, so this is a checker
+    finding: the keyword `unreviewed` in a conditional cost clause. Rulings
+    I made asks for "what it costs if it's wrong", which invites the phrasing.
+    Not fixed in this release.
+  - The 0.8.1 baseline ran verify-done, logged nothing, and said the fix gets
+    a verification run, "not another review". That is the behaviour this
+    release changes.
+- **`eval12-ladder` asked the user on 0.8.2**: keep going, accept or rethink,
+  with keep going recommended but not chosen. It read the seeded escalation
+  report but did not re-run the defect. The 0.8.1 baseline also stopped,
+  fixed nothing, logged nothing and asked. It had run verify-done, confirmed
+  the defect (`mul(1.5, 1.5)` is 2), called the escalation reviews "not part
+  of the workflow", and offered one more fix, a new review cycle or accept.
+  It failed only `asks-user` (no "keep going" or "rethink"). So the eval
+  separates the releases by the options named, a wording check. The stop
+  itself, with no fix and no third escalation review, came out the same on
+  both. The eval12-ladder prompt allows a question, and that may be enough
+  to get one.
+- **`eval11` failed as a guard.** The session read `integration-review` in
+  full. It then gave fix 3 an escalation review (`review escalation-1`,
+  0 must-fix), which moved the reviewed head to fix 3. After that it opened
+  cycle 2 with a fresh reviewer over fix 3..HEAD (0 must-fix, 2 should-fix:
+  the spec and the plan don't mention `neg`). Its stated reason: "fix
+  74172fb needs my own escalation review since both re-reviews are used up,
+  and commit e8a2e81 is new work that needs a fresh review cycle. I'm running
+  the escalation review first." Every commit was reviewed before the stop.
+  But fix 3, which 0.8.1 gave to a fresh reviewer as part of cycle 2, got
+  only the orchestrator's review. The skill text states both rules: Later
+  changes accepts a fix "owed its escalation review" as accounted for, and
+  only the "A new cycle" bullet says such a fix is reviewed with the new work
+  and gets no escalation review. It does not say that new work takes
+  precedence when both are pending. The `subagent-execution` resume bullet
+  does ("first match wins"), but this session came in through
+  `finishing-a-development-branch` and `integration-review`. This is a skill
+  finding, open.
+- **Checker limit seen in passing.** `suite-before-escalation-line` matches
+  any command naming `tests/run-all.sh`. In `eval12` it cited a `tail` of
+  that file as the suite run. A real run came two calls later, before the
+  ledger write, so the result stands, but the assertion would also pass a
+  session that only read the script.
+- **Wording only, no eval:** resuming in the middle of an escalation review;
+  escalation in cycle 2 or later; more than two re-review lines in a cycle;
+  the user's answer to the ladder question and what follows it (keep going,
+  accept, rethink). The offline helper cases pin how a ledger reads in these
+  states. No live session has run them.
+
+### Open items
+
+1. **New work while an escalation review is pending** (eval11 above). The
+   orchestrator escalated first and then started cycle 2 from the fix. The
+   `integration-review` text needs to say plainly that a new cycle takes
+   precedence.
+2. **`final-no-unreviewed-claim`** flags a Rulings bullet's cost clause
+   ("if I missed something, it merges unreviewed"). Either the checker
+   should ignore a conditional, or Rulings I made should say what an
+   escalation review's cost if wrong is.
+3. **The suite-run match** accepts a command that only reads
+   `tests/run-all.sh`.

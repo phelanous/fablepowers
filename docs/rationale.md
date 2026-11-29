@@ -1332,7 +1332,7 @@ This round was reviewed by the orchestrator under this release's own
 escalation rule (a fix after the cycle's second re-review), not by a reviewer
 subagent.
 
-Escalation review of this change: pending.
+Escalation review of this change: done by the orchestrator, 0 must-fix. It ran the full offline suite, walked its own ledger states through both skills and `owed()` (all agree), and ran `eval12-ladder` live once more on this wording: pass, 8 of 8, $0.42, 11 turns (twelve live runs, $7.68 in all).
 
 ### Open items
 

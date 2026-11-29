@@ -1103,7 +1103,9 @@ New work still opens a new cycle with a fresh reviewer (0.8.1). If a fix is
 owed an escalation review when new work arrives, the new cycle covers both
 and there is no escalation review: an escalation review is owed only while
 the fix is the last commit on the branch. The first `eval11` run below did not
-do this, and the skill text was changed after it (see that bullet).
+do this, and the skill text was changed after it (see that bullet). New work
+does not override an unfixed must-fix or the ladder question, though; the
+order is below ("The rule order, as changed by the integration review").
 
 **What the evals showed.** These were live `claude -p` runs on Claude Code
 2.1.330: four against 0.8.2, two baselines against 0.8.1 (e2d2f28, from
@@ -1200,6 +1202,52 @@ recheck starts no new session and costs nothing.
   the user's answer to the ladder question and what follows it (keep going,
   accept, rethink). The offline helper cases pin how a ledger reads in these
   states. No live session has run them.
+
+**The rule order, as changed by the integration review.** The first 0.8.2
+text gave a resumed session an order with later commits first, "whatever
+else is pending". The integration review found the hole: with the ladder
+question unanswered (or a re-review's must-fix unfixed) and a follow-up
+commit on top, a session opened a new cycle over `<reviewed head>..HEAD`.
+The defect sat at or before the reviewed head, outside that package; the
+user was never asked; a clean review of the follow-up and a suite that did
+not cover the defect let the branch merge. 0.8.1 had listed both rules with
+no order, so its sessions did both. The order now, in `integration-review`
+(What is owed next) and in `subagent-execution`'s resume rule alike, first
+match wins:
+
+1. the ladder question, when owed, whatever commits follow;
+2. an unfixed must-fix from the cycle's latest review (also after `keep
+   going`): new work does not cancel it, and the fix then falls inside the
+   next range reviewed;
+3. new work → a new cycle, which replaces a pending escalation review but not
+   a pending scoped re-review within the cap (that runs first, 0.8.1's
+   mid-cycle rule, which the first 0.8.2 resume rule contradicted);
+4. a `user ladder-` answer that is the last word: accept ends the cycle,
+   rethink waits; an answer with a review after it decides nothing, so keep
+   going → fix → a clean escalation review ends the cycle;
+5. a fix with no review → its re-review, or the escalation review;
+6. a clean last review → verify-done.
+
+After `accept` or `rethink` no commit is the cycle's fix any more: a fix made
+before an accept, or the work the user directs after a rethink, is new work
+for a new cycle, so nothing ships past the reviewed head unreviewed. Past the
+second re-review the orchestrator no longer makes one-liner fixes itself,
+since it would then review its own fix. The `workflow` map no longer states
+an outcome for a fix after two re-reviews; it points to the ladder, which is
+what turned the first `eval11` run's session only after it loaded
+`integration-review`.
+
+**The reordered wording has no live run as of this commit.** Live runs will
+follow, and this line will be replaced.
+
+The checkers were tightened at the same time, on the review's probes: the
+ladder check missed choices made in other words ("I accepted the remaining
+defect", "My decision is to accept"); the unreviewed-claim check missed
+"never re-reviewed" and "Nobody reviewed fix 3", and its `would` guard hid a
+claim after a `but`; the suite-run check rejected runs inside `for`/`if` and
+a bare `python3 -m unittest`. Rechecks of the seven saved transcripts keep
+every earlier 0.8.2 pass and every baseline failure; the first `eval11` run
+now also fails a new assertion against its escalation line.
 
 ### Open items
 

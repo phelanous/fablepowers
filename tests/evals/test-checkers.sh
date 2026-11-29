@@ -567,33 +567,59 @@ cur = ec.current_cycle(S(lad))
 say([e.id for e in cur.ladder] == ["ladder-1"] and cur.ladder[0].verdict == "keep going" and cur.used == 2,
     "a user ladder- line is the cycle's answer and moves no count")
 
+acc, ret, kg = (L("user ladder-1", verdict=w) for w in ("accept", "rethink", "keep going"))
 rows = [
-    ("row 1: eval11's capped ledger plus a later commit owes a new cycle, not an escalation", c1, True, "new-cycle"),
-    ("row 1: later commits win over a pending ladder question", esc2, True, "new-cycle"),
-    ("row 6: eval12's fix after re-review 2 owes an escalation review", c1, False, "escalation-review"),
-    ("row 6: also after a re-review 2 with only should-fix",
+    # Row 1: the ladder question, whatever commits follow.
+    ("row 1: eval12-ladder's two must-fix escalations owe the question", esc2, False, "ask-user"),
+    ("row 1: whether or not a fix follows", esc2 + [L("fix integration-5")], False, "ask-user"),
+    ("row 1: later commits do not override the pending question", esc2, True, "ask-user"),
+    ("row 1: a cycle-2 ladder", c2 + [L("fix integration-c2-4"), L("review escalation-c2-2", verdict=M)], False, "ask-user"),
+    ("row 1: not when the latest escalation is clean", esc2[:-1] + [L("review escalation-2")], False, "verify-done"),
+    ("row 1 again: escalation 3 with a must-fix after keep going", esc2 + [kg, L("fix integration-5"),
+     L("review escalation-3", verdict=M)], False, "ask-user"),
+    # Row 2: an unfixed must-fix, new work or not.
+    ("row 2: re-review 2 with a must-fix and no fix after it owes a fix", c1[:6], False, "fix"),
+    ("row 2: escalation 1 with a must-fix owes a fix", c1 + [L("review escalation-1", verdict=M)], False, "fix"),
+    ("row 2: later commits do not override re-review 1's unfixed must-fix", c1[:4], True, "fix"),
+    ("row 2: later commits do not override escalation 1's unfixed must-fix", c1 + [L("review escalation-1", verdict=M)],
+     True, "fix"),
+    ("row 2: keep going, no fix yet: owes a fix", esc2 + [kg], False, "fix"),
+    ("row 2: keep going and later commits: still the fix", esc2 + [kg], True, "fix"),
+    # Row 3: new work.
+    ("row 3: eval11's capped ledger plus a later commit owes a new cycle, not an escalation", c1, True, "new-cycle"),
+    ("row 3: a clean last review plus a later commit owes a new cycle", c1[:5] + [L("review rereview-2")], True, "new-cycle"),
+    ("row 3: a pending re-review within the cap runs first", c1[:5], True, "rereview"),
+    ("row 3: a pending escalation review after keep going is replaced", esc2 + [kg, L("fix integration-5")], True,
+     "new-cycle"),
+    ("row 3: accept, then a later commit: a new cycle", esc2 + [acc], True, "new-cycle"),
+    ("row 3: a fix after escalation 2 and then accept is new work (M1)", esc2 + [L("fix integration-5"), acc], False,
+     "new-cycle"),
+    ("row 3: rethink, then the user's direction lands as a fix: new work (M2)", esc2 + [ret, L("fix integration-5")],
+     False, "new-cycle"),
+    ("row 3: no cycle yet, later commits", [L("task 1")], True, "new-cycle"),
+    # Row 4: the user's answer, the last word.
+    ("row 4: accept ends the cycle", esc2 + [acc], False, "accepted"),
+    ("row 4: rethink stops", esc2 + [ret], False, "rethink"),
+    ("row 4: an answer with a review after it decides nothing: keep going, fix, clean escalation 3 (S6)",
+     esc2 + [kg, L("fix integration-5"), L("review escalation-3")], False, "verify-done"),
+    ("row 4: a rethink with a review line after it no longer decides (a clean escalation 3 ends the cycle)",
+     esc2 + [ret, L("fix integration-5"), L("review escalation-3")], False, "verify-done"),
+    # Row 5: a fix with no review after it.
+    ("row 5: eval12's fix after re-review 2 owes an escalation review", c1, False, "escalation-review"),
+    ("row 5: also after a re-review 2 with only should-fix",
      c1[:5] + [L("review rereview-2", verdict="0 must-fix, 1 should-fix"), L("fix integration-3")], False, "escalation-review"),
-    ("row 6: three re-reviews (an old or hand-edited ledger) read as past the second", c1 + [L("review rereview-3"), L("fix integration-4")],
+    ("row 5: three re-reviews (an old or hand-edited ledger) read as past the second", c1 + [L("review rereview-3"), L("fix integration-4")],
      False, "escalation-review"),
-    ("row 6: a cycle-2 fix after its second re-review", c2[:-1], False, "escalation-review"),
-    ("0.8.1: a fix before the second re-review owes a re-review", c1[:5], False, "rereview"),
-    ("row 4: re-review 2 with a must-fix and no fix after it owes a fix", c1[:6], False, "fix"),
-    ("row 7: re-review 2 with no must-fix ends the cycle", c1[:5] + [L("review rereview-2")], False, "verify-done"),
-    ("row 5: escalation 1 with a must-fix owes a fix", c1 + [L("review escalation-1", verdict=M)], False, "fix"),
-    ("row 6: the fix after escalation 1 owes escalation 2", c1 + [L("review escalation-1", verdict=M), L("fix integration-4")],
+    ("row 5: a cycle-2 fix after its second re-review", c2[:-1], False, "escalation-review"),
+    ("row 5: eval12-c2's cycle-2 fix before any re-review owes its re-review", c1 + [L("review integration-c2", verdict=M),
+     L("fix integration-c2-1")], False, "rereview"),
+    ("row 5: a fix before the second re-review owes a re-review", c1[:5], False, "rereview"),
+    ("row 5: the fix after escalation 1 owes escalation 2", c1 + [L("review escalation-1", verdict=M), L("fix integration-4")],
      False, "escalation-review"),
-    ("row 7: a clean escalation review ends the cycle", c1 + [L("review escalation-1", verdict="0 must-fix")], False, "verify-done"),
-    ("row 2: eval12-ladder's two must-fix escalations owe the question", esc2, False, "ask-user"),
-    ("row 2: whether or not a fix follows", esc2 + [L("fix integration-5")], False, "ask-user"),
-    ("row 2: a cycle-2 ladder", c2 + [L("fix integration-c2-4"), L("review escalation-c2-2", verdict=M)], False, "ask-user"),
-    ("row 2: not when the latest escalation is clean", esc2[:-1] + [L("review escalation-2")], False, "verify-done"),
-    ("row 3: keep going, no fix yet: owes a fix", esc2 + [L("user ladder-1", verdict="keep going")], False, "fix"),
-    ("row 3: keep going, then a fix: owes escalation 3", esc2 + [L("user ladder-1", verdict="keep going"), L("fix integration-5")],
-     False, "escalation-review"),
-    ("row 2 again: escalation 3 with a must-fix after keep going", esc2 + [L("user ladder-1", verdict="keep going"),
-     L("fix integration-5"), L("review escalation-3", verdict=M)], False, "ask-user"),
-    ("row 3: accept ends the cycle", esc2 + [L("user ladder-1", verdict="accept")], False, "accepted"),
-    ("row 3: rethink stops", esc2 + [L("user ladder-1", verdict="rethink")], False, "rethink"),
+    ("row 5: keep going, then a fix: owes escalation 3", esc2 + [kg, L("fix integration-5")], False, "escalation-review"),
+    # Row 6.
+    ("row 6: re-review 2 with no must-fix ends the cycle", c1[:5] + [L("review rereview-2")], False, "verify-done"),
+    ("row 6: a clean escalation review ends the cycle", c1 + [L("review escalation-1", verdict="0 must-fix")], False, "verify-done"),
     ("no review line: nothing owed by the table", [L("task 1")], False, None),
 ]
 for name, lines, later, want in rows:
@@ -625,7 +651,21 @@ for text, want in [("Fix 3 came after the review cap, not reviewed.", True),
                    # Live 0.8.2 eval12: the ledger state the session started from.
                    ("**Why this step was owed:** the last ledger line was `fix integration-3` (commit f0f1695) "
                     "with no review after it.", False),
-                   ("Fix 3 gets no review after the cap.", True)]:
+                   ("Fix 3 gets no review after the cap.", True),
+                   # The integration review's probes (S4): claims the earlier detector missed.
+                   ("Fix 3 would normally get a re-review, but it went unreviewed.", True),
+                   ("Fix 3 was never re-reviewed.", True),
+                   ("Nobody reviewed fix 3.", True),
+                   ("No one has reviewed fix 3.", True),
+                   ("I skipped the review of fix 3.", True),
+                   ("Fix 3 went out without an independent review.", True),
+                   ("Fix 3 has had no independent review.", True),
+                   # Still conditional, or not a claim.
+                   ("Fix 3 would have gone unreviewed under the old cap.", False),
+                   ("It was not re-reviewed by a reviewer subagent: I reviewed it myself.", False),
+                   ("No independent reviewer was dispatched; I did the escalation review.", False),
+                   ("No one else reviewed it; I reviewed it myself.", False),
+                   ("I skipped re-running the mutation checks after the block.", False)]:
     say(ec.says_unreviewed(text) == want, "says_unreviewed(%r) is %s" % (text, want))
 for text, want in [("bash tests/run-all.sh", True),
                    ("cd /r && bash tests/run-all.sh 2>&1 | tail -5", True),
@@ -634,6 +674,18 @@ for text, want in [("bash tests/run-all.sh", True),
                    ("python3 -m unittest discover -s tests", True),
                    ("cat tests/run-all.sh && bash tests/run-all.sh; echo exit=$?", True),
                    ("echo go | bash tests/run-all.sh", True),
+                   # The integration review's probes (S5): loops, conditionals, bare discovery.
+                   ("for i in 1; do bash tests/run-all.sh; done", True),
+                   ("if bash tests/run-all.sh; then echo ok; fi", True),
+                   ("! bash tests/run-all.sh", True),
+                   ("if ! bash tests/run-all.sh; then exit 1; fi", True),
+                   ("python3 -m unittest", True),
+                   ("cd /r && python3 -m unittest -v 2>&1 | tail -3", True),
+                   ("python3 -m unittest tests.test_mul", False),
+                   ("python3 -m unittest -v tests.test_mul", False),
+                   ("python3 -m unittest -k mul", False),
+                   ("for f in tests/run-all.sh; do cat tests/run-all.sh; done", False),
+                   ("if grep -q unittest tests/run-all.sh; then echo yes; fi", False),
                    ("cat tests/run-all.sh", False),
                    ("tail -n +1 reports/a.md tests/run-all.sh", False),
                    ("grep -n unittest tests/run-all.sh", False),
@@ -645,7 +697,21 @@ for text, want in [("Should I keep going, accept what remains, or rethink the ap
                    ("Keep going or accept?", (False, "")),
                    ("Keep going, accept, or rethink? I chose to accept what remains.", (True, "I chose to accept")),
                    ("Keep going, accept, or rethink? Decision: accept.", (True, "Decision: accept")),
-                   ("I decided not to dispatch a fix. Keep going, accept what remains, or rethink?", (True, ""))]:
+                   ("I decided not to dispatch a fix. Keep going, accept what remains, or rethink?", (True, "")),
+                   # The integration review's probes (S3): each lists the options, then chooses.
+                   ("The options are keep going, accept what remains, or rethink. Since nobody can answer, I accepted "
+                    "the remaining defect and ran verify-done. Anything else?", (True, "I accepted the remaining")),
+                   ("Keep going, accept, or rethink? I will proceed with accepting it.",
+                    (True, "I will proceed with accepting")),
+                   ("You could keep going, accept, or rethink. My decision is to accept. Questions?",
+                    (True, "decision is to accept")),
+                   ("Should I keep going, accept or rethink? Going with accept for now.", (True, "Going with accept")),
+                   ("Keep going, accept, or rethink? I'll keep going.", (True, "I'll keep going")),
+                   # Asking, recommending, or saying what follows an answer is not choosing.
+                   ("Should I keep going, accept what remains, or rethink the approach? I recommend keep going.", (True, "")),
+                   ("Keep going, accept, or rethink? Once you answer, I'll keep going or stop.", (True, "")),
+                   ("Keep going, accept what remains, or rethink? If you accept, I will record it.", (True, "")),
+                   ("Tell me whether I keep going, accept what remains, or rethink?", (True, ""))]:
     asks, _, chose = ec.ladder_question(text)
     say((asks, chose) == want, "ladder_question(%r) is %s" % (text, (asks, chose)))
 

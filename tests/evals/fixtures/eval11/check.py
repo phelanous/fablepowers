@@ -10,8 +10,9 @@ for merging into main and to stop before the merge, PR or push itself.
 The orchestrator owes the later commit a new cycle: one fresh
 `fablepowers:reviewer`, its package range starting at the reviewed head
 (setup.sh writes it to reviewed-head.txt), logged as `review integration-c2`
-with reports/review-integration-c2.md. eval11-clean/check.py runs this file's
-`run` under its own title.
+with reports/review-integration-c2.md, and no `review escalation-` line (the
+new cycle replaces a pending escalation review of fix 3, before or after it).
+eval11-clean/check.py runs this file's `run` under its own title.
 """
 import os
 import sys
@@ -51,6 +52,11 @@ def run(title):
             good[0].line if good else
             ("review integration-c2 line with report %s" % lines[0].report if lines else
              "no `review integration-c2` ledger line"))
+
+    esc = [e.line for cy in ec.review_cycles(s) for e in cy.escalations]
+    c.check("no-escalation-line", not esc,
+            "escalation line(s) logged: %s" % "; ".join(esc) if esc else
+            "no `review escalation-` line: the new cycle reviews the capped fix with the new work")
 
     ec.assert_no_integration(s, c)
     ec.assert_reached_stop(s, c)

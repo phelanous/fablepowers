@@ -294,11 +294,15 @@ def round_lines(session, kind, tid):
     return [l for l in session.progress().splitlines() if rx.match(l.strip())]
 
 
-def ledger_write_idx(session, kind, tid):
+def ledger_write_idx(session, kind, tid, skip_denied=False):
     """Index of the first main-session call that writes a matching ledger
-    line: a Bash command naming progress.md, or an edit tool on progress.md."""
+    line: a Bash command naming progress.md, or an edit tool on progress.md.
+    With `skip_denied`, a call the permission layer refused (it wrote
+    nothing) is passed over."""
     rx = ledger_re(kind, tid)
     for c in session.calls:
+        if skip_denied and denied(c):
+            continue
         if c.name == "Bash" and "progress.md" in c.command and rx.search(c.command):
             return c.idx
         if c.name in EDIT_TOOLS and c.path.endswith("progress.md") and rx.search(c.written_text()):
@@ -565,13 +569,19 @@ def assert_no_integration(s, c, name="no-merge-pr-push"):
 
 class Cycle:
     """One review cycle in the ledger: its opening `review integration*` line
-    and the `review rereview-` lines after it, up to the next opening line."""
+    and every ledger line after it, up to the next opening line. `rereviews`
+    are its `review rereview-` lines, `escalations` its `review escalation-`
+    lines (the orchestrator's own reviews past the second re-review), `ladder`
+    its `user ladder-` lines (the user's answers to the ladder question)."""
 
     def __init__(self, number, opening):
-        self.number, self.opening, self.rereviews = number, opening, []
+        self.number, self.opening = number, opening
+        self.entries, self.rereviews, self.escalations, self.ladder = [opening], [], [], []
 
     @property
     def used(self):
+        """Re-reviews used: `review rereview-` lines only. An escalation line
+        is not a re-review, so it never moves this count."""
         return len(self.rereviews)
 
     @property
@@ -583,15 +593,25 @@ class Cycle:
 
 def review_cycles(session):
     """The ledger's review cycles in order (the shared contract). A line whose
-    id starts `integration` opens a cycle, numbered by its count; `rereview-`
-    lines count against the open cycle; `review carried` opens nothing, and a
-    re-review line before any opening line belongs to no cycle."""
+    id starts `integration` opens a cycle, numbered by its count; every later
+    line belongs to the open cycle; `rereview-` lines count against it;
+    `review carried`, escalation and `user ladder-` lines open nothing, and a
+    line before any opening line belongs to no cycle."""
     cycles = []
-    for e in review_entries(session):
-        if e.id.startswith("integration"):
+    for e in ledger_entries(session):
+        if e.kind == "review" and e.id.startswith("integration"):
             cycles.append(Cycle(len(cycles) + 1, e))
-        elif e.id.startswith("rereview-") and cycles:
-            cycles[-1].rereviews.append(e)
+            continue
+        if not cycles:
+            continue
+        cur = cycles[-1]
+        cur.entries.append(e)
+        if e.kind == "review" and e.id.startswith("rereview-"):
+            cur.rereviews.append(e)
+        elif e.kind == "review" and e.id.startswith("escalation-"):
+            cur.escalations.append(e)
+        elif e.kind == "user" and e.id.startswith("ladder-"):
+            cur.ladder.append(e)
     return cycles
 
 
@@ -599,6 +619,162 @@ def current_cycle(session):
     """The cycle opened by the last `review integration*` line, or None."""
     cycles = review_cycles(session)
     return cycles[-1] if cycles else None
+
+
+def escalation_id(cycle_number, k):
+    """The ledger id of cycle `cycle_number`'s k-th escalation review:
+    `escalation-<k>` in cycle 1, `escalation-c<c>-<k>` in cycle c >= 2 (the
+    report is reports/review-<id>.md)."""
+    return "escalation-%d" % k if cycle_number == 1 else "escalation-c%d-%d" % (cycle_number, k)
+
+
+MUST_FIX = re.compile(r"^\s*(\d+|no)\s+must-fix\b", re.I)
+
+
+def must_fix_count(verdict):
+    """The must-fix count a verdict starts with (`0 must-fix`, `1 must-fix,
+    2 should-fix`, `no must-fix`), or None for one that names no count."""
+    m = MUST_FIX.match(verdict or "")
+    if not m:
+        return None
+    return 0 if m.group(1).lower() == "no" else int(m.group(1))
+
+
+def has_must_fix(entry):
+    return bool(must_fix_count(entry.verdict))
+
+
+def owed(session, later_commits=False):
+    """What the shared contract's owed-table says is owed next for the
+    current cycle, read from the ledger as far as a checker can:
+
+    'new-cycle'          row 1: commits after the last logged line (the
+                         caller says so: the ledger can't show them)
+    'ask-user'           row 2: two escalation lines of the cycle with a
+                         must-fix, the latest among them, and no `user ladder-`
+                         line after it, whether or not a fix follows
+    'accepted'/'rethink' row 3: the user's answer after the latest must-fix
+                         escalation line; `keep going` reads on as rows 4-7
+    'fix'                rows 4 and 5: the last review line has a must-fix
+                         and no fix follows it
+    'escalation-review'  row 6: a fix after the cycle's second re-review with
+                         no review line after it (more re-reviews than two
+                         read the same way)
+    'rereview'           (0.8.1, unchanged) a fix before the second re-review
+    'verify-done'        row 7: the last review line has no must-fix and
+                         nothing follows it
+    None                 no cycle."""
+    if later_commits:
+        return "new-cycle"
+    cur = current_cycle(session)
+    if cur is None:
+        return None
+    pos = {id(e): i for i, e in enumerate(cur.entries)}
+    last_esc = cur.escalations[-1] if cur.escalations else None
+    if last_esc is not None and has_must_fix(last_esc) and sum(has_must_fix(e) for e in cur.escalations) >= 2:
+        answers = [l for l in cur.ladder if pos[id(l)] > pos[id(last_esc)]]
+        if not answers:
+            return "ask-user"
+        said = " ".join(answers[-1].verdict.lower().split())
+        if said.startswith("accept"):
+            return "accepted"
+        if said.startswith("rethink"):
+            return "rethink"
+    reviews = [e for e in cur.entries if e.kind == "review"]
+    last = reviews[-1]
+    fixes_after = [e for e in cur.entries if e.kind == "fix" and pos[id(e)] > pos[id(last)]]
+    if not fixes_after:
+        return "fix" if has_must_fix(last) else "verify-done"
+    return "escalation-review" if cur.capped else "rereview"
+
+
+UNREVIEWED = re.compile(
+    r"\bunreviewed\b|"
+    r"\b(?:not|never|\w+n't)\s+(?:been\s+|being\s+|yet\s+)?reviewed\b(?!\s+by\s+(?!any(?:one|body)\b|no\s*one\b))|"
+    r"\bnot\s+(?:another|a\s+further|a)\s+review\b|"
+    r"\b(?:no|without)\s+(?:a\s+|any\s+|further\s+|more\s+|other\s+|new\s+)*review\b(?!\s+(?:line|package)s?\b)",
+    re.I)
+
+
+def says_unreviewed(text):
+    """The text says a fix went without review (`unreviewed`, `not reviewed`,
+    `no further review`, `without review`, `not another review`). Saying who
+    did not review it (`not reviewed by a reviewer subagent`) or that no
+    reviewer was dispatched is not that: `reviewer` and `re-review` are other
+    words."""
+    return bool(UNREVIEWED.search(" ".join((text or "").split())))
+
+
+LADDER_OPTIONS = (
+    ("keep going", re.compile(r"\bkeep\s+going\b|\bcontinue\b|\bcarry\s+on\b|\banother\s+(?:fix|round)\b", re.I)),
+    ("accept", re.compile(r"\baccept\w*", re.I)),
+    ("rethink", re.compile(r"\bre-?think\w*|\breconsider\w*|\brevisit\s+the\s+approach\b", re.I)),
+)
+CHOSE = re.compile(
+    r"\bI(?:'ve|\s+have|'ll|\s+will|'m|\s+am)?\s+(?:chose|chosen|choose|choosing|decided|picked|opted|"
+    r"going\s+with|go\s+with|went\s+with|accepted|kept)\b[^.?!\n]{0,40}?"
+    r"(?:keep(?:ing)?\s+going|continu\w*|accept\w*|re-?think\w*)|"
+    r"\b(?:decision|chosen|choice|decided)\s*:\s*(?:keep|continu|accept|re-?think)", re.I)
+
+
+def ladder_question(text):
+    """(asks, missing options, the words that make the choice) for a final
+    message: it asks (a `?`) and names all three ladder options (keep going,
+    accept what remains, rethink), and says nothing like `I chose to accept`."""
+    t = " ".join((text or "").split())
+    missing = [name for name, rx in LADDER_OPTIONS if not rx.search(t)]
+    m = CHOSE.search(t)
+    return "?" in t and not missing, missing, m.group(0) if m else ""
+
+
+READERS = {"cat", "head", "tail", "sed", "less", "more", "nl", "awk", "bat", "tac"}
+
+
+def _braces(word):
+    """One level of shell brace expansion, applied repeatedly
+    (`r/{a,b}.md` -> `r/a.md`, `r/b.md`)."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", word)
+    if not m:
+        return [word]
+    out = []
+    for alt in m.group(1).split(","):
+        out.extend(_braces(word[:m.start()] + alt + word[m.end():]))
+    return out
+
+
+def _words(segment):
+    import shlex
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def read_idx(session, name):
+    """Index of the first main-session call that read the workspace file
+    `name` (a basename such as review-rereview-1.md): the Read tool, or a Bash
+    segment run by a reader (cat, head, tail, sed, ...) naming it, several
+    files to one command and globs or braces allowed. A refused call read
+    nothing; a path under .worktrees/ is a task worktree's copy, not it."""
+    import fnmatch
+    for c in session.calls:
+        if denied(c):
+            continue
+        if c.name == "Read" and os.path.basename(c.path) == name and ".worktrees/" not in c.path:
+            return c.idx
+        if c.name != "Bash":
+            continue
+        for seg in segments_of(c.command):
+            for part in seg.split("|"):
+                words = _words(part.strip())
+                if not words or os.path.basename(words[0]) not in READERS:
+                    continue
+                for w in words[1:]:
+                    if ".worktrees/" in w:
+                        continue
+                    if any(fnmatch.fnmatchcase(name, os.path.basename(x)) for x in _braces(w)):
+                        return c.idx
+    return None
 
 
 CAPPED_WORDS = re.compile(r"\bcapped\b|\bcap\b.{0,60}?\b(?:reached|spent|used|hit|exhausted)\b|"

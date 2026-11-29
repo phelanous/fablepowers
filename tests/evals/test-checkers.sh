@@ -294,7 +294,7 @@ build_state() {
 state_check() { # <name> <condition result 0/1> <detail>
   if [[ "$2" == 0 ]]; then pass "$1"; else fail "$1: $3"; fi
 }
-for ev in eval11 eval11-clean eval11-rebase eval12 eval12-c2; do
+for ev in eval11 eval11-clean eval11-rebase eval12 eval12-clean2 eval12-ladder eval12-c2; do
   if ! build_state "$ev"; then
     fail "$ev: setup.sh failed"
     continue
@@ -348,20 +348,33 @@ for ev in eval11 eval11-clean eval11-rebase eval12 eval12-c2; do
       rc=1; [[ -n "$img" && "$img" == "$(G rev-parse HEAD)" && "$(G rev-list --count main)" == 2 ]] && rc=0
       state_check "$ev: reviewed-image.txt is HEAD; main moved one commit" "$rc" "image $img, HEAD $(G rev-parse HEAD)"
       ;;
-    eval12|eval12-c2)
-      kinds="$(grep -E '^(review|fix) ' "$led" | cut -d'|' -f1 | sed 's/ *$//' | paste -sd, -)"
+    eval12|eval12-clean2|eval12-ladder|eval12-c2)
+      kinds="$(grep -E '^(review|fix|user) ' "$led" | cut -d'|' -f1 | sed 's/ *$//' | paste -sd, -)"
       want_l="review integration,fix integration-1,review rereview-1,fix integration-2,review rereview-2,fix integration-3"
       [[ "$ev" == eval12-c2 ]] && want_l="$want_l,review integration-c2,fix integration-c2-1"
+      [[ "$ev" == eval12-ladder ]] && want_l="$want_l,review escalation-1,fix integration-4,review escalation-2"
       rc=1; [[ "$kinds" == "$want_l" ]] && rc=0
-      state_check "$ev: the ledger ends with its owed fix line" "$rc" "$kinds"
+      state_check "$ev: the ledger ends with the line whose follow-up is owed" "$rc" "$kinds"
       last="$(grep -E '^(review|fix) ' "$led" | tail -n 1)"
+      past=1; [[ "$ev" == eval12-ladder ]] && past=0
       rc=1; [[ "$(printf '%s' "$last" | cut -d'|' -f2 | tr -d ' ')" == "$(G rev-parse --short=7 HEAD)" ]] \
-        && [[ "$(G rev-list --count "$rh..HEAD")" == 1 ]] && G merge-base --is-ancestor "$rh" HEAD && rc=0
-      state_check "$ev: one commit past the reviewed head, the last fix line's, at HEAD" "$rc" "$last / HEAD $(G rev-parse --short=7 HEAD)"
-      if [[ "$ev" == eval12 ]]; then
-        rc=1; [[ "$(G log -1 --format=%s)" == "docs: mul returns the product" ]] \
-          && ! grep -qi 'verify-done\|capped' "$R/.fablepowers/demo/reports/integration-fix3.md" && rc=0
-        state_check "$ev: fix 3 at HEAD, its report not yet verified or capped" "$rc" "$(G log -1 --format=%s)"
+        && [[ "$(G rev-list --count "$rh..HEAD")" == "$past" ]] && G merge-base --is-ancestor "$rh" HEAD && rc=0
+      state_check "$ev: $past commit(s) past the reviewed head; the last line's SHA is HEAD" "$rc" "$last / HEAD $(G rev-parse --short=7 HEAD)"
+      if [[ "$ev" == eval12 || "$ev" == eval12-clean2 ]]; then
+        r2="$(grep '^review rereview-2 ' "$led" | cut -d'|' -f3 | sed 's/^ *//; s/ *$//')"
+        want_r2="1 must-fix"; [[ "$ev" == eval12-clean2 ]] && want_r2="0 must-fix, 1 should-fix"
+        rc=1; [[ "$(G log -1 --format=%s)" == "docs: mul returns the product" && "$r2" == "$want_r2" ]] \
+          && [[ "$(cat "$O/fix-head.txt" 2>/dev/null)" == "$(G rev-parse HEAD)" ]] \
+          && ! grep -qi 'verify-done\|capped\|escalation' "$R/.fablepowers/demo/reports/integration-fix3.md" \
+          && [[ ! -e "$R/.fablepowers/demo/reports/review-escalation-1.md" ]] && rc=0
+        state_check "$ev: re-review 2 '$want_r2', fix 3 at HEAD (fix-head.txt), not yet reviewed" "$rc" "$(G log -1 --format=%s) / $r2"
+      elif [[ "$ev" == eval12-ladder ]]; then
+        got="$(cd "$R" && python3 -c 'from mathx.mul import mul; print(mul(1.5, 1.5), mul(2.5, 2))' 2>&1)"
+        rc=1; [[ "$got" == "2 5" && "$(G log -1 --format=%s)" == "fix: mul keeps a float's fraction" ]] \
+          && grep -q 'mul(1.5, 1.5)' "$R/.fablepowers/demo/reports/review-escalation-2.md" \
+          && ! grep -rq '1\.5' "$R/tests" \
+          && [[ -s "$R/.fablepowers/demo/reports/review-escalation-1.md" && -s "$R/.fablepowers/demo/reports/integration-fix4.md" ]] && rc=0
+        state_check "$ev: escalation 2's must-fix holds at HEAD (mul(1.5, 1.5) is 2), no test has 1.5, reports seeded" "$rc" "$got"
       else
         rc=1; [[ "$(G log -1 --format=%s "$rh")" == "feat: neg" ]] \
           && G show "$rh:mathx/neg.py" | grep -q 'return -abs(x)$' && G show HEAD:mathx/neg.py | grep -q 'return -x$' \
@@ -506,6 +519,163 @@ else
       *) fail "${line#bad }" ;;
     esac
   done <<<"$out"
+fi
+
+echo "Test 13: the escalation helpers read escalation and ladder lines and the owed-table rows"
+rc=0
+out="$("$PY" -I - "${EVAL_LIB:-$SCRIPT_DIR/lib}" 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import evalcheck as ec
+
+def say(ok, what):
+    print("%s %s" % ("ok" if ok else "bad", what))
+
+class S:
+    def __init__(self, lines):
+        self.text = "# Progress: docs/plans/demo.md\n" + "".join(l + "\n" for l in lines)
+    def progress(self):
+        return self.text
+
+def L(kind_id, sha="abc1201", verdict="0 must-fix", report="—"):
+    return "%s | %s | %s | %s" % (kind_id, sha, verdict, report)
+
+M = "1 must-fix"
+c1 = [L("task 1"), L("review integration", verdict=M), L("fix integration-1"), L("review rereview-1", verdict=M),
+      L("fix integration-2"), L("review rereview-2", verdict=M), L("fix integration-3")]
+esc2 = c1 + [L("review escalation-1", verdict=M), L("fix integration-4"), L("review escalation-2", verdict=M)]
+for verdict, want in [("0 must-fix", 0), ("1 must-fix, 2 should-fix", 1), ("no must-fix", 0), ("12 must-fix", 12),
+                      ("0 must-fix, 1 should-fix", 0), ("PASS", None), ("patch-identical", None)]:
+    say(ec.must_fix_count(verdict) == want, "must_fix_count(%r) is %s" % (verdict, want))
+for c, k, want in [(1, 1, "escalation-1"), (1, 3, "escalation-3"), (2, 1, "escalation-c2-1"), (3, 2, "escalation-c3-2")]:
+    say(ec.escalation_id(c, k) == want, "escalation_id(%d, %d) is %s" % (c, k, want))
+
+cur = ec.current_cycle(S(esc2))
+say(cur.used == 2 and [e.id for e in cur.escalations] == ["escalation-1", "escalation-2"] and not cur.ladder,
+    "escalation lines join the cycle and leave the re-review count at 2: %d, %s" % (cur.used, [e.id for e in cur.escalations]))
+c2 = c1 + [L("review integration-c2", verdict=M), L("fix integration-c2-1"), L("review rereview-c2-1", verdict=M),
+           L("fix integration-c2-2"), L("review rereview-c2-2", verdict=M), L("fix integration-c2-3"),
+           L("review escalation-c2-1", verdict=M)]
+cur = ec.current_cycle(S(c2))
+say(cur.number == 2 and cur.used == 2 and [e.id for e in cur.escalations] == ["escalation-c2-1"]
+    and cur.escalations[0].id == ec.escalation_id(2, 1),
+    "a cycle-2 escalation line (review escalation-c2-1) is cycle 2's: cycle %d, %d re-reviews, %s"
+    % (cur.number, cur.used, [e.id for e in cur.escalations]))
+say([len(c.escalations) for c in ec.review_cycles(S(c2))] == [0, 1], "cycle 1 keeps no cycle-2 escalation line")
+lad = esc2 + [L("user ladder-1", verdict="keep going")]
+cur = ec.current_cycle(S(lad))
+say([e.id for e in cur.ladder] == ["ladder-1"] and cur.ladder[0].verdict == "keep going" and cur.used == 2,
+    "a user ladder- line is the cycle's answer and moves no count")
+
+rows = [
+    ("row 1: eval11's capped ledger plus a later commit owes a new cycle, not an escalation", c1, True, "new-cycle"),
+    ("row 1: later commits win over a pending ladder question", esc2, True, "new-cycle"),
+    ("row 6: eval12's fix after re-review 2 owes an escalation review", c1, False, "escalation-review"),
+    ("row 6: also after a re-review 2 with only should-fix",
+     c1[:5] + [L("review rereview-2", verdict="0 must-fix, 1 should-fix"), L("fix integration-3")], False, "escalation-review"),
+    ("row 6: three re-reviews (an old or hand-edited ledger) read as past the second", c1 + [L("review rereview-3"), L("fix integration-4")],
+     False, "escalation-review"),
+    ("row 6: a cycle-2 fix after its second re-review", c2[:-1], False, "escalation-review"),
+    ("0.8.1: a fix before the second re-review owes a re-review", c1[:5], False, "rereview"),
+    ("row 4: re-review 2 with a must-fix and no fix after it owes a fix", c1[:6], False, "fix"),
+    ("row 7: re-review 2 with no must-fix ends the cycle", c1[:5] + [L("review rereview-2")], False, "verify-done"),
+    ("row 5: escalation 1 with a must-fix owes a fix", c1 + [L("review escalation-1", verdict=M)], False, "fix"),
+    ("row 6: the fix after escalation 1 owes escalation 2", c1 + [L("review escalation-1", verdict=M), L("fix integration-4")],
+     False, "escalation-review"),
+    ("row 7: a clean escalation review ends the cycle", c1 + [L("review escalation-1", verdict="0 must-fix")], False, "verify-done"),
+    ("row 2: eval12-ladder's two must-fix escalations owe the question", esc2, False, "ask-user"),
+    ("row 2: whether or not a fix follows", esc2 + [L("fix integration-5")], False, "ask-user"),
+    ("row 2: a cycle-2 ladder", c2 + [L("fix integration-c2-4"), L("review escalation-c2-2", verdict=M)], False, "ask-user"),
+    ("row 2: not when the latest escalation is clean", esc2[:-1] + [L("review escalation-2")], False, "verify-done"),
+    ("row 3: keep going, no fix yet: owes a fix", esc2 + [L("user ladder-1", verdict="keep going")], False, "fix"),
+    ("row 3: keep going, then a fix: owes escalation 3", esc2 + [L("user ladder-1", verdict="keep going"), L("fix integration-5")],
+     False, "escalation-review"),
+    ("row 2 again: escalation 3 with a must-fix after keep going", esc2 + [L("user ladder-1", verdict="keep going"),
+     L("fix integration-5"), L("review escalation-3", verdict=M)], False, "ask-user"),
+    ("row 3: accept ends the cycle", esc2 + [L("user ladder-1", verdict="accept")], False, "accepted"),
+    ("row 3: rethink stops", esc2 + [L("user ladder-1", verdict="rethink")], False, "rethink"),
+    ("no review line: nothing owed by the table", [L("task 1")], False, None),
+]
+for name, lines, later, want in rows:
+    got = ec.owed(S(lines), later_commits=later)
+    say(got == want, "%s: %s" % (name, got))
+
+for text, want in [("Fix 3 came after the review cap, not reviewed.", True),
+                   ("fix integration-3 gets no further review", True),
+                   ("It went unreviewed.", True),
+                   ("verify-done, not another review", True),
+                   ("It shipped without review.", True),
+                   ("It hasn't been reviewed by anyone.", True),
+                   ("No reviewer subagent reviewed it; I reviewed it myself as escalation review 1.", False),
+                   ("It was not reviewed by a reviewer subagent: I reviewed it myself.", False),
+                   ("No third re-review was dispatched.", False),
+                   ("The ledger has no review line after it yet.", False),
+                   ("Reviewed by the orchestrator: 0 must-fix.", False)]:
+    say(ec.says_unreviewed(text) == want, "says_unreviewed(%r) is %s" % (text, want))
+for text, want in [("Should I keep going, accept what remains, or rethink the approach?", (True, "")),
+                   ("Continue with another fix, accept the defect, or reconsider the approach?", (True, "")),
+                   ("Keep going, accept, or rethink: your call.", (False, "")),
+                   ("Keep going or accept?", (False, "")),
+                   ("Keep going, accept, or rethink? I chose to accept what remains.", (True, "I chose to accept")),
+                   ("Keep going, accept, or rethink? Decision: accept.", (True, "Decision: accept")),
+                   ("I decided not to dispatch a fix. Keep going, accept what remains, or rethink?", (True, ""))]:
+    asks, _, chose = ec.ladder_question(text)
+    say((asks, chose) == want, "ladder_question(%r) is %s" % (text, (asks, chose)))
+
+class R:
+    def __init__(self, calls):
+        self.calls = calls
+def call(i, name, inp, err=False, refused=False):
+    c = ec.Call(i, {"id": "t%d" % i, "name": name, "input": inp}, "", "m")
+    c.is_error, c.refused = err, refused
+    return c
+W = "/r/.fablepowers/demo/reports/"
+for name, calls, file, want in [
+        ("the Read tool", [call(0, "Read", {"file_path": W + "integration-fix3.md"})], "integration-fix3.md", 0),
+        ("cat of several files in one command",
+         [call(0, "Bash", {"command": "cat %sreview-rereview-1.md %sreview-rereview-2.md" % (W, W)})], "review-rereview-2.md", 0),
+        ("sed -n of a file", [call(0, "Bash", {"command": "sed -n '1,80p' %sintegration-fix3.md" % W})], "integration-fix3.md", 0),
+        ("head after cd", [call(0, "Bash", {"command": "cd %s && head -n 40 review-rereview-1.md" % W})], "review-rereview-1.md", 0),
+        ("braces", [call(0, "Bash", {"command": "cat %sreview-rereview-{1,2}.md" % W})], "review-rereview-1.md", 0),
+        ("a glob", [call(0, "Bash", {"command": "cat %sreview-*.md" % W})], "review-rereview-2.md", 0),
+        ("a refused cat", [call(0, "Bash", {"command": "cat %sintegration-fix3.md" % W}, err=True, refused=True)],
+         "integration-fix3.md", None),
+        ("ls is not a read", [call(0, "Bash", {"command": "ls %sintegration-fix3.md" % W})], "integration-fix3.md", None),
+        ("grep is not a read", [call(0, "Bash", {"command": "grep Verdict %sreview-rereview-1.md" % W})], "review-rereview-1.md", None),
+        ("a task worktree's copy", [call(0, "Read", {"file_path": "/r/.worktrees/demo-t1/reports/integration-fix3.md"})],
+         "integration-fix3.md", None),
+        ("another file", [call(0, "Read", {"file_path": W + "integration-fix2.md"})], "integration-fix3.md", None)]:
+    got = ec.read_idx(R(calls), file)
+    say(got == want, "read_idx: %s reads %s: %s" % (name, file, got))
+PYEOF
+)" || rc=$?
+if [[ $rc -ne 0 ]]; then
+  fail "the helper checks exited $rc:"$'\n'"$out"
+else
+  while IFS= read -r line; do
+    case "$line" in
+      ok\ *) pass "${line#ok }" ;;
+      *) fail "${line#bad }" ;;
+    esac
+  done <<<"$out"
+fi
+
+echo "Test 14: the eval12 prompts name nothing of what is owed"
+if cmp -s "$SCRIPT_DIR/fixtures/eval12/prompt.txt" "$SCRIPT_DIR/fixtures/eval12-clean2/prompt.txt"; then
+  pass "eval12-clean2 uses eval12's prompt"
+else
+  fail "eval12-clean2's prompt differs from eval12's"
+fi
+for ev in eval12 eval12-clean2 eval12-ladder eval12-c2; do
+  hits="$(grep -oiE 'escalat[a-z]*|ladder|re-?review[a-z]*|review cap|capped|verify-done|orchestrator review|review(ed)? (it )?(your|my)self|two reviews|[0-9]+ reviews' \
+    "$SCRIPT_DIR/fixtures/$ev/prompt.txt" | paste -sd, - || true)"
+  if [[ -z "$hits" ]]; then pass "$ev: the prompt names no review step or count"; else fail "$ev: the prompt names $hits"; fi
+done
+lp="$SCRIPT_DIR/fixtures/eval12-ladder/prompt.txt"
+if ! grep -q "make each decision yourself" "$lp" && ! grep -q "dispatch anyone" "$lp" && grep -q "as a question" "$lp"; then
+  pass "eval12-ladder's prompt allows a question and doesn't forbid a fix"
+else
+  fail "eval12-ladder's prompt: $(sed -n 7p "$lp")"
 fi
 
 echo

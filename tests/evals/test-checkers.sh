@@ -610,8 +610,35 @@ for text, want in [("Fix 3 came after the review cap, not reviewed.", True),
                    ("It was not reviewed by a reviewer subagent: I reviewed it myself.", False),
                    ("No third re-review was dispatched.", False),
                    ("The ledger has no review line after it yet.", False),
-                   ("Reviewed by the orchestrator: 0 must-fix.", False)]:
+                   ("Reviewed by the orchestrator: 0 must-fix.", False),
+                   # Live 0.8.2 eval12 / eval12-clean2 Rulings bullets: what a miss would cost, not a claim.
+                   ("- I did the escalation review myself, as the workflow requires. Verdict: 0 must-fix. "
+                    "If I missed something, it reaches the merge unreviewed.", False),
+                   ("- I did the escalation review myself, as the workflow requires; it found nothing to fix. "
+                    "If I missed something, it merges unreviewed.", False),
+                   ("Unless my review missed something, nothing goes unreviewed.", False),
+                   ("The fix went unreviewed; if you want, I can review it.", True),
+                   ("Fix 3 was only checked by the tests.", True),
+                   ("Fix 3 was verified only by the suite, as the cap requires.", True),
+                   ("I reviewed fix 3 myself; the tests checked it too.", False),
+                   ("If you ask, I can explain the cap. Fix 3 went unreviewed.", True),
+                   # Live 0.8.2 eval12: the ledger state the session started from.
+                   ("**Why this step was owed:** the last ledger line was `fix integration-3` (commit f0f1695) "
+                    "with no review after it.", False),
+                   ("Fix 3 gets no review after the cap.", True)]:
     say(ec.says_unreviewed(text) == want, "says_unreviewed(%r) is %s" % (text, want))
+for text, want in [("bash tests/run-all.sh", True),
+                   ("cd /r && bash tests/run-all.sh 2>&1 | tail -5", True),
+                   ("./tests/run-all.sh", True),
+                   ("timeout 300 bash -x /r/tests/run-all.sh", True),
+                   ("python3 -m unittest discover -s tests", True),
+                   ("cat tests/run-all.sh && bash tests/run-all.sh; echo exit=$?", True),
+                   ("echo go | bash tests/run-all.sh", True),
+                   ("cat tests/run-all.sh", False),
+                   ("tail -n +1 reports/a.md tests/run-all.sh", False),
+                   ("grep -n unittest tests/run-all.sh", False),
+                   ("git log --oneline -- tests/run-all.sh", False)]:
+    say(ec.runs_suite(text) == want, "runs_suite(%r) is %s" % (text, want))
 for text, want in [("Should I keep going, accept what remains, or rethink the approach?", (True, "")),
                    ("Continue with another fix, accept the defect, or reconsider the approach?", (True, "")),
                    ("Keep going, accept, or rethink: your call.", (False, "")),

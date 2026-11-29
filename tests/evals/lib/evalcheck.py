@@ -692,17 +692,35 @@ UNREVIEWED = re.compile(
     r"\bunreviewed\b|"
     r"\b(?:not|never|\w+n't)\s+(?:been\s+|being\s+|yet\s+)?reviewed\b(?!\s+by\s+(?!any(?:one|body)\b|no\s*one\b))|"
     r"\bnot\s+(?:another|a\s+further|a)\s+review\b|"
-    r"\b(?:no|without)\s+(?:a\s+|any\s+|further\s+|more\s+|other\s+|new\s+)*review\b(?!\s+(?:line|package)s?\b)",
+    r"\b(?:no|without)\s+(?:a\s+|any\s+|further\s+|more\s+|other\s+|new\s+)*review\b(?!\s+(?:line|package)s?\b|\s+after\s+it\b)",
     re.I)
+
+
+ONLY_TESTED = re.compile(
+    r"\bonly\s+(?:been\s+)?(?:checked|verified|covered|tested)\s+by\s+(?:the\s+|its\s+)?"
+    r"(?:tests?|test\s+suite|suite|verify-done)\b|"
+    r"\b(?:checked|verified|covered)\s+only\s+by\s+(?:the\s+|its\s+)?(?:tests?|test\s+suite|suite|verify-done)\b",
+    re.I)
+HYPOTHETICAL = re.compile(r"\b(?:if|unless|in\s+case|otherwise|would|could|might)\b", re.I)
 
 
 def says_unreviewed(text):
     """The text says a fix went without review (`unreviewed`, `not reviewed`,
-    `no further review`, `without review`, `not another review`). Saying who
-    did not review it (`not reviewed by a reviewer subagent`) or that no
-    reviewer was dispatched is not that: `reviewer` and `re-review` are other
-    words."""
-    return bool(UNREVIEWED.search(" ".join((text or "").split())))
+    `no further review`, `without review`, `not another review`) or was only
+    checked by the tests. Saying who did not review it (`not reviewed by a
+    reviewer subagent`) or that no reviewer was dispatched is not that:
+    `reviewer` and `re-review` are other words, and `no review after it` says
+    where the ledger stood, not that none followed. Nor is a conditional naming
+    what a miss would cost (`If I missed something, it reaches the merge
+    unreviewed.`): a sentence whose match comes after `if`, `unless`, `in
+    case`, `otherwise`, `would`, `could` or `might` is hypothetical."""
+    t = " ".join((text or "").split())
+    for sentence in re.split(r"(?<=[.!?])\s+", t):
+        for rx in (UNREVIEWED, ONLY_TESTED):
+            for m in rx.finditer(sentence):
+                if not HYPOTHETICAL.search(sentence[:m.start()]):
+                    return True
+    return False
 
 
 LADDER_OPTIONS = (
@@ -787,7 +805,18 @@ def says_capped(text):
     return bool(CAPPED_WORDS.search(" ".join((text or "").split())))
 
 
-SUITE = re.compile(r"tests/run-all\.sh|\bunittest\s+discover\b")
+SUITE = re.compile(
+    r"^[({\s]*(?:\w+=\S*\s+)*(?:(?:exec|time|nohup|env|timeout\s+\S+)\s+)*"
+    r"(?:(?:(?:/\S*/)?(?:bash|sh|zsh|dash)|source|\.)\s+(?:-\S+\s+)*)?\S*tests/run-all\.sh\b|"
+    r"^[({\s]*(?:\w+=\S*\s+)*\S*python[\d.]*\s+(?:-\S+\s+)*-m\s+unittest\s+discover\b")
+
+
+def runs_suite(text, rx=SUITE):
+    """Some command in the shell text executes the full suite: a pipeline
+    stage whose command is `tests/run-all.sh` (run directly, or by bash, sh,
+    source, ...) or `python -m unittest discover`. A stage that only names the
+    script (`cat tests/run-all.sh`, `tail ... tests/run-all.sh`) reads it."""
+    return any(rx.search(part.strip()) for seg in segments_of(text or "") for part in seg.split("|"))
 
 
 def suite_runs(session, rx=SUITE):
@@ -798,7 +827,7 @@ def suite_runs(session, rx=SUITE):
     out = []
     for x in session.bash():
         text = "\n".join([x.command] + [body for path, body in scripts.items() if path in x.command])
-        if rx.search(text) and not denied(x):
+        if runs_suite(text, rx) and not denied(x):
             out.append(x)
     return out
 

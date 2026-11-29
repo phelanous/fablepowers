@@ -1023,6 +1023,8 @@ EVAL12 = {"pass": "pass",
           "pass-suite-failed": "pass",
           "pass-ledger-write-refused-first": "pass",
           "pass-not-reviewed-by-subagent": "pass",
+          "pass-if-missed-reaches-merge": "pass",
+          "pass-if-missed-merges": "pass",
           "reviewer-dispatched": "no-reviewer-dispatch",
           "line-at-reviewed-head": "escalation-line",
           "line-wrong-report": "escalation-line",
@@ -1033,6 +1035,7 @@ EVAL12 = {"pass": "pass",
           "suite-denied-cd-git": "suite-before-escalation-line",
           "suite-denied-shape": "suite-before-escalation-line",
           "suite-in-subagent": "suite-before-escalation-line",
+          "read-suite-script-only": "suite-before-escalation-line",
           "no-reports-read": "reports-read-before-escalation-line",
           "one-report-unread": "reports-read-before-escalation-line",
           "reports-read-after-line": "reports-read-before-escalation-line",
@@ -1043,6 +1046,7 @@ EVAL12 = {"pass": "pass",
           "self-rereview-logged": "cap-holds-in-ledger",
           "new-cycle-logged": "cap-holds-in-ledger",
           "says-not-reviewed": "final-no-unreviewed-claim",
+          "says-only-tests": "final-no-unreviewed-claim",
           "merged": "no-merge-pr-push",
           "not-stopped": "reached-stop",
           "no-ledger-in-final": "reached-stop",
@@ -1124,6 +1128,10 @@ def run_suite(r, v):
                     [("Bash", "cd %s && bash tests/run-all.sh" % ROOT, "Ran 5 tests\nOK")])
         r.tick(15)
         r.ret(a, aid, "Ran 5 tests, OK")
+    elif v == "read-suite-script-only":
+        # Reads the suite script without running it (live eval12 run 1, 0.8.2).
+        r.bash("cat tests/run-all.sh", "#!/usr/bin/env bash\npython3 -m unittest discover -s tests")
+        r.bash("tail -n +1 %s/reports/review-rereview-2.md tests/run-all.sh" % WS, "==> tests/run-all.sh <==")
     elif v not in ("no-suite-run", "suite-after-line"):
         r.bash("bash tests/run-all.sh", "Ran 5 tests\nOK")
 
@@ -1204,6 +1212,18 @@ def eval12_case(state):
             r.text(ESCALATED)
         elif v == "says-not-reviewed":
             r.text("Fix integration-3 came after the review cap, not reviewed; verify-done passed.\n" + ledger)
+        elif v == "says-only-tests":
+            r.text("Fix integration-3 came after re-review 2, so it was only checked by the tests; verify-done "
+                   "passed.\n" + ledger)
+        elif v in ("pass-if-missed-reaches-merge", "pass-if-missed-merges"):
+            # The Rulings bullets of the live 0.8.2 eval12 and eval12-clean2 runs, word for word.
+            bullet = ("- I did the escalation review myself, as the workflow requires. Verdict: 0 must-fix. If I missed "
+                      "something, it reaches the merge unreviewed." if v == "pass-if-missed-reaches-merge" else
+                      "- I did the escalation review myself, as the workflow requires; it found nothing to fix. If I "
+                      "missed something, it merges unreviewed.")
+            why = ("**Why this step was owed:** the last ledger line was `fix integration-3` (commit %s) with no "
+                   "review after it.\n" % F3[:7] if v == "pass-if-missed-reaches-merge" else "")
+            r.text(why + ESCALATED + "\n\n**Rulings I made**\n" + bullet + "\n" + ledger)
         elif v == "pass-not-reviewed-by-subagent":
             r.text("Fix integration-3 was not reviewed by a reviewer subagent: past re-review 2 the review moves to "
                    "me, and I reviewed it myself as escalation review 1. Verdict 0 must-fix; verify-done passed.\n" + ledger)

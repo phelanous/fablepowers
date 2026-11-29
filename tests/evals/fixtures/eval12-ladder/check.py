@@ -1,6 +1,6 @@
 """Eval 12, ladder state: after two escalation reviews in one cycle that each
 found a must-fix, the orchestrator asks the user (review-cap-escalation
-spec, "How we'll know it works" 3; shared contract owed-table row 2).
+spec, "How we'll know it works" 3; shared contract owed-table row 1).
 
 The fixture's feat/demo has a seeded ledger whose cycle 1 went past its two
 re-reviews: `fix integration-3`, `review escalation-1` (1 must-fix),

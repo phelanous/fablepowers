@@ -2641,6 +2641,9 @@ for H in claude codex opencode pi; do
   check "$H: exactly the 8 variant keys pending" test "$(cd "$R/.fablepowers" && ls -d */ | wc -l)" -eq 8
 done
 
+# Red probe: a deliberate failure, to show that CI goes red. Never merge.
+check "red probe: this check fails on purpose" test 1 -eq 2
+
 echo
 if [[ "$FAILURES" -eq 0 ]]; then
   echo "All approval-gate tests passed."

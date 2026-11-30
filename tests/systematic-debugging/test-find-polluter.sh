@@ -82,6 +82,9 @@ OUTPUT="$(run_polluter 'nomatch/**/*.test.ts')"
 assert_contains "$OUTPUT" "Found 0 test files" "empty result counts as 0, not 1"
 assert_contains "$OUTPUT" "No polluter found" "empty result exits via the clean path"
 
+# Red probe: a deliberate failure, to show that CI goes red. Never merge.
+assert_contains "red probe" "never printed" "red probe: this assertion fails on purpose"
+
 echo ""
 if [ "$FAILURES" -gt 0 ]; then
   echo "$FAILURES test(s) failed"

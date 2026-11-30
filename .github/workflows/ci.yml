@@ -1,0 +1,124 @@
+# CI for every pull request into this repository.
+#
+# The job ids below (offline-gate, offline-rest, consistency, lint) are the
+# check names that the branch protection on main requires. Renaming, adding or
+# removing a job means changing the protection in the same sitting; otherwise
+# every pull request waits for a check that never comes, or a job runs that
+# nothing requires. Jobs carry no `name:`, since a display name would replace
+# the id in the check name.
+#
+# It runs on pull requests only. The protection refuses a pull request that is
+# behind main, so what merges is the tree that was tested here; a second run on
+# push would test the same tree again.
+#
+# Every pass/fail decision is made by ci/citool.py, so each step is one command
+# that also runs on a desktop (see CLAUDE.md). ci/test_workflow.py checks the
+# shape of this file.
+#
+# Left out on purpose:
+# - ruff: it is not clean today (hundreds of findings with its default rules,
+#   dozens even with the narrowest set), and a check that is always red is
+#   ignored as surely as one that is always green.
+# - the live evals (tests/evals/run-eval.sh): they run a real model session and
+#   bill real usage, so they stay manual runs.
+
+name: ci
+
+on: pull_request
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  offline-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tool versions
+        run: |
+          echo "bash $BASH_VERSION"
+          python3 --version
+          git --version
+      - name: Approval-gate suite
+        run: python3 ci/citool.py suites offline-gate
+
+  offline-rest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: tests/analysis/test-analyze.sh reads its baseline
+          # script from an older commit (git show 8419058:...).
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Exact: ci/citool.py reads what this version's test runner prints.
+          node-version: 26.13.1
+          package-manager-cache: false
+      - name: Tool versions
+        run: |
+          echo "bash $BASH_VERSION"
+          python3 --version
+          git --version
+          node --version
+      - name: The other offline suites
+        run: python3 ci/citool.py suites offline-rest
+
+  consistency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tool versions
+        run: |
+          echo "bash $BASH_VERSION"
+          python3 --version
+          git --version
+      - name: Unit tests of ci/
+        # unittest exits non-zero when no test ran (Python 3.12 and later).
+        run: python3 -m unittest discover -s ci -p 'test_*.py'
+      - name: Versions, changelog, generated Pi skills
+        run: python3 ci/citool.py consistency
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SHELLCHECK_VERSION: 0.11.0
+      # SHA-256 of shellcheck-v0.11.0.linux.x86_64.tar.xz from the release page.
+      SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install shellcheck (release binary, checksum verified)
+        run: |
+          archive="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/$archive"
+          echo "${SHELLCHECK_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict -
+          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-v${SHELLCHECK_VERSION}" >> "$GITHUB_PATH"
+      - name: Tool versions
+        run: |
+          echo "bash $BASH_VERSION"
+          python3 --version
+          git --version
+          shellcheck --version
+      - name: shellcheck -S warning over the tracked shell files
+        run: python3 ci/citool.py shellcheck

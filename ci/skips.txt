@@ -1,0 +1,23 @@
+# The pinned set of skips: every skip the offline suites report on the CI
+# runner, and nothing else. `python3 ci/citool.py suites <job>` fails if a suite
+# skips something not listed here, or if a listed skip does not happen.
+#
+# This list describes the CI runner. A machine that skips something the runner
+# does not (a missing tool, running as root) is fixed on that machine; this
+# list is never edited to make it pass there.
+#
+#   skip <entry point> <text>        a skip the suite reports, by its text: what
+#                                    follows SKIP:, [SKIP], "(skipped:" or "skip",
+#                                    or node's test name for a skipped test
+#   not-a-skip <entry point> <line>  a whole output line that contains "skip"
+#                                    but announces no skip; it must be printed
+#
+# Text is compared exactly, after colour codes and surrounding blanks are
+# removed. A line listed twice must be printed twice.
+
+# Needs ANALYZE_REAL=1 and a private session store; CI never sets it, and the
+# helper removes it from the suites' environment.
+skip tests/analysis/test-analyze.sh real ~/.claude/projects snapshot (set ANALYZE_REAL=1; needs ~/.claude/projects)
+
+# A section heading, not a skip.
+not-a-skip tests/scripts/test-session-timeline.sh Test 4: an agent file with no timestamped lines is skipped

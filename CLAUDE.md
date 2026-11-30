@@ -31,4 +31,6 @@ SHELLCHECK_VERSION=0.11.0 python3 ci/citool.py shellcheck   # lint (needs shellc
 - Skips are pinned in `ci/skips.txt`: a skip that is not listed, or a listed
   skip that did not happen, fails the job. The list describes the CI runner;
   a machine that skips more is fixed, not the list.
-- Read a failed job's log with `gh run view --log-failed`.
+- Read a failed job's log with `gh run view <run-id> --log-failed`. Outside a
+  terminal `gh` needs the run id: it is in the link `gh pr checks` prints for
+  each check (`.../actions/runs/<run-id>/job/<job-id>`).

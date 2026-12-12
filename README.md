@@ -440,7 +440,12 @@ bash tests/analysis/test-fixture-privacy.sh             # analysis fixtures carr
 bash tests/scripts/test-session-timeline.sh             # session-timeline.py concurrency report
 bash tests/subagent-execution/test-plan-waves.sh        # plan-waves wave script
 bash tests/evals/test-checkers.sh                       # live-eval checkers against offline fixtures
+python3 -m unittest discover -s ci -p 'test_*.py'       # the CI helper and the workflow's shape
 ```
+
+CI (`.github/workflows/ci.yml`) runs all of these on every pull request,
+together with a version and changelog consistency check and shellcheck; the
+commands for each job are in [`CLAUDE.md`](CLAUDE.md).
 
 The live evals of the parallel-execution and review-cycle rules (headless
 `claude -p` on fixture repos) are manual runs, not part of these suites: each one bills your Claude

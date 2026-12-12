@@ -1,0 +1,22 @@
+# Which CI job runs which offline suite: one `<job id> <entry point>` per line,
+# run in this order by `python3 ci/citool.py suites <job id>`.
+#
+# Every entry point on disk (tests/*/test-*.sh, tests/*/run.sh) must be listed
+# exactly once, or both jobs fail before running anything. A new suite also
+# needs its output form in FORMS in ci/citool.py. The job ids are check names
+# that the branch protection on main requires: see .github/workflows/ci.yml.
+# tests/evals/run-eval.sh is the live-eval runner (it bills real usage) and is
+# never run by CI.
+
+offline-gate tests/hooks/test-approval-gate.sh
+
+offline-rest tests/systematic-debugging/test-find-polluter.sh
+offline-rest tests/integration-review/test-review-package.sh
+offline-rest tests/hooks/test-session-start.sh
+offline-rest tests/opencode/run.sh
+offline-rest tests/pi/run.sh
+offline-rest tests/analysis/test-analyze.sh
+offline-rest tests/analysis/test-fixture-privacy.sh
+offline-rest tests/scripts/test-session-timeline.sh
+offline-rest tests/subagent-execution/test-plan-waves.sh
+offline-rest tests/evals/test-checkers.sh

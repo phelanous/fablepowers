@@ -549,6 +549,7 @@ test('prompt approve (quoted, as opencode run sends it) -> approved; context app
   assert.ok(ev.prompt.text.startsWith('"/fablepowers:approve"\n\n'));
   assert.match(ev.prompt.text, /approval is recorded/);
   assert.match(ev.prompt.text, /fablepowers:implementation-plan/, 'SF11 next step');
+  assert.match(ev.prompt.text, /follow the after-approval line of your brief without asking again/, 'next-step sentence');
   const after = permSub(repo, 'fablepowers-implementer');
   await hook('permission.evaluate')(after);
   assert.equal(after.effect, 'ask', 'approved: dispatch allowed');
@@ -644,6 +645,9 @@ test('question path: Approve answer to the two-option question -> approved via q
   const a = JSON.parse(fs.readFileSync(fp(repo, 'qq', 'approved'), 'utf8'));
   assert.equal(a.via, 'question');
   assert.match(ev.result.content.at(-1).text, /the user approved design/);
+  assert.match(ev.result.content.at(-1).text, /the approval is recorded/);
+  assert.match(ev.result.content.at(-1).text, /follow the after-approval line of your brief without asking again/, 'next-step sentence');
+  assert.match(ev.result.content.at(-1).text, /fablepowers:implementation-plan/);
 });
 
 test('patch adds (C12): existed stat in before, consumed in after; entry dropped on an error result', async () => {
@@ -817,7 +821,7 @@ test('npm pack --dry-run lists exactly the intended files', { skip: spawnSync('n
   const want = [...git, 'opencode/index.js', 'index.js', 'package.json', 'README.md', 'LICENSE', 'NOTICE', 'hooks/session-start', 'hooks/approval_gate.py'].sort();
   assert.deepEqual(got, [...new Set(want)].sort());
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.8.1');
+  assert.equal(pkg.version, '0.8.2');
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.main, 'opencode/index.js');
 });

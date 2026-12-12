@@ -2641,6 +2641,104 @@ for H in claude codex opencode pi; do
   check "$H: exactly the 8 variant keys pending" test "$(cd "$R/.fablepowers" && ls -d */ | wc -l)" -eq 8
 done
 
+echo "46. After-approval step: every recorded approval carries the next-step sentence"
+
+# Substrings of the shared next-step sentence (approval_gate.next_step).
+NS_LINE="follow the after-approval line of your brief without asking again"
+NS_TAIL="With no such line, continue unless the user asked only for a spec."
+# Every gate output of this section is appended here for obligation 4.
+NS_LOG="$TEST_ROOT/next-step-outputs"; : > "$NS_LOG"
+ns_log() { printf '%s\n' "$OUT" >> "$NS_LOG"; }
+# cc_ctx: the additionalContext of a Claude Code answer ("" if none).
+cc_ctx() { printf '%s' "$OUT" | python3 -c 'import json,sys
+raw = sys.stdin.read()
+print(json.loads(raw).get("hookSpecificOutput", {}).get("additionalContext", "") if raw.strip() else "")'; }
+# has_next_step <text> <skill>: the sentence and the skill name are in the text.
+has_next_step() { [[ "$1" == *"the approval is recorded"* && "$1" == *"$NS_LINE"* && "$1" == *"$NS_TAIL"* && "$1" == *"$2"* ]]; }
+pi_next_step() { has_next_step "$1" "the fablepowers-implementation-plan skill" && [[ "$1" != *"fablepowers:implementation-plan"* ]]; }
+no_next_step() { [[ "$1" != *"after-approval line"* ]]; }
+
+# Claude Code: Approve answer, one pending design, spec present.
+R="$TEST_ROOT/n1"; new_repo "$R"
+create_spec "$R" docs/specs/n.md
+run_gate PostToolUse AskUserQuestion post-ask CWD="$R" ANSWER="Changes needed"; ns_log
+check "claude: Changes needed: no next step" no_next_step "$OUT"
+run_gate PostToolUse AskUserQuestion post-ask-three-options CWD="$R"; ns_log
+check "claude: three options answered Approve: nothing recorded, no next step" \
+  bash -c '[[ ! -e "$1" && "$2" != *"after-approval line"* ]]' _ "$R/.fablepowers/n/approved" "$OUT"
+# Several questions, the approval question first: recorded as with one question.
+MQ='d["tool_response"]["questions"].append({"question": "Also?", "header": "x", "options": [{"label": "Yes", "description": "y"}, {"label": "No", "description": "n"}], "multiSelect": False}); d["tool_response"]["answers"]["Also?"] = "No"'
+# Approval question second: as today (only the first question is read), nothing recorded.
+run_gate_json PostToolUse AskUserQuestion "$(payload post-ask CWD="$R" ANSWER=Approve | MQ="$MQ" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin); exec(os.environ["MQ"]); d["tool_response"]["questions"].reverse(); print(json.dumps(d))')"; ns_log
+check "claude: approval question second of two: nothing recorded, no next step" \
+  bash -c '[[ ! -e "$1" && "$2" != *"after-approval line"* ]]' _ "$R/.fablepowers/n/approved" "$OUT"
+run_gate PostToolUse AskUserQuestion post-ask CWD="$R" ANSWER="Approve"; ns_log
+expect "claude: Approve, one pending" context
+check "  context: recorded, the next-step sentence, fablepowers:implementation-plan" \
+  has_next_step "$(cc_ctx)" "fablepowers:implementation-plan"
+check "  first sentence unchanged" bash -c '[[ "$1" == "fablepowers approval gate: the user approved design \`docs/specs/n.md\`; the approval is recorded. Tell the user"* ]]' _ "$(cc_ctx)"
+
+R="$TEST_ROOT/n1m"; new_repo "$R"
+create_spec "$R" docs/specs/m.md
+run_gate_json PostToolUse AskUserQuestion "$(payload post-ask CWD="$R" ANSWER=Approve | MQ="$MQ" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin); exec(os.environ["MQ"]); print(json.dumps(d))')"; ns_log
+check "claude: approval question first of two: recorded via question" test "$(json_field "$R/.fablepowers/m/approved" via)" == '"question"'
+check "  context carries the next step" has_next_step "$(cc_ctx)" "fablepowers:implementation-plan"
+
+# Claude Code not-recorded answers: no sentence.
+R="$TEST_ROOT/n2"; new_repo "$R"
+run_gate PostToolUse AskUserQuestion post-ask CWD="$R" ANSWER="Approve"; ns_log
+check "claude: nothing pending: not recorded, no next step" bash -c '[[ "$1" == *"not recorded"* && "$1" != *"after-approval line"* ]]' _ "$(cc_ctx)"
+create_spec "$R" docs/specs/a.md; create_spec "$R" docs/specs/b.md
+run_gate PostToolUse AskUserQuestion post-ask CWD="$R" ANSWER="Approve"; ns_log
+check "claude: several pending: not recorded, no next step" bash -c '[[ "$1" == *"not recorded"* && "$1" != *"after-approval line"* ]]' _ "$OUT"
+R="$TEST_ROOT/n3"; new_repo "$R"
+create_spec "$R" docs/specs/gone.md; rm "$R/docs/specs/gone.md"
+run_gate PostToolUse AskUserQuestion post-ask CWD="$R" ANSWER="Approve"; ns_log
+check "claude: spec missing: not recorded, no next step" bash -c '[[ "$1" == *"not recorded"* && "$1" != *"after-approval line"* ]]' _ "$OUT"
+
+# OpenCode: question, prompt and command approvals.
+R="$TEST_ROOT/n4"; new_repo "$R"
+occreate "$R" docs/specs/q.md
+ocq "$R" "Changes needed"; ns_log
+check "opencode: Changes needed: no next step" no_next_step "$OUT"
+OC_EDIT='d["input"]["questions"][0]["options"].append({"label": "Later"})'; ocq "$R" Approve; OC_EDIT=""; ns_log
+check "opencode: third option answered Approve: nothing recorded, no next step" \
+  bash -c '[[ ! -e "$1" && "$2" != *"after-approval line"* ]]' _ "$R/.fablepowers/q/approved" "$OUT"
+OC_EDIT='d["parent_id"] = "ses_parent"'; ocq "$R" Approve; OC_EDIT=""; ns_log
+check "opencode: non-root Approve: not recorded, no next step" \
+  bash -c '[[ "$1" == *"not recorded"* && "$1" != *"after-approval line"* && ! -e "$2" ]]' _ "$(oc_text)" "$R/.fablepowers/q/approved"
+ocq "$R" Approve; ns_log
+oc_expect "opencode: Approve, known root, one pending" context
+check "  context: recorded, the next-step sentence, fablepowers:implementation-plan" \
+  has_next_step "$(oc_text)" "fablepowers:implementation-plan"
+check "  first sentence unchanged" bash -c '[[ "$1" == "fablepowers approval gate: the user approved design \`docs/specs/q.md\`; the approval is recorded. Tell the user"* ]]' _ "$(oc_text)"
+R="$TEST_ROOT/n5"; new_repo "$R"
+occreate "$R" docs/specs/p.md
+ocprompt "$R" "/fablepowers:approve"; ns_log
+check "opencode: prompt approve: the next-step sentence" has_next_step "$(oc_text)" "fablepowers:implementation-plan"
+occreate "$R" docs/specs/c.md
+occmd "$R" approve ""; ns_log
+check "opencode: command approve: the next-step sentence" has_next_step "$(oc_text)" "fablepowers:implementation-plan"
+
+# Pi: approval tool and command.
+R="$TEST_ROOT/n6"; new_repo "$R"
+picreate "$R" docs/specs/t.md
+piq "$R" "Changes needed" t; ns_log
+check "pi: Changes needed: no next step" no_next_step "$(oc_text)"
+piq "$R" Approve t; ns_log
+check "pi: approval tool Approve: the next-step sentence, fablepowers-implementation-plan" pi_next_step "$(oc_text)"
+picreate "$R" docs/specs/u.md
+picmd "$R" approve ""; ns_log
+check "pi: command approve: the next-step sentence, fablepowers-implementation-plan" pi_next_step "$(oc_text)"
+
+# Obligation 4: the old wording is gone from every output above and from the gate.
+check "no output of this section says 'then continue the workflow'" bash -c '! grep -q "then continue the workflow" "$1"' _ "$NS_LOG"
+check "the gate source does not say 'then continue the workflow'" bash -c '! grep -q "then continue the workflow" "$1"' _ "$GATE_PY"
+
 echo
 if [[ "$FAILURES" -eq 0 ]]; then
   echo "All approval-gate tests passed."

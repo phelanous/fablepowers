@@ -2735,6 +2735,41 @@ picreate "$R" docs/specs/u.md
 picmd "$R" approve ""; ns_log
 check "pi: command approve: the next-step sentence, fablepowers-implementation-plan" pi_next_step "$(oc_text)"
 
+# Approve with nothing pending (OpenCode command and prompt, Pi command): the command is still
+# the approval of a design under discussion, so the context defers to the after-approval line
+# instead of continuing unconditionally.
+# nothing_pending_step <text> <skill>: says nothing is pending, follows the line, never "then continue with".
+nothing_pending_step() { [[ "$1" == *"nothing is pending"* && "$1" == *"nothing to record"* && "$1" == *"after-approval line"* \
+  && "$1" == *"$NS_TAIL"* && "$1" == *"$2"* && "$1" != *"then continue with"* ]]; }
+pi_nothing_pending_step() { nothing_pending_step "$1" "the fablepowers-implementation-plan skill" && [[ "$1" != *"fablepowers:implementation-plan"* ]]; }
+R="$TEST_ROOT/n7"; new_repo "$R"
+occmd "$R" approve ""; ns_log
+check "opencode: command approve, nothing pending: follows the after-approval line" \
+  nothing_pending_step "$(oc_text)" "fablepowers:implementation-plan"
+ocprompt "$R" "/fablepowers:approve"; ns_log
+check "opencode: prompt approve, nothing pending: follows the after-approval line" \
+  nothing_pending_step "$(oc_text)" "fablepowers:implementation-plan"
+occmd "$R" withdraw ""; ns_log
+check "opencode: command withdraw, nothing pending: no next step" no_next_step "$(oc_text)"
+picmd "$R" approve ""; ns_log
+check "pi: command approve, nothing pending: follows the after-approval line" \
+  pi_nothing_pending_step "$(oc_text)"
+picmd "$R" withdraw ""; ns_log
+check "pi: command withdraw, nothing pending: no next step" no_next_step "$(oc_text)"
+
+# design-spec step 8: the opening prohibition is scoped to before the approval is recorded,
+# and both after-approval line forms are present.
+check "design-spec: no unscoped 'in the same turn as writing the spec' prohibition; both line forms" \
+  python3 - "$SKILLS_DIR/design-spec/SKILL.md" <<'EOF'
+import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+assert "in the same turn as writing the spec" not in t, "unscoped prohibition still present"
+assert "Before the user's approval is recorded, do not invoke `fablepowers:implementation-plan`" in t
+assert "`After approval: I write the implementation plan and build it.`" in t
+assert "`After approval: I stop here; the approved spec is the deliverable.`" in t
+assert "not in the spec file" in t, "small-tier ruling missing"
+EOF
+
 # Obligation 4: the old wording is gone from every output above and from the gate.
 check "no output of this section says 'then continue the workflow'" bash -c '! grep -q "then continue the workflow" "$1"' _ "$NS_LOG"
 check "the gate source does not say 'then continue the workflow'" bash -c '! grep -q "then continue the workflow" "$1"' _ "$GATE_PY"

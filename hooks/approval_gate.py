@@ -127,7 +127,9 @@ and rules:
 OpenCode messages name `/fablepowers:approve [key]` and the approval question;
 every recorded approval (question, prompt, command) ends with the next-step
 sentence (next_step): follow the brief's after-approval line without asking
-again.
+again. An approve (prompt, command) with nothing pending records nothing and
+says so; for a design under discussion it defers to that same line
+(nothing_pending_step).
 
 Pi branch. A payload is Pi's iff `harness` is "pi"; the extension
 (pi/fablepowers.ts) builds it and runs this file directly. Every payload has
@@ -162,7 +164,9 @@ including "tui" (both fail closed). Same markers, states and rules:
 Pi messages name `fablepowers_ask_approval` and `/fablepowers:approve [key]`;
 every recorded approval (tool, command) ends with the next-step sentence
 (next_step, Pi skill names): follow the brief's after-approval line without
-asking again.
+asking again. An approve command with nothing pending records nothing and says
+so; for a design under discussion it defers to that same line
+(nothing_pending_step).
 
 FABLEPOWERS_GATE=off: never deny; would-be denials go to .fablepowers/gate.log.
 Malformed payloads and internal errors allow (fail open) and are logged there.
@@ -230,6 +234,16 @@ def next_step(skill):
             "without asking again: if it said you continue, write the implementation plan with %s (or, "
             "when the approved design already has a plan, execute it); if it said you stop at the spec, "
             "stop. With no such line, continue unless the user asked only for a spec." % skill)
+
+
+def nothing_pending_step(skill):
+    """What an approve command with nothing pending tells the model (OpenCode, Pi): the command is
+    still the approval of a design under discussion, and the brief's after-approval line decides."""
+    return ("If a design is under discussion in this conversation, the command is still the user's "
+            "approval of it: tell the user the gate had nothing to record, then follow the after-approval "
+            "line of your brief: if it said you continue, write the implementation plan with %s; if it said "
+            "you stop at the spec, stop. With no such line, continue unless the user asked only for a spec."
+            % skill)
 
 
 CC_NEXT_STEP = next_step("fablepowers:implementation-plan")
@@ -1349,9 +1363,7 @@ def oc_act(top, verb, arg):
     """Approve or withdraw from a command or a prompt; the context dict."""
     pending = pending_designs(top)
     if not pending:
-        extra = (" If a design is under discussion in this conversation, the command is still the user's "
-                 "approval of it: tell the user the gate had nothing to record, then continue with "
-                 "fablepowers:implementation-plan." if verb == "approve" else "")
+        extra = (" " + nothing_pending_step("fablepowers:implementation-plan") if verb == "approve" else "")
         return {"context": "fablepowers approval gate: nothing is pending, so `/fablepowers:%s` recorded "
                            "nothing.%s" % (verb, extra)}
     key = pick(pending, arg)
@@ -1666,9 +1678,8 @@ def pi_command(top, payload, cwd):
     arg = arg.strip() if isinstance(arg, str) else ""
     pending = pending_designs(top)
     if not pending:
-        extra = (" If a design is under discussion in this conversation, the command is still the user's "
-                 "approval of it: tell the user the gate had nothing to record, then continue with the "
-                 "fablepowers-implementation-plan skill." if verb == "approve" else "")
+        extra = (" " + nothing_pending_step("the fablepowers-implementation-plan skill")
+                 if verb == "approve" else "")
         return {"context": "fablepowers approval gate: nothing is pending, so `/fablepowers:%s` recorded "
                            "nothing.%s" % (verb, extra)}
     key = pick(pending, arg)

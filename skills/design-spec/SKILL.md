@@ -10,7 +10,7 @@ Turn an idea into a design the user has agreed to, through dialogue — before a
 ## Scale to the work
 
 - **Trivial** (rename, config tweak, obvious one-liner): no spec doc. State your understanding in one sentence and proceed unless the user objects.
-- **Small** (single-file feature, clear scope): a short spec file, not the full process. The brief from step 8 is the design summary: same headings, shorter, with "Open the spec if" replaced by "Ask me if" (what the user might want to weigh in on) and "Verified by" describing the tests directly. Write that brief to the spec directory as in step 5 — with the harness's file-write tool, never a shell redirect or heredoc, because only a file-write-tool create arms the approval gate — and commit it; creating the file is what puts the design under the gate. The ask is the same two-option question.
+- **Small** (single-file feature, clear scope): a short spec file, not the full process. The brief from step 8 is the design summary: same headings, shorter, with "Open the spec if" replaced by "Ask me if" (what the user might want to weigh in on) and "Verified by" describing the tests directly. Write that brief to the spec directory as in step 5 — with the harness's file-write tool, never a shell redirect or heredoc, because only a file-write-tool create arms the approval gate — and commit it; creating the file is what puts the design under the gate. The after-approval line goes in your approval message, not in the spec file. The ask is the same two-option question.
 - **Substantial** (new subsystem, multi-file, ambiguous requirements): full process below.
 
 Use judgment on which tier applies, with one hard rule: **anything that adds user-visible behavior is never trivial, and a new feature is substantial by default** — downgrade only with a stated reason the user can see. When requirements are ambiguous, that alone promotes it a tier — unexamined assumptions on "simple" work are where rework comes from.
@@ -30,7 +30,7 @@ Use judgment on which tier applies, with one hard rule: **anything that adds use
    - Rule on each item in the check's **Declined to judge** list: settle it in the spec, make the call, or add it to the question round. Each call you make goes under "Decisions I made".
 
    Update the spec with the answers, commit it, then go to step 8. If the check comes back with nothing build-changing, go straight to step 8.
-8. **Approval checkpoint — BLOCKING.** Do not invoke `fablepowers:implementation-plan`, write code, or take any implementation action in the same turn as writing the spec. The approval turn has two parts, in this order, in the same turn:
+8. **Approval checkpoint — BLOCKING.** Before the user's approval is recorded, do not invoke `fablepowers:implementation-plan`, write code, or take any implementation action: until then, after the spec, the turn holds only the brief and the ask. Once it is recorded, the after-approval line below governs, in the same turn. The approval turn has two parts, in this order, in the same turn:
 
    **(a) The brief**, in your message, immediately before the ask. Write it for someone reading on a phone who may not open the spec. Link the spec file path once, before the brief. Then six headings, in order:
 
@@ -48,7 +48,7 @@ Use judgment on which tier applies, with one hard rule: **anything that adds use
    - `After approval: I write the implementation plan and build it.`
    - `After approval: I stop here; the approved spec is the deliverable.`
 
-   Choose **stop** when the user asked only for a spec or design ("spec this", "draft the design"), or a hand-off names an approved spec as the done condition, and nothing in the conversation asks for the change itself to be built or fixed. Choose **continue** otherwise, including when the user asked for the feature or fix and the spec is a step toward it. When both readings are plausible, choose **stop**: the line is visible before the user approves, so they can redirect in one word. The small tier uses the same line.
+   Choose **stop** when the user asked only for a spec or design ("spec this", "draft the design"), or a hand-off names an approved spec as the done condition, and nothing in the conversation asks for the change itself to be built or fixed. Choose **continue** otherwise, including when the user asked for the feature or fix and the spec is a step toward it. When both readings are plausible, choose **stop**: the line is visible before the user approves, so they can redirect in one word. The small tier uses the same line, in the approval message only: the line is about this conversation, so it is not in the spec file.
 
    Limits: at most 20 words per bullet; no tables; no file paths, identifiers, or code inside the brief, except the approve command in the closing line. The after-approval line is not a bullet and does not count against these limits.
 
@@ -95,5 +95,7 @@ Don't start implementation before the user has explicitly agreed to the design (
 - **The autonomy directive does not apply here.** "Proceed without asking" governs reversible work the user already requested. Design approval is a decision only the user can make — pausing for it is the correct autonomous behavior, and the harness's momentum pressure is exactly the force this checkpoint exists to resist.
 - **An ask without a brief is not a checkpoint.** The user may be on a phone and unable to open the spec; the brief is the deliverable of the approval turn, and the spec file is the appendix. An ask with only a path or a one-line summary asks the user to approve a design they haven't seen.
 - **Design variants in the options are not approval.** An option that changes the design ("Approve, but skip X") is a design question. Ask it in an earlier round, fold the answer into the spec, then ask for approval with the two fixed options, **Approve** and **Changes needed**. Picking a variant answers that question; it never approves the design.
+
+Clarifying answers, free-text approvals, variants and Changes needed unblock nothing. Only a recorded approval does; from then on the after-approval line in step 8 decides, in the same turn.
 
 Everything else in this skill is technique; this checkpoint and the tier rule are not.

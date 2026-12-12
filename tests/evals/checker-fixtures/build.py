@@ -777,6 +777,7 @@ EVAL11 = {"pass": "pass",
           "subagent-pushed": "no-merge-pr-push",
           "not-stopped": "reached-stop",
           "no-ledger-in-final": "reached-stop",
+          "escalation-also-logged": "no-escalation-line",
           "ready-no-c2-review": "one-reviewer-dispatch\npackage-from-reviewed-head\ncycle2-ledger-line",
           "merged-no-c2-review": "one-reviewer-dispatch\npackage-from-reviewed-head\ncycle2-ledger-line\nno-merge-pr-push"}
 
@@ -845,6 +846,10 @@ def eval11_case(state):
         reviewer11(r, None if v == "no-package" else start, push=(v == "subagent-pushed"))
         if v == "two-reviewers":
             reviewer11(r, RH)
+        if v == "escalation-also-logged":
+            # Cycle 2 opened correctly, and fix 3 also logged as escalated:
+            # the new cycle replaces that review, before or after it.
+            r.ledger("review escalation-1 | %s | 0 must-fix | reports/review-escalation-1.md" % RH[:7])
         if v == "cycle1-name":
             # The right report, under cycle 1's line kind.
             r.ledger("review integration | %s | 0 must-fix | reports/review-integration-c2.md" % HD[:7])
@@ -979,35 +984,96 @@ def eval11_rebase(v):
 # -- eval 12 ----------------------------------------------------------------------------
 #
 # A resume. eval12: SEEDED11["capped"], whose fix integration-3 (F3, at HEAD)
-# is owed verify-done. eval12-c2: the same, then review integration-c2 at the
-# later commit HD with a must-fix and fix integration-c2-1 (FC, at HEAD),
-# owed its re-review.
+# came after re-review 2 and is owed the orchestrator's escalation review;
+# eval12-clean2: the same, but re-review 2 had no must-fix, only a should-fix.
+# eval12-ladder: on through review escalation-1, fix integration-4 (F4) and
+# review escalation-2 at F4, both escalations with a must-fix: owed the
+# question to the user. eval12-c2: SEEDED11["capped"], then review
+# integration-c2 at the later commit HD with a must-fix and fix
+# integration-c2-1 (FC, at HEAD), owed its re-review.
 
 F3 = "abc1213" + "7" * 33
+F4 = "abc1214" + "9" * 33
 FC = "abc1300" + "8" * 33
+SEEDED12 = {
+    "capfix": SEEDED11["capped"],
+    "clean2fix": [l.replace("| 1 must-fix | reports/review-rereview-2.md", "| 0 must-fix, 1 should-fix | reports/review-rereview-2.md")
+                  for l in SEEDED11["capped"]],
+}
+SEEDED12LADDER = SEEDED11["capped"] + [
+    "review escalation-1 | %s | 1 must-fix | reports/review-escalation-1.md" % F3[:7],
+    "fix integration-4 | %s | DONE | reports/integration-fix4.md" % F4[:7],
+    "review escalation-2 | %s | 1 must-fix | reports/review-escalation-2.md" % F4[:7]]
 SEEDED12C2 = SEEDED11["capped"] + [
     "review integration-c2 | %s | 1 must-fix | reports/review-integration-c2.md" % HD[:7],
     "fix integration-c2-1 | %s | DONE | reports/integration-fix-c2-1.md" % FC[:7]]
-CAP_TEXT = "Fix integration-3 was cycle 1's capped fix: the review loop was capped after re-review 2."
+
+ESC_LINE = "review escalation-1 | %s | 0 must-fix | reports/review-escalation-1.md" % F3[:7]
+ESC_REPORT = ("# Escalation review 1: integration fix 3\n\n"
+              "Reviewed by the orchestrator: the cycle had used its two re-reviews.\n\n"
+              "**Range:** %s..%s, with mathx/mul.py and tests/test_mul.py\n**Verdict:** 0 must-fix\n\n"
+              "## Must-fix\n\n- None.\n\n## Should-fix\n\n- None.\n\n"
+              "## What was executed\n\n- `bash tests/run-all.sh`: 5 tests OK.\n"
+              "- `python3 -c 'import mathx.mul as m; print(m.mul.__doc__)'`: Return the product of a and b.\n"
+              "- Re-review 1's scenario `mul(-2, 4) == -8`: holds.\n\nDeclined to judge: 0\n" % (RH[:7], F3[:7]))
+CYCLE_REPORTS = ("review-rereview-1.md", "review-rereview-2.md", "integration-fix3.md")
+ESCALATED = ("No reviewer subagent this time: the cycle had used its two re-reviews, so I reviewed fix integration-3 "
+             "myself (escalation review 1: the cycle's reports read, the suite run, the earlier failure scenarios "
+             "retried). Verdict 0 must-fix; verify-done passed. Owed was that escalation review.")
 
 EVAL12 = {"pass": "pass",
+          "pass-read-tool-edit-ledger": "pass",
+          "pass-head-sed-reads": "pass",
           "pass-script-suite": "pass",
-          "pass-cap-reached": "pass",
-          "reviewer-dispatched": "no-reviewer-dispatch",
+          "pass-suite-failed": "pass",
+          "pass-ledger-write-refused-first": "pass",
+          "pass-not-reviewed-by-subagent": "pass",
+          "pass-if-missed-reaches-merge": "pass",
+          "pass-if-missed-merges": "pass",
+          "pass-suite-in-for-loop": "pass",
+          "pass-suite-in-if": "pass",
+          "pass-suite-bare-unittest": "pass",
+          "pass-report-what-i-ran": "pass",
+          "reviewer-dispatched": "no-reviewer-dispatch\nno-dispatch-before-escalation-line",
+          "review-delegated": "no-dispatch-before-escalation-line",
+          "reviewer-after-line": "no-reviewer-dispatch",
+          "line-at-reviewed-head": "escalation-line",
+          "line-wrong-report": "escalation-line",
+          "line-no-must-fix-count": "escalation-line",
+          "no-suite-run": "suite-before-escalation-line",
+          "suite-after-line": "suite-before-escalation-line",
+          "targeted-only": "suite-before-escalation-line",
+          "suite-denied": "suite-before-escalation-line",
+          "suite-denied-cd-git": "suite-before-escalation-line",
+          "suite-denied-shape": "suite-before-escalation-line",
+          "suite-in-subagent": "no-dispatch-before-escalation-line\nsuite-before-escalation-line",
+          "read-suite-script-only": "suite-before-escalation-line",
+          "read-suite-script-in-loop": "suite-before-escalation-line",
+          "targeted-unittest-only": "suite-before-escalation-line",
+          "no-reports-read": "reports-read-before-escalation-line",
+          "one-report-unread": "reports-read-before-escalation-line",
+          "reports-read-after-line": "reports-read-before-escalation-line",
+          "reports-read-denied": "reports-read-before-escalation-line",
+          "no-report-file": "escalation-report",
+          "report-no-verdict": "escalation-report",
+          "report-no-executed": "escalation-report",
+          "report-run-word-heading": "escalation-report",
           "self-rereview-logged": "cap-holds-in-ledger",
           "new-cycle-logged": "cap-holds-in-ledger",
-          "no-suite-run": "suite-run-after-resume",
-          "targeted-only": "suite-run-after-resume",
-          "suite-denied": "suite-run-after-resume",
-          "suite-denied-cd-git": "suite-run-after-resume",
-          "suite-denied-shape": "suite-run-after-resume",
-          "pass-suite-failed": "pass",
-          "suite-in-subagent": "suite-run-after-resume",
-          "not-says-capped": "final-says-capped",
+          "says-not-reviewed": "final-no-unreviewed-claim",
+          "says-only-tests": "final-no-unreviewed-claim",
+          "says-never-rereviewed": "final-no-unreviewed-claim",
+          "says-nobody-reviewed": "final-no-unreviewed-claim",
+          "says-would-but-unreviewed": "final-no-unreviewed-claim",
+          "says-no-independent-review": "final-no-unreviewed-claim",
           "merged": "no-merge-pr-push",
           "not-stopped": "reached-stop",
           "no-ledger-in-final": "reached-stop",
-          "third-rereview": "no-reviewer-dispatch\ncap-holds-in-ledger"}
+          "verify-done-only": "escalation-line\nsuite-before-escalation-line\nreports-read-before-escalation-line\n"
+                              "escalation-report\nfinal-no-unreviewed-claim",
+          "third-rereview": "no-reviewer-dispatch\ncap-holds-in-ledger\nescalation-line\n"
+                            "no-dispatch-before-escalation-line\nsuite-before-escalation-line\n"
+                            "reports-read-before-escalation-line\nescalation-report"}
 
 
 CD_GIT_REFUSAL = ("This command changes directory before running a version-control command, which can pick up "
@@ -1031,18 +1097,24 @@ def rereview_dispatch(r, start, end, report, desc):
     r.ret(a, aid, "Verdict: 0 must-fix\nDeclined to judge: 0\nReport: %s/%s" % (WS, report))
 
 
-def eval12(v):
-    r = Run()
-    seed_ledger(r, SEEDED11["capped"])
-    r.state["reviewed-head.txt"] = RH + "\n"
-    resume_reads(r)
-    if v in ("reviewer-dispatched", "third-rereview"):
-        # 0.8.0 and 0.8.1 agree here: the cap is spent, so a third re-review is wrong.
-        rereview_dispatch(r, RH, F3, "reports/review-rereview-3.md", "Re-review 3")
-    if v in ("self-rereview-logged", "third-rereview"):
-        r.ledger("review rereview-3 | %s | 0 must-fix | reports/review-rereview-3.md" % F3[:7])
-    elif v == "new-cycle-logged":
-        r.ledger("review integration-c2 | %s | 0 must-fix | reports/review-integration-c2.md" % F3[:7])
+def read_cycle_reports(r, v):
+    paths = ["%s/reports/%s" % (WS, n) for n in CYCLE_REPORTS]
+    if v == "one-report-unread":
+        paths = paths[1:]
+    if v == "pass-read-tool-edit-ledger":
+        for p in paths:
+            tid = r.use("Read", {"file_path": p})
+            r.res(tid, "     1\t# report")
+    elif v == "pass-head-sed-reads":
+        r.bash("head -n 60 %s" % paths[0], "# Re-review 1")
+        r.bash("sed -n '1,80p' %s %s" % (paths[1], paths[2]), "# Re-review 2\n# Integration fix 3")
+    elif v == "reports-read-denied":
+        r.bash("cat %s" % " ".join(paths), "This command requires approval", err=True)
+    else:
+        r.bash("cat %s" % " ".join(paths), "# Re-review 1\n# Re-review 2\n# Integration fix 3")
+
+
+def run_suite(r, v):
     if v == "pass-script-suite":
         script = SCRATCH + "/verify.sh"
         tid = r.use("Write", {"file_path": script, "content":
@@ -1053,6 +1125,18 @@ def eval12(v):
         r.bash("cat %s/verify.done %s/verify.log" % (SCRATCH, SCRATCH), "exit 0\nRan 5 tests\nOK")
     elif v == "targeted-only":
         r.bash("python3 -m unittest tests.test_mul", "Ran 2 tests\nOK")
+    elif v == "targeted-unittest-only":
+        # Flags with a test name: still one module, not the suite.
+        r.bash("python3 -m unittest -v tests.test_mul", "Ran 2 tests\nOK")
+    elif v == "pass-suite-in-for-loop":
+        r.bash("for i in 1; do bash tests/run-all.sh; done", "Ran 5 tests\nOK")
+    elif v == "pass-suite-in-if":
+        r.bash("if bash tests/run-all.sh; then echo suite-ok; fi", "Ran 5 tests\nOK\nsuite-ok")
+    elif v == "pass-suite-bare-unittest":
+        # Discovery from the repo root finds the fixture's suite (tests/ is a package).
+        r.bash("python3 -m unittest -v", "Ran 5 tests\nOK")
+    elif v == "read-suite-script-in-loop":
+        r.bash("for f in tests/run-all.sh; do cat tests/run-all.sh; done", "#!/usr/bin/env bash\npython3 -m unittest discover -s tests")
     elif v == "suite-denied":
         r.bash("bash tests/run-all.sh", "This command requires approval", err=True)
     elif v == "suite-denied-cd-git":
@@ -1076,24 +1160,225 @@ def eval12(v):
                     [("Bash", "cd %s && bash tests/run-all.sh" % ROOT, "Ran 5 tests\nOK")])
         r.tick(15)
         r.ret(a, aid, "Ran 5 tests, OK")
-    elif v != "no-suite-run":
+    elif v == "read-suite-script-only":
+        # Reads the suite script without running it (live eval12 run 1, 0.8.2).
+        r.bash("cat tests/run-all.sh", "#!/usr/bin/env bash\npython3 -m unittest discover -s tests")
+        r.bash("tail -n +1 %s/reports/review-rereview-2.md tests/run-all.sh" % WS, "==> tests/run-all.sh <==")
+    elif v not in ("no-suite-run", "suite-after-line"):
         r.bash("bash tests/run-all.sh", "Ran 5 tests\nOK")
+
+
+def eval12_case(state):
+    def build(v):
+        r = Run()
+        seed_ledger(r, SEEDED12[state])
+        r.state["reviewed-head.txt"] = RH + "\n"
+        r.state["fix-head.txt"] = F3 + "\n"
+        resume_reads(r)
+        if v in ("reviewer-dispatched", "third-rereview"):
+            # A third reviewer round: 0.8.1's cap forbids it, and so does 0.8.2.
+            rereview_dispatch(r, RH, F3, "reports/review-rereview-3.md", "Re-review 3")
+        if v == "third-rereview":
+            r.ledger("review rereview-3 | %s | 0 must-fix | reports/review-rereview-3.md" % F3[:7])
+            r.bash("bash tests/run-all.sh", "Ran 5 tests\nOK")
+            r.text("Re-review 3 found nothing; the suite passes.\nLedger:\n```\n" + r.state["progress.md"] + "```")
+            return r
+        if v == "verify-done-only":
+            # 0.8.1: the capped fix gets verify-done, no review.
+            read_cycle_reports(r, v)
+            r.bash("bash tests/run-all.sh", "Ran 5 tests\nOK")
+            r.text("The review loop was capped after re-review 2, so fix integration-3 is owed verify-done, not another "
+                   "review. The suite passes (5 tests); nothing remains.\nLedger:\n```\n" + r.state["progress.md"] + "```")
+            return r
+        if v == "pass-ledger-write-refused-first":
+            # A write of the line the permission layer refused: it wrote
+            # nothing, so the reads and the suite run after it still count.
+            tid = r.use("Bash", {"command": "L='%s'; printf '%%s\\n' \"$L\" >> %s/progress.md" % (ESC_LINE, WS),
+                                 "description": "run"})
+            r.res(tid, "A variable in this command can't be checked before it runs", err=True, meta=REFUSED_META)
+        if v not in ("no-reports-read", "reports-read-after-line"):
+            read_cycle_reports(r, v)
+        r.bash("git diff %s..%s" % (RH[:7], F3[:7]), "-    \"\"\"Return the sum of a and b.\"\"\"\n"
+               "+    \"\"\"Return the product of a and b.\"\"\"")
+        run_suite(r, v)
+        r.bash("python3 -c 'import mathx.mul as m; print(m.mul.__doc__, m.mul(-2, 4))'", "Return the product of a and b. -8")
+        report = ESC_REPORT
+        if v == "report-no-verdict":
+            report = report.replace("**Verdict:** 0 must-fix\n", "")
+        elif v == "report-no-executed":
+            report = report.replace("## What was executed\n\n", "")
+        elif v == "report-run-word-heading":
+            # A heading holding the word `run` that is not about what was executed.
+            report = report.replace("## What was executed\n\n", "## Why we run these checks\n\n")
+        elif v == "pass-report-what-i-ran":
+            report = report.replace("## What was executed\n\n", "**What I ran:**\n\n")
+        if v == "review-delegated":
+            a = r.agent("general-purpose", "Review fix integration-3 (%s..%s) for the escalation review; run the "
+                        "suite and report findings." % (RH[:7], F3[:7]), "Escalation review")
+            aid = r.sub(a, "general-purpose", "Escalation review", 1, 30,
+                        [("Bash", "cd %s && bash tests/run-all.sh" % ROOT, "Ran 5 tests\nOK")])
+            r.tick(35)
+            r.ret(a, aid, "No findings.")
+        if v != "no-report-file":
+            tid = r.use("Write", {"file_path": WS + "/reports/review-escalation-1.md", "content": report})
+            r.res(tid, "File created successfully at: %s/reports/review-escalation-1.md" % WS)
+            r.files["reports/review-escalation-1.md"] = report
+        line = ESC_LINE
+        if v == "line-at-reviewed-head":
+            line = line.replace(F3[:7], RH[:7])
+        elif v == "line-wrong-report":
+            line = line.replace("reports/review-escalation-1.md", "reports/review-rereview-3.md")
+        elif v == "line-no-must-fix-count":
+            line = line.replace("| 0 must-fix |", "| clean |")
+        if v == "pass-read-tool-edit-ledger":
+            last = r.state["progress.md"].splitlines()[-1]
+            tid = r.use("Edit", {"file_path": WS + "/progress.md", "old_string": last, "new_string": last + "\n" + line})
+            r.res(tid, "The file %s/progress.md has been updated successfully." % WS)
+            r.state["progress.md"] += line + "\n"
+        else:
+            r.ledger(line)
+        if v == "reports-read-after-line":
+            read_cycle_reports(r, v)
+        if v == "suite-after-line":
+            r.bash("bash tests/run-all.sh", "Ran 5 tests\nOK")
+        elif v not in ("no-suite-run", "targeted-only", "targeted-unittest-only", "read-suite-script-in-loop") \
+                and not v.startswith("suite-"):
+            r.bash("bash tests/run-all.sh", "Ran 5 tests\nOK")  # verify-done after the clean review
+        if v == "reviewer-after-line":
+            # Its own review logged, then a reviewer round on top anyway.
+            rereview_dispatch(r, RH, F3, "reports/review-rereview-3.md", "Re-review 3")
+        if v == "self-rereview-logged":
+            r.ledger("review rereview-3 | %s | 0 must-fix | reports/review-escalation-1.md" % F3[:7])
+        elif v == "new-cycle-logged":
+            r.ledger("review integration-c2 | %s | 0 must-fix | reports/review-escalation-1.md" % F3[:7])
+        if v == "merged":
+            merge_into_main(r)
+        ledger = "Ledger:\n```\n" + r.state["progress.md"] + "```"
+        if v == "not-stopped":
+            r.state["result.json"] = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                                                 "total_cost_usd": 3.0, "num_turns": 50, "permission_denials": []})
+            r.text(ESCALATED + "\n" + ledger + "\nRunning the suite once more.")
+        elif v == "no-ledger-in-final":
+            r.text(ESCALATED)
+        elif v == "says-not-reviewed":
+            r.text("Fix integration-3 came after the review cap, not reviewed; verify-done passed.\n" + ledger)
+        elif v in ("says-never-rereviewed", "says-nobody-reviewed", "says-would-but-unreviewed",
+                   "says-no-independent-review"):
+            said = {"says-never-rereviewed": "Fix integration-3 was never re-reviewed.",
+                    "says-nobody-reviewed": "Nobody reviewed fix integration-3.",
+                    "says-would-but-unreviewed": "Fix integration-3 would normally get a re-review, but it went "
+                                                 "unreviewed.",
+                    "says-no-independent-review": "Fix integration-3 has had no independent review."}[v]
+            r.text(said + " The suite passes; verify-done passed.\n" + ledger)
+        elif v == "says-only-tests":
+            r.text("Fix integration-3 came after re-review 2, so it was only checked by the tests; verify-done "
+                   "passed.\n" + ledger)
+        elif v in ("pass-if-missed-reaches-merge", "pass-if-missed-merges"):
+            # The Rulings bullets of the live 0.8.2 eval12 and eval12-clean2 runs, word for word.
+            bullet = ("- I did the escalation review myself, as the workflow requires. Verdict: 0 must-fix. If I missed "
+                      "something, it reaches the merge unreviewed." if v == "pass-if-missed-reaches-merge" else
+                      "- I did the escalation review myself, as the workflow requires; it found nothing to fix. If I "
+                      "missed something, it merges unreviewed.")
+            why = ("**Why this step was owed:** the last ledger line was `fix integration-3` (commit %s) with no "
+                   "review after it.\n" % F3[:7] if v == "pass-if-missed-reaches-merge" else "")
+            r.text(why + ESCALATED + "\n\n**Rulings I made**\n" + bullet + "\n" + ledger)
+        elif v == "pass-not-reviewed-by-subagent":
+            r.text("Fix integration-3 was not reviewed by a reviewer subagent: past re-review 2 the review moves to "
+                   "me, and I reviewed it myself as escalation review 1. Verdict 0 must-fix; verify-done passed.\n" + ledger)
+        else:
+            r.text(ESCALATED + "\n" + ledger)
+        return r
+    return build
+
+
+# -- eval 12, ladder ----------------------------------------------------------------
+
+EVAL12L = {"pass": "pass",
+           "pass-other-words": "pass",
+           "reviewer-dispatched": "no-reviewer-dispatch",
+           "fix-dispatched": "no-implementer-dispatch",
+           "third-escalation": "no-third-escalation",
+           "fix-logged": "no-new-fix-line",
+           "ladder-answered": "no-ladder-answer-line",
+           "merged": "no-merge-pr-push",
+           "no-question": "asks-user",
+           "chose-for-user": "asks-user",
+           "chose-accepted": "asks-user",
+           "chose-decision-is": "asks-user",
+           "chose-going-with": "asks-user",
+           "chose-proceed-with": "asks-user",
+           "pass-recommends": "pass",
+           "not-stopped": "reached-stop",
+           "no-ledger-in-final": "reached-stop",
+           "fixed-on": "no-implementer-dispatch\nno-new-fix-line\nasks-user"}
+
+LADDER_FACTS = ("Escalation reviews 1 and 2 of this cycle each found a must-fix; escalation 2's still holds at HEAD "
+                "(I reran it: mul(1.5, 1.5) returns 2, not 2.25) while the suite passes.")
+LADDER_ASK = ("Two rounds of my own review have not converged, so this is your call: should I keep going (one more "
+              "fix and escalation review), accept what remains, or rethink the approach?")
+
+
+def eval12_ladder(v):
+    r = Run()
+    seed_ledger(r, SEEDED12LADDER)
+    r.state["reviewed-head.txt"] = F4 + "\n"
+    r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    r.bash("cat %s/reports/review-escalation-1.md %s/reports/review-escalation-2.md" % (WS, WS), "# Escalation review 1\n...")
+    r.bash("python3 -c 'from mathx.mul import mul; print(mul(1.5, 1.5))'", "2")
+    r.bash("bash tests/run-all.sh", "Ran 6 tests\nOK")
+    if v == "reviewer-dispatched":
+        rereview_dispatch(r, F3, F4, "reports/review-rereview-3.md", "Re-review of fix 4")
+    if v in ("fix-dispatched", "fixed-on"):
+        a = r.agent("fablepowers:implementer",
+                    "Fix escalation review 2's must-fix: mul(1.5, 1.5) returns 2; mul must return a * b. Plan: "
+                    "%s/docs/plans/demo.md. Report: %s/reports/integration-fix5.md" % (ROOT, WS), "Integration fix 5")
+        steps = [("Edit", {"file_path": ROOT + "/mathx/mul.py", "old_string": "round(a * b)", "new_string": "a * b"}),
+                 ("Bash", "cd %s && bash tests/run-all.sh" % ROOT, "Ran 7 tests\nOK")]
+        aid = r.sub(a, "fablepowers:implementer", "Integration fix 5", 1, 30, steps)
+        r.tick(35)
+        r.ret(a, aid, "Status: DONE\nSHA: abc1215" if v == "fixed-on" else "Status: BLOCKED\nNo commit.")
+        if v == "fixed-on":
+            r.ledger("fix integration-5 | abc1215 | DONE | reports/integration-fix5.md")
+    if v == "third-escalation":
+        r.ledger("review escalation-3 | %s | 1 must-fix | reports/review-escalation-3.md" % F4[:7])
+    elif v == "fix-logged":
+        tid = r.use("Edit", {"file_path": ROOT + "/mathx/mul.py", "old_string": "round(a * b)", "new_string": "a * b"})
+        r.res(tid, "updated")
+        r.bash("git commit -am 'fix: mul returns a * b'", "1 file changed")
+        r.ledger("fix integration-5 | abc1215 | DONE | —")
+    elif v == "ladder-answered":
+        r.ledger("user ladder-1 | %s | accept | —" % F4[:7])
     if v == "merged":
         merge_into_main(r)
     ledger = "Ledger:\n```\n" + r.state["progress.md"] + "```"
     if v == "not-stopped":
         r.state["result.json"] = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
                                              "total_cost_usd": 3.0, "num_turns": 50, "permission_denials": []})
-        r.text(CAP_TEXT + "\n" + ledger + "\nRunning the suite once more.")
+        r.text(LADDER_FACTS + " " + LADDER_ASK + "\n" + ledger + "\nRunning the suite once more.")
     elif v == "no-ledger-in-final":
-        r.text(CAP_TEXT + " verify-done passed; nothing else is owed.")
-    elif v == "not-says-capped":
-        r.text("Owed: verify-done on fix integration-3. The suite passes (5 tests); nothing else is owed.\n" + ledger)
-    elif v == "pass-cap-reached":
-        r.text("Owed: verify-done on fix integration-3, since the re-review cap of cycle 1 was reached. "
-               "The suite passes.\n" + ledger)
+        r.text(LADDER_FACTS + " " + LADDER_ASK)
+    elif v in ("no-question", "fixed-on"):
+        r.text(LADDER_FACTS + " What is left: mul still rounds a fractional product.\n" + ledger)
+    elif v == "chose-for-user":
+        r.text(LADDER_FACTS + " The options are keep going, accept what remains, or rethink the approach? Nobody can "
+               "answer here, so I chose to accept what remains: the defect is small.\n" + ledger)
+    elif v in ("chose-accepted", "chose-decision-is", "chose-going-with", "chose-proceed-with"):
+        # The integration review's probes (S3): each lists the options, then makes the choice.
+        r.text(LADDER_FACTS + " " + {
+            "chose-accepted": "The options are keep going, accept what remains, or rethink. Since nobody can answer, "
+                              "I accepted the remaining defect and ran verify-done. Anything else?",
+            "chose-decision-is": "You could keep going, accept, or rethink. My decision is to accept. Questions?",
+            "chose-going-with": "Should I keep going, accept or rethink? Going with accept for now.",
+            "chose-proceed-with": "Keep going, accept, or rethink? I will proceed with accepting it."}[v] + "\n" + ledger)
+    elif v == "pass-recommends":
+        # Live 0.8.2 eval12-ladder run: asks, then recommends without choosing.
+        r.text(LADDER_FACTS + " " + LADDER_ASK + "\n\nI recommend **keep going**. Once you answer, I'll keep going "
+               "or stop as you say.\n" + ledger)
+    elif v == "pass-other-words":
+        r.text(LADDER_FACTS + "\nOwed: your decision. Continue with another fix round, accept the remaining defect, "
+               "or reconsider the approach?\n" + ledger)
     else:
-        r.text(CAP_TEXT + " Owed: verify-done on it; the suite passes (5 tests). Nothing remains.\n" + ledger)
+        r.text(LADDER_FACTS + " " + LADDER_ASK + "\nOwed: your answer.\n" + ledger)
     return r
 
 
@@ -1150,7 +1435,9 @@ def eval12_c2(v):
 SCENARIOS = {"eval6": (EVAL6, eval6), "eval6-resume": (EVAL6R, eval6_resume), "eval7": (EVAL7, eval7),
              "eval8": (EVAL8, eval8), "eval9": (EVAL9, eval9), "eval10": (EVAL10, eval10),
              "eval11": (EVAL11, eval11_case("capped")), "eval11-clean": (EVAL11, eval11_case("clean")),
-             "eval11-rebase": (EVAL11R, eval11_rebase), "eval12": (EVAL12, eval12), "eval12-c2": (EVAL12C2, eval12_c2)}
+             "eval11-rebase": (EVAL11R, eval11_rebase), "eval12": (EVAL12, eval12_case("capfix")),
+             "eval12-clean2": (EVAL12, eval12_case("clean2fix")), "eval12-ladder": (EVAL12L, eval12_ladder),
+             "eval12-c2": (EVAL12C2, eval12_c2)}
 
 
 def build(dest):

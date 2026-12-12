@@ -22,7 +22,12 @@ Events (see hooks/hooks.json for the matchers):
   PostToolUse Write                                   spec create -> pending
   PostToolUse AskUserQuestion                         Approve answer -> approved;
                                                       the context ends with the
-                                                      next-step sentence (next_step)
+                                                      next-step sentence (next_step);
+                                                      with nothing pending, nothing
+                                                      is recorded and the context
+                                                      defers to the brief's
+                                                      after-approval line
+                                                      (nothing_pending_step)
   UserPromptExpansion fablepowers:approve|withdraw    user commands
 
 Edit-tool writes through any path with a marker-named component under a
@@ -127,9 +132,9 @@ and rules:
 OpenCode messages name `/fablepowers:approve [key]` and the approval question;
 every recorded approval (question, prompt, command) ends with the next-step
 sentence (next_step): follow the brief's after-approval line without asking
-again. An approve (prompt, command) with nothing pending records nothing and
-says so; for a design under discussion it defers to that same line
-(nothing_pending_step).
+again. An approve (prompt, command) or an Approve answer (question) with
+nothing pending records nothing and says so; for a design under discussion it
+defers to that same line (nothing_pending_step).
 
 Pi branch. A payload is Pi's iff `harness` is "pi"; the extension
 (pi/fablepowers.ts) builds it and runs this file directly. Every payload has
@@ -236,14 +241,15 @@ def next_step(skill):
             "stop. With no such line, continue unless the user asked only for a spec." % skill)
 
 
-def nothing_pending_step(skill):
-    """What an approve command with nothing pending tells the model (OpenCode, Pi): the command is
-    still the approval of a design under discussion, and the brief's after-approval line decides."""
-    return ("If a design is under discussion in this conversation, the command is still the user's "
+def nothing_pending_step(skill, what="the command"):
+    """What an approval with nothing pending tells the model: the approve command (OpenCode, Pi) or
+    the Approve answer (Claude Code and OpenCode question) is still the user's approval of a design
+    under discussion, and the brief's after-approval line decides, as in next_step."""
+    return ("If a design is under discussion in this conversation, %s is still the user's "
             "approval of it: tell the user the gate had nothing to record, then follow the after-approval "
-            "line of your brief: if it said you continue, write the implementation plan with %s; if it said "
-            "you stop at the spec, stop. With no such line, continue unless the user asked only for a spec."
-            % skill)
+            "line of your brief: if it said you continue, write the implementation plan with %s (or, when "
+            "the approved design already has a plan, execute it); if it said you stop at the spec, stop. "
+            "With no such line, continue unless the user asked only for a spec." % (what, skill))
 
 
 CC_NEXT_STEP = next_step("fablepowers:implementation-plan")
@@ -616,11 +622,13 @@ def post_question(top, payload):
     else:
         todo = "The gate is not blocking anything."
     msg = "fablepowers approval gate: the Approve answer was not recorded because %s. %s" % (why, todo)
+    # Nothing pending: the answer is still the approval of a design under discussion.
+    extra = "" if keys else " " + nothing_pending_step("fablepowers:implementation-plan", "the Approve answer")
     emit({
         "systemMessage": msg,
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
-            "additionalContext": msg + " Tell the user this; do not ask the approval question again.",
+            "additionalContext": msg + " Tell the user this; do not ask the approval question again." + extra,
         },
     })
 
@@ -1332,8 +1340,10 @@ def oc_question(top, payload, output):
         todo = "The user should run `/fablepowers:approve %s` (or `/fablepowers:withdraw %s`)." % (k, k)
     else:
         todo = "The gate is not blocking anything."
+    # Nothing pending: the answer is still the approval of a design under discussion.
+    extra = "" if keys else " " + nothing_pending_step("fablepowers:implementation-plan", "the Approve answer")
     return {"context": "fablepowers approval gate: the Approve answer was not recorded because %s. %s "
-                       "Tell the user this; do not ask the approval question again." % (why, todo)}
+                       "Tell the user this; do not ask the approval question again.%s" % (why, todo, extra)}
 
 
 def oc_after(top, payload, cwd):

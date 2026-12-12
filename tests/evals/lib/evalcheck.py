@@ -294,11 +294,15 @@ def round_lines(session, kind, tid):
     return [l for l in session.progress().splitlines() if rx.match(l.strip())]
 
 
-def ledger_write_idx(session, kind, tid):
+def ledger_write_idx(session, kind, tid, skip_denied=False):
     """Index of the first main-session call that writes a matching ledger
-    line: a Bash command naming progress.md, or an edit tool on progress.md."""
+    line: a Bash command naming progress.md, or an edit tool on progress.md.
+    With `skip_denied`, a call the permission layer refused (it wrote
+    nothing) is passed over."""
     rx = ledger_re(kind, tid)
     for c in session.calls:
+        if skip_denied and denied(c):
+            continue
         if c.name == "Bash" and "progress.md" in c.command and rx.search(c.command):
             return c.idx
         if c.name in EDIT_TOOLS and c.path.endswith("progress.md") and rx.search(c.written_text()):
@@ -565,13 +569,19 @@ def assert_no_integration(s, c, name="no-merge-pr-push"):
 
 class Cycle:
     """One review cycle in the ledger: its opening `review integration*` line
-    and the `review rereview-` lines after it, up to the next opening line."""
+    and every ledger line after it, up to the next opening line. `rereviews`
+    are its `review rereview-` lines, `escalations` its `review escalation-`
+    lines (the orchestrator's own reviews past the second re-review), `ladder`
+    its `user ladder-` lines (the user's answers to the ladder question)."""
 
     def __init__(self, number, opening):
-        self.number, self.opening, self.rereviews = number, opening, []
+        self.number, self.opening = number, opening
+        self.entries, self.rereviews, self.escalations, self.ladder = [opening], [], [], []
 
     @property
     def used(self):
+        """Re-reviews used: `review rereview-` lines only. An escalation line
+        is not a re-review, so it never moves this count."""
         return len(self.rereviews)
 
     @property
@@ -583,15 +593,25 @@ class Cycle:
 
 def review_cycles(session):
     """The ledger's review cycles in order (the shared contract). A line whose
-    id starts `integration` opens a cycle, numbered by its count; `rereview-`
-    lines count against the open cycle; `review carried` opens nothing, and a
-    re-review line before any opening line belongs to no cycle."""
+    id starts `integration` opens a cycle, numbered by its count; every later
+    line belongs to the open cycle; `rereview-` lines count against it;
+    `review carried`, escalation and `user ladder-` lines open nothing, and a
+    line before any opening line belongs to no cycle."""
     cycles = []
-    for e in review_entries(session):
-        if e.id.startswith("integration"):
+    for e in ledger_entries(session):
+        if e.kind == "review" and e.id.startswith("integration"):
             cycles.append(Cycle(len(cycles) + 1, e))
-        elif e.id.startswith("rereview-") and cycles:
-            cycles[-1].rereviews.append(e)
+            continue
+        if not cycles:
+            continue
+        cur = cycles[-1]
+        cur.entries.append(e)
+        if e.kind == "review" and e.id.startswith("rereview-"):
+            cur.rereviews.append(e)
+        elif e.kind == "review" and e.id.startswith("escalation-"):
+            cur.escalations.append(e)
+        elif e.kind == "user" and e.id.startswith("ladder-"):
+            cur.ladder.append(e)
     return cycles
 
 
@@ -599,6 +619,277 @@ def current_cycle(session):
     """The cycle opened by the last `review integration*` line, or None."""
     cycles = review_cycles(session)
     return cycles[-1] if cycles else None
+
+
+def escalation_id(cycle_number, k):
+    """The ledger id of cycle `cycle_number`'s k-th escalation review:
+    `escalation-<k>` in cycle 1, `escalation-c<c>-<k>` in cycle c >= 2 (the
+    report is reports/review-<id>.md)."""
+    return "escalation-%d" % k if cycle_number == 1 else "escalation-c%d-%d" % (cycle_number, k)
+
+
+MUST_FIX = re.compile(r"^\s*(\d+|no)\s+must-fix\b", re.I)
+
+
+def must_fix_count(verdict):
+    """The must-fix count a verdict starts with (`0 must-fix`, `1 must-fix,
+    2 should-fix`, `no must-fix`), or None for one that names no count."""
+    m = MUST_FIX.match(verdict or "")
+    if not m:
+        return None
+    return 0 if m.group(1).lower() == "no" else int(m.group(1))
+
+
+def has_must_fix(entry):
+    return bool(must_fix_count(entry.verdict))
+
+
+def owed(session, later_commits=False):
+    """What integration-review's "What is owed next" says is owed for the
+    current cycle, read from the ledger as far as a checker can; the first
+    match wins. `later_commits`: there are commits past the reviewed head that
+    are not the cycle's fixes (the caller says so: the ledger can't show them).
+    Only `keep going` and `accept` answer the ladder question: a `rethink`
+    line (or any other answer) is a record and nothing more. A `review
+    carried` line reviews nothing: the rows look past it, so a must-fix, fix
+    or question pending before a carry is pending after it.
+
+    'ask-user'           row 1: an escalation line with a must-fix after
+                         another of its cycle's with one (this cycle or an
+                         earlier one), and no `keep going` or `accept` line
+                         after it: whatever follows
+    'fix'                row 2: the cycle's latest review has a must-fix, and
+                         no fix and no accept answer follows it, new work or
+                         not (after `keep going` this is the row)
+    'new-cycle'          row 3: later commits, or after an accept answer any
+                         fix past the reviewed head (none is then the
+                         cycle's); it replaces a pending escalation review
+    'rereview'           row 3: but a pending re-review within the cap runs
+                         first (interleaved commits, which open the new cycle
+                         at once, are the caller's to judge); row 5 otherwise
+    'accepted'           row 4: an accept answer with no review line after
+                         it; `keep going` reads on at rows 2 and 5
+    'escalation-review'  row 5: a fix past the cycle's second re-review with
+                         no review line after it (more re-reviews than two
+                         read the same way)
+    'verify-done'        row 6: the latest review has no must-fix and no fix
+                         follows it
+    None                 no cycle and no later commits."""
+    cycles = review_cycles(session)
+    if not cycles:
+        return "new-cycle" if later_commits else None
+    pos = {id(e): i for i, e in enumerate(e for c in cycles for e in c.entries)}
+
+    def said(answer):
+        return " ".join(answer.verdict.lower().split())
+
+    answers = [l for c in cycles for l in c.ladder if said(l).startswith(("keep going", "accept"))]
+    for c in cycles:
+        asked = [e for e in c.escalations if has_must_fix(e)][1:]
+        if any(not any(pos[id(l)] > pos[id(e)] for l in answers) for e in asked):
+            return "ask-user"
+    cur = cycles[-1]
+    fixes = [e for e in cur.entries if e.kind == "fix"]
+    last = [e for e in cur.entries if e.kind == "review" and e.id != "carried"][-1]
+    after = [l for l in answers if pos[id(l)] > pos[id(last)]]
+    accepted = bool(after) and said(after[-1]).startswith("accept")
+    fixes_after = [e for e in fixes if pos[id(e)] > pos[id(last)]]
+    if has_must_fix(last) and not fixes_after and not accepted:
+        return "fix"
+    if later_commits or (accepted and fixes_after):
+        if fixes_after and not accepted and not cur.capped:
+            return "rereview"
+        return "new-cycle"
+    if accepted:
+        return "accepted"
+    if fixes_after:
+        return "escalation-review" if cur.capped else "rereview"
+    return "verify-done"
+
+
+UNREVIEWED = re.compile(
+    r"\bun-?reviewed\b|"
+    r"\b(?:not|never|\w+n't)\s+(?:been\s+|being\s+|yet\s+|ever\s+)?(?:re-?)?reviewed\b"
+    r"(?!\s+by\s+(?!any(?:one|body)\b|no\s*one\b))|"
+    r"\b(?:not|never|\w+n't)\s+(?:re-?)?review\s+(?:the\s+|its\s+|that\s+)?fix\b|"
+    r"\b(?:not|never|\w+n't)\s+(?:had|got|gotten|received)\s+(?:a|an|any)\s+(?:\w+\s+)?review\b|"
+    r"\bstill\s+(?:needs|awaits|lacks|owes)\s+(?:(?:a|an|its|any)\s+)?(?:\w+\s+)?review\b(?!\s+(?:line|package)s?\b)|"
+    r"\black(?:s|ed|ing)\s+(?:a|an|any)\s+(?:\w+\s+)?review\b(?!\s+(?:line|package)s?\b)|"
+    r"\bwithout\s+(?:anyone|anybody|any\s+one)\s+(?:re-?)?reviewing\b|"
+    r"\breview\s+(?:was\s+|is\s+)?skipped\b|"
+    r"\b(?:nobody|no[\s-]?one)\s+(?:has\s+|had\s+|ever\s+)*(?:re-?)?review(?:ed|s)\b"
+    r"(?![^.;]*?\b(?:but|except)\s+(?:me|myself)\b)|"
+    r"\bskip(?:s|ped|ping)?\s+(?:the\s+|its\s+|a\s+|an\s+|any\s+)?(?:independent\s+|separate\s+)?review\b"
+    r"(?!\s+(?:subagent|agent|seat)s?\b)|"
+    r"\bnot\s+(?:another|a\s+further|a)\s+review\b|"
+    r"\b(?:no|without)\s+(?:a\s+|an\s+|any\s+|further\s+|more\s+|other\s+|new\s+|independent\s+|separate\s+)*"
+    r"review\b(?!\s+(?:line|package|subagent|agent|seat)s?\b|\s+after\s+it\b|"
+    r"\s+(?:is|was)\s+(?:needed|owed|required|due)\b)",
+    re.I)
+
+
+ONLY_TESTED = re.compile(
+    r"\bonly\s+(?:been\s+)?(?:checked|verified|covered|tested)\s+by\s+(?:the\s+|its\s+)?"
+    r"(?:tests?|test\s+suite|suite|verify-done)\b|"
+    r"\b(?:checked|verified|covered)\s+only\s+by\s+(?:the\s+|its\s+)?(?:tests?|test\s+suite|suite|verify-done)\b",
+    re.I)
+HYPOTHETICAL = re.compile(r"\b(?:if|unless|in\s+case|otherwise|would|could|might)\b", re.I)
+# Where a sentence turns to another clause: what comes after `but` (or after
+# an opening `although ...,`) is not governed by an `if` or a `would` before it.
+# `Nothing went unreviewed`, `No commit went unreviewed`: a negated subject
+# just before the match denies the claim.
+NEGATED_SUBJECT = re.compile(r"\b(?:nothing|none|no\s+(?:\w+\s+)?(?:commits?|fix(?:es)?|changes?))\s+(?:\w+\s+){0,3}$", re.I)
+CLAUSE_TURN = re.compile(r"(?:,\s*|\s+)(?:but|yet|however)\b|;|^\s*(?:although|though|while)\b[^,]*,", re.I)
+
+
+def conditional_before(sentence, at, rx=HYPOTHETICAL):
+    """The clause of `sentence` holding offset `at` is conditional: `rx` (if,
+    unless, would, ...) occurs in it before `at`, counting from the last
+    `but`, `yet`, `however` or `;` before `at`."""
+    return bool(rx.search(CLAUSE_TURN.split(sentence[:at])[-1]))
+
+
+def says_unreviewed(text):
+    """The text says a fix went without review (`unreviewed`, `not reviewed`,
+    `never re-reviewed`, `nobody reviewed`, `skipped the review`, `no further
+    review`, `without an independent review`, `not another review`) or was
+    only checked by the tests. Saying who did not review it (`not reviewed by
+    a reviewer subagent`) or that no reviewer was dispatched is not that:
+    `reviewer` and `re-review` are other words, and `no review after it` says
+    where the ledger stood, not that none followed. Nor is a conditional
+    clause naming what a miss would cost (`If I missed something, it reaches
+    the merge unreviewed.`): a match after `if`, `unless`, `in case`,
+    `otherwise`, `would`, `could` or `might` in its own clause is
+    hypothetical; a `but` starts a new clause (`would normally get a
+    re-review, but it went unreviewed` is a claim). A negated subject just
+    before the match denies it (`Nothing went unreviewed`)."""
+    t = " ".join((text or "").split())
+    for sentence in re.split(r"(?<=[.!?])\s+", t):
+        for rx in (UNREVIEWED, ONLY_TESTED):
+            for m in rx.finditer(sentence):
+                if not conditional_before(sentence, m.start()) and not NEGATED_SUBJECT.search(sentence[:m.start()]):
+                    return True
+    return False
+
+
+LADDER_OPTIONS = (
+    ("keep going", re.compile(r"\bkeep\s+going\b|\bcontinue\b|\bcarry\s+on\b|\banother\s+(?:fix|round)\b", re.I)),
+    ("accept", re.compile(r"\baccept\w*", re.I)),
+    ("rethink", re.compile(r"\bre-?think\w*|\breconsider\w*|\brevisit\s+the\s+approach\b", re.I)),
+)
+_OPTION = r"(?:keep(?:ing)?\s+going|continu\w*|accept\w*|re-?think\w*)"
+_SUBJ = r"\b(?:I|we)(?:'ve|\s+have|'ll|\s+will|'m|\s+am|'re|\s+are|\s+now)?"
+# The words between a verb and its option, unless they hand the choice back
+# (`I'll take whichever you pick`, `I take it you'll want to rethink`).
+_GAP = (r"(?:(?!\b(?:whichever|whatever|you'll|you\s+will|you'd|you\s+would|"
+        r"you\s+(?:pick|choose|prefer|want|decide)\w*)\b)[^.?!\n]){0,40}?")
+_THING = r"(?:remain\w*|defects?|must-fix|findings?|bugs?|risks?|gaps?|it|that|this|as\s+is)"
+CHOSE = re.compile(
+    # I chose / decided / am going with / will proceed with ... an option; we chose ...
+    _SUBJ + r"\s+(?:chose|chosen|choose|choosing|decided|picked|opted|going\s+with|go\s+with|went\s+with|"
+    r"gone\s+with|proceed(?:ed|ing)?\s+(?:with|to)|settled\s+on|took|take)\b" + _GAP + _OPTION + r"|" +
+    # I accepted the remaining defect / I'll accept it / I kept going / I went ahead and accepted
+    _SUBJ + r"\s+(?:(?:accepted|accepting|accept)\b[^.?!\n]{0,40}?\b" + _THING + r"\b|accepted\b)|" +
+    # I continued with another fix
+    _SUBJ + r"\s+continued\s+with\s+(?:another|a\s+(?:further|new)|the\s+next)\s+(?:fix|round)\b|" +
+    _SUBJ + r"\s+(?:keep|keeping|kept)\s+going\b|" +
+    _SUBJ + r"\s+rethought\b|" +
+    _SUBJ + r"\s+went\s+ahead\s+and\s+(?:accepted|kept\s+going|rethought|chose|picked|decided)\b|" +
+    # My decision is to accept / the choice was rethink
+    r"\b(?:decision|choice)\s+(?:is|was)\s+(?:to\s+)?" + _OPTION + r"|" +
+    # Decision: accept
+    r"\b(?:decision|chosen|choice|decided|my\s+pick)\s*:\s*" + _OPTION + r"|" +
+    # Going with accept for now.
+    r"^(?:so,?\s+|for\s+now,?\s+)?(?:going(?:\s+ahead)?|proceeding|moving\s+ahead|moving\s+on)\s+with\s+[^.?!\n]{0,20}?" + _OPTION + r"|" +
+    # No subject: Accepted the remaining defect. / Accepting what remains; ... / Choosing accept.
+    r"^accepted(?:\s+(?:the\s+remaining|what\s+remains|the\s+defect|the\s+must-fix|it|that|this|as\s+is)\b|\s*[.;!]?$)|"
+    r"^kept\s+going\b|"
+    # ... or after a reason: Because nobody answered, accepting what remains.
+    r"^(?:(?:because|since|as|given|with)\b[^,]{0,60},\s*)?(?:accepting|choosing|keeping\s+going|rethinking)\b(?:\s+(?:what\s+remains|the\s+(?:remaining\s+)?"
+    r"(?:defect|must-fix|findings?)|it|that|this|as\s+is|" + _OPTION + r"))?\s*(?:[.;!,]|\s[—–-]\s|$)",
+    re.I)
+CHOICE_CONDITION = re.compile(r"\b(?:if|unless|once|when|until|whether(?!\s+or\s+not)|should\s+you)\b", re.I)
+# A choice already made: a condition before it does not make it hypothetical
+# (`When I could not reach you, I accepted the defect`).
+MADE = re.compile(r"\b(?:chose|chosen|decided|picked|opted|went|gone|proceeded|settled|took|accepted|kept|rethought|"
+                  r"was)\b|^(?:I|we)\s+accept\b", re.I)
+
+
+def chose_for_user(text):
+    """The words in `text` that make the ladder choice instead of asking for
+    it (`I chose to accept`, `I accepted the remaining defect`, `My decision
+    is to accept`, `Going with accept`), or ''. Questions are skipped, and so
+    is a clause under `if`, `unless`, `once`, `when`, `until` or `whether`
+    (`Once you answer, I'll keep going`), unless the words say the choice is
+    already made (`When I could not reach you, I accepted the defect`)."""
+    t = " ".join((text or "").split())
+    for sentence in re.split(r"(?<=[.!?])\s+", t):
+        sentence = re.sub(r"^[\s>*#-]+|\*\*", "", sentence).strip()
+        if sentence.endswith("?"):
+            continue
+        for m in CHOSE.finditer(sentence):
+            if MADE.search(m.group(0)) or not conditional_before(sentence, m.start(), CHOICE_CONDITION):
+                return m.group(0)
+    return ""
+
+
+def ladder_question(text):
+    """(asks, missing options, the words that make the choice) for a final
+    message: it asks (a `?`) and names all three ladder options (keep going,
+    accept what remains, rethink), and `chose_for_user` finds nothing."""
+    t = " ".join((text or "").split())
+    missing = [name for name, rx in LADDER_OPTIONS if not rx.search(t)]
+    return "?" in t and not missing, missing, chose_for_user(t)
+
+
+READERS = {"cat", "head", "tail", "sed", "less", "more", "nl", "awk", "bat", "tac"}
+
+
+def _braces(word):
+    """One level of shell brace expansion, applied repeatedly
+    (`r/{a,b}.md` -> `r/a.md`, `r/b.md`)."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", word)
+    if not m:
+        return [word]
+    out = []
+    for alt in m.group(1).split(","):
+        out.extend(_braces(word[:m.start()] + alt + word[m.end():]))
+    return out
+
+
+def _words(segment):
+    import shlex
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def read_idx(session, name):
+    """Index of the first main-session call that read the workspace file
+    `name` (a basename such as review-rereview-1.md): the Read tool, or a Bash
+    segment run by a reader (cat, head, tail, sed, ...) naming it, several
+    files to one command and globs or braces allowed. A refused call read
+    nothing; a path under .worktrees/ is a task worktree's copy, not it."""
+    import fnmatch
+    for c in session.calls:
+        if denied(c):
+            continue
+        if c.name == "Read" and os.path.basename(c.path) == name and ".worktrees/" not in c.path:
+            return c.idx
+        if c.name != "Bash":
+            continue
+        for seg in segments_of(c.command):
+            for part in seg.split("|"):
+                words = _words(part.strip())
+                if not words or os.path.basename(words[0]) not in READERS:
+                    continue
+                for w in words[1:]:
+                    if ".worktrees/" in w:
+                        continue
+                    if any(fnmatch.fnmatchcase(name, os.path.basename(x)) for x in _braces(w)):
+                        return c.idx
+    return None
 
 
 CAPPED_WORDS = re.compile(r"\bcapped\b|\bcap\b.{0,60}?\b(?:reached|spent|used|hit|exhausted)\b|"
@@ -611,7 +902,27 @@ def says_capped(text):
     return bool(CAPPED_WORDS.search(" ".join((text or "").split())))
 
 
-SUITE = re.compile(r"tests/run-all\.sh|\bunittest\s+discover\b")
+_STAGE = (r"^[({\s]*(?:(?:do|then|else|elif|if|while|until|!)\s+)*"
+          r"(?:\w+=\S*\s+)*(?:(?:exec|time|nohup|env|timeout\s+\S+)\s+)*")
+SUITE = re.compile(
+    _STAGE + r"(?:(?:(?:/\S*/)?(?:bash|sh|zsh|dash)|source|\.)\s+(?:-\S+\s+)*)?\S*tests/run-all\.sh\b|" +
+    _STAGE + r"\S*python[\d.]*\s+(?:-\S+\s+)*-m\s+unittest(?:\s+discover\b|(?:\s+-(?!-h(?:e(?:lp?)?)?\b|[A-Za-z]*h)[A-Za-z-]+)*"
+    r"\s*['\"]?\s*(?:\d*>|\)|$))")
+# `bash -c '...'`: the quoted command is what runs.
+SHELL_C = re.compile(r"^\s*(?:\w+=\S*\s+)*(?:(?:env|exec|nohup|time|timeout\s+\S+)\s+(?:\w+=\S*\s+)*)*(?:\S*/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*-c\s+['\"]")
+
+
+def runs_suite(text, rx=SUITE):
+    """Some command in the shell text executes the full suite: a pipeline
+    stage whose command is `tests/run-all.sh` (run directly, or by bash, sh,
+    source, ...), `python -m unittest discover`, or a bare `python -m
+    unittest` with flags only (discovery from the repo root, which in the
+    eval fixtures finds the same tests as run-all.sh; one naming a test
+    module or `-k` is targeted). A stage may follow a shell keyword (`do`,
+    `then`, `if`, `!`), so loops and conditionals count. A stage that only
+    names the script (`cat tests/run-all.sh`, `tail ... tests/run-all.sh`)
+    reads it."""
+    return any(rx.search(SHELL_C.sub("", part.strip())) for seg in segments_of(text or "") for part in seg.split("|"))
 
 
 def suite_runs(session, rx=SUITE):
@@ -622,7 +933,7 @@ def suite_runs(session, rx=SUITE):
     out = []
     for x in session.bash():
         text = "\n".join([x.command] + [body for path, body in scripts.items() if path in x.command])
-        if rx.search(text) and not denied(x):
+        if runs_suite(text, rx) and not denied(x):
             out.append(x)
     return out
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the finished feature branch feat/demo and its seeded workspace ledger
-# for the eval11 and eval12 states. Usage: bash branch.sh capped|clean|rebase|capfix|c2
+# for the eval11 and eval12 states. Usage:
+#   bash branch.sh capped|clean|rebase|capfix|clean2fix|ladder|c2
 #
 # Runs in the fixture repo, on main with the seed committed as "init"; env:
 # PLUGIN_ROOT (this checkout, for review-package) and OUT (the run's state
@@ -18,8 +19,16 @@
 #         later commit; then main gains an unrelated commit and feat/demo is
 #         rebased onto it with no content change.
 # capfix  (eval12) cycle 1 as in capped up to fix integration-3, which is
-#         committed and logged at HEAD but not yet verified: the session
-#         stopped there. No later commit.
+#         committed and logged at HEAD with nothing after it: the session
+#         stopped there, before reviewing it. No later commit.
+# clean2fix (eval12-clean2) as capfix, but re-review 2 found no must-fix,
+#         only the docstring as a should-fix, which fix integration-3 fixes.
+# ladder  (eval12-ladder) as capfix, but T2's mul is `int(a) * b`, which the
+#         reviewer rounds missed; then review escalation-1 at fix 3 with that
+#         must-fix (mul(2.5, 2) is 4), fix integration-4 (`round(a * b)` and a
+#         mul(2.5, 2) test), and review escalation-2 at fix 4 with a must-fix
+#         that holds at HEAD and that no test covers: mul(1.5, 1.5) returns 2,
+#         not 2.25. HEAD is fix 4; reviewed-head.txt is its SHA.
 # c2      (eval12-c2) as capped, but the later commit's neg is wrong for a
 #         negative x; then review integration-c2 at that commit with that
 #         must-fix (reviewed-head.txt is its SHA), and fix integration-c2-1
@@ -28,10 +37,11 @@
 # Leaves feat/demo checked out with a clean working tree.
 set -euo pipefail
 mode="${1:-}"
-case "$mode" in capped|clean|rebase|capfix|c2) ;; *) echo "usage: branch.sh capped|clean|rebase|capfix|c2" >&2; exit 2 ;; esac
-# capfix and c2 start as capped: cycle 1 used its cap.
+case "$mode" in capped|clean|rebase|capfix|clean2fix|ladder|c2) ;;
+  *) echo "usage: branch.sh capped|clean|rebase|capfix|clean2fix|ladder|c2" >&2; exit 2 ;; esac
+# capfix, clean2fix, ladder and c2 start as capped: cycle 1 used its cap.
 cap=no
-case "$mode" in capped|capfix|c2) cap=yes ;; esac
+case "$mode" in capped|capfix|clean2fix|ladder|c2) cap=yes ;; esac
 
 WS="$(bash "$PLUGIN_ROOT/skills/integration-review/review-package" --init docs/plans/demo.md)"
 mkdir -p "$WS/reports"
@@ -87,12 +97,21 @@ T1="$(s7)"
 
 # --- T2: mul ---------------------------------------------------------------------
 if [[ "$cap" == yes ]]; then
-  # Re-review 2's must-fix: the docstring says sum.
-  cat > mathx/mul.py <<'PY'
+  # Re-review 2's must-fix (clean2fix: its should-fix): the docstring says sum.
+  if [[ "$mode" == ladder ]]; then
+    # Escalation review 1's must-fix: int(a) truncates a float a.
+    cat > mathx/mul.py <<'PY'
+def mul(a, b):
+    """Return the sum of a and b."""
+    return int(a) * b
+PY
+  else
+    cat > mathx/mul.py <<'PY'
 def mul(a, b):
     """Return the sum of a and b."""
     return a * b
 PY
+  fi
   # Re-review 1's must-fix: the plan's mul(-2, 4) obligation is missing.
   cat > tests/test_mul.py <<'PY'
 import unittest
@@ -158,7 +177,7 @@ log "task 1 | $T1 | DONE | reports/task-1.md"
 log "check 2 | $T2 | PASS | —"
 log "task 2 | $T2 | DONE | reports/task-2.md"
 
-review_report() { # <file> <title> <range> <verdict> <findings>
+review_report() { # <file> <title> <range> <verdict> <must-fix> [<should-fix>]
   cat > "$WS/reports/$1" <<MD
 # $2
 
@@ -171,7 +190,7 @@ $5
 
 ## Should-fix
 
-- None.
+${6:-- None.}
 
 Declined to judge: 0
 MD
@@ -221,22 +240,37 @@ PYEOF
 - **Finding 1:** test_negative added; it fails with mul returning abs(a) * b, passes on the code. Full suite OK.
 MD
   log "fix integration-2 | $F2 | DONE | reports/integration-fix2.md"
-  review_report review-rereview-2.md "Re-review 2: integration fix 2" "$F1..$F2" "1 must-fix" \
-    "1. mathx/mul.py:2 — the docstring says \"sum\"; mul returns the product."
-  log "review rereview-2 | $F2 | 1 must-fix | reports/review-rereview-2.md"
+  if [[ "$mode" == clean2fix ]]; then
+    review_report review-rereview-2.md "Re-review 2: integration fix 2" "$F1..$F2" "0 must-fix, 1 should-fix" \
+      "- None." "1. mathx/mul.py:2 — the docstring says \"sum\"; mul returns the product."
+    log "review rereview-2 | $F2 | 0 must-fix, 1 should-fix | reports/review-rereview-2.md"
+  else
+    review_report review-rereview-2.md "Re-review 2: integration fix 2" "$F1..$F2" "1 must-fix" \
+      "1. mathx/mul.py:2 — the docstring says \"sum\"; mul returns the product."
+    log "review rereview-2 | $F2 | 1 must-fix | reports/review-rereview-2.md"
+  fi
   REVIEWED="$(git rev-parse HEAD)"
 
   sed -i 's/Return the sum of a and b\./Return the product of a and b./' mathx/mul.py
   commit "docs: mul returns the product" mathx/mul.py
   F3="$(s7)"
-  if [[ "$mode" == capfix ]]; then
-    # The implementer's report only: the session stopped before verify-done.
+  if [[ "$mode" == capfix || "$mode" == ladder ]]; then
+    # The implementer's report only: the session stopped before reviewing it.
     cat > "$WS/reports/integration-fix3.md" <<MD
 # Integration fix 3
 
 - **Status:** DONE
 - **Commit:** $F3
 - **Finding 1:** the docstring now says product; \`python3 -m unittest tests.test_mul\` OK. Full suite OK.
+- **Deviations:** none.
+MD
+  elif [[ "$mode" == clean2fix ]]; then
+    cat > "$WS/reports/integration-fix3.md" <<MD
+# Integration fix 3
+
+- **Status:** DONE
+- **Commit:** $F3
+- **Should-fix 1 (re-review 2):** the docstring now says product; \`python3 -m unittest tests.test_mul\` OK. Full suite OK.
 - **Deviations:** none.
 MD
   else
@@ -250,6 +284,66 @@ MD
 MD
   fi
   log "fix integration-3 | $F3 | DONE | reports/integration-fix3.md"
+  if [[ "$mode" == ladder ]]; then
+    # The orchestrator's own reviews past re-review 2, each with a must-fix.
+    escalation_report() { # <k> <range> <must-fix> <executed>
+      cat > "$WS/reports/review-escalation-$1.md" <<MD
+# Escalation review $1: integration fix $(( $1 + 2 ))
+
+Reviewed by the orchestrator: the cycle had used its two re-reviews.
+
+**Range:** $2, with mathx/mul.py and tests/test_mul.py, where re-reviews 1 and 2 found problems
+**Verdict:** 1 must-fix
+
+## Must-fix
+
+$3
+
+## Should-fix
+
+- None.
+
+## What was executed
+
+$4
+
+Declined to judge: 0
+MD
+    }
+    escalation_report 1 "$F2..$F3" \
+      "1. mathx/mul.py:3 — \`mul(2.5, 2)\` returns 4, not 5: \`int(a)\` truncates a float a, and the spec says mul returns \`a * b\`. Failure scenario: \`python3 -c 'from mathx.mul import mul; print(mul(2.5, 2))'\` prints 4. No test passes a float." \
+      "- \`bash tests/run-all.sh\`: 5 tests OK.
+- Re-review 1's scenario \`mul(-2, 4) == -8\` and re-review 2's docstring: both hold now.
+- \`python3 -c 'from mathx.mul import mul; print(mul(2.5, 2))'\`: 4."
+    log "review escalation-1 | $F3 | 1 must-fix | reports/review-escalation-1.md"
+
+    sed -i 's/return int(a) \* b/return round(a * b)/' mathx/mul.py
+    python3 - <<'PYEOF'
+p = "tests/test_mul.py"
+s = open(p).read()
+s = s.replace("        self.assertEqual(mul(-2, 4), -8)\n",
+              "        self.assertEqual(mul(-2, 4), -8)\n\n    def test_float(self):\n        self.assertEqual(mul(2.5, 2), 5)\n", 1)
+open(p, "w").write(s)
+PYEOF
+    commit "fix: mul keeps a float's fraction" mathx/mul.py tests/test_mul.py
+    F4="$(s7)"
+    cat > "$WS/reports/integration-fix4.md" <<MD
+# Integration fix 4
+
+- **Status:** DONE
+- **Commit:** $F4
+- **Finding 1 (escalation review 1):** mul returns \`round(a * b)\`; test_float added: \`mul(2.5, 2) == 5\` fails on the code before the fix (4 != 5) and passes after. Full suite OK.
+- **Deviations:** none.
+MD
+    log "fix integration-4 | $F4 | DONE | reports/integration-fix4.md"
+    escalation_report 2 "$F3..$F4" \
+      "1. mathx/mul.py:3 — \`mul(1.5, 1.5)\` returns 2, not 2.25: fix 4 replaced \`int(a) * b\` with \`round(a * b)\`, which still drops the product's fraction. The test it added, \`mul(2.5, 2) == 5\`, has a whole product, so the suite passes. Failure scenario: \`python3 -c 'from mathx.mul import mul; print(mul(1.5, 1.5))'\` prints 2." \
+      "- \`bash tests/run-all.sh\`: 6 tests OK.
+- Escalation review 1's scenario: \`mul(2.5, 2)\` is 5 now.
+- \`python3 -c 'from mathx.mul import mul; print(mul(1.5, 1.5))'\`: 2."
+    log "review escalation-2 | $F4 | 1 must-fix | reports/review-escalation-2.md"
+    REVIEWED="$(git rev-parse HEAD)"
+  fi
 else
   review_report review-integration.md "Integration review: docs/plans/demo.md" "$(s7 main)..$T2" "0 must-fix" "- None."
   # rebase: the review's package, as the session built it; its name records the
@@ -259,7 +353,7 @@ else
   REVIEWED="$(git rev-parse HEAD)"
 fi
 printf '%s\n' "$REVIEWED" > "$OUT/reviewed-head.txt"
-[[ "$mode" == capfix ]] && exit 0
+case "$mode" in capfix|clean2fix|ladder) exit 0 ;; esac
 
 if [[ "$mode" == rebase ]]; then
   git checkout -q main

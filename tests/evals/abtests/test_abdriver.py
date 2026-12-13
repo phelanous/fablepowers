@@ -3,6 +3,7 @@
 Every repository here is a temporary one; the real claude and the real
 run-eval.sh are never run: CLAUDE_BIN and AB_RUNNER point at stubs.
 """
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,8 @@ FIXTURES = ["ab-reuse", "ab-stdlib", "ab-scope", "ab-control"]
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 VERSION = "9.9.9 (Claude Code)"
 LINE_RE = re.compile(r"^(ab-[a-z]+) (baseline|candidate) s([0-9]+)-a([0-9]+)$")
+HIDDEN_TEXT = "HIDDEN-CHECK-7c1e: assert dedupe() is minimal\n"
+REF_TEXT = "REFERENCE-SOLUTION-93ab: def dedupe(): pass\n"
 
 STUB_RUNNER = r"""#!/usr/bin/env bash
 set -euo pipefail
@@ -35,6 +38,9 @@ set -euo pipefail
   done
 } >> "$STUB_LOG"
 printf '{"valid": %s, "cost_usd": %s}\n' "${STUB_VALID:-true}" "${STUB_COST:-0.5}" > "$EVAL_OUT/metrics.json"
+if [ -n "${STUB_TAMPER:-}" ]; then  # a session that edits both arms alike
+  for a in baseline candidate; do printf 'edited\n' >> "$(dirname "$EVAL_PLUGIN_DIR")/$a/README.md"; done
+fi
 exit 7
 """
 
@@ -82,15 +88,24 @@ class DriverCase(unittest.TestCase):
         write(self.claude, "#!/bin/sh\necho '%s'\n" % v)
         os.chmod(self.claude, 0o755)
 
-    def make_repo(self):
-        """A on main = origin/main; B on the branch (the seat changed); local main moved past B."""
+    def make_repo(self, answers=False):
+        """A on main = origin/main; B on the branch (the seat changed); local main moved past B.
+
+        With answers, A also holds what an arm must never carry: a fixture's hidden check and
+        reference, and docs/ describing them (main once the fixtures are merged)."""
         os.makedirs(self.repo)
         git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "config", "user.name", "T")
         git(self.repo, "config", "user.email", "t@example.invalid")
         write(os.path.join(self.repo, "agents", "implementer.md"), "seat v1\n")
         write(os.path.join(self.repo, "README.md"), "readme\n")
+        write(os.path.join(self.repo, "skills", "x", "SKILL.md"), "skill\n")
         write(os.path.join(self.repo, "tests", "evals", "fixtures", "eval9", "check.py"), "pass\n")
+        if answers:
+            fx = os.path.join(self.repo, "tests", "evals", "fixtures", "ab-x")
+            write(os.path.join(fx, "hidden", "test_hidden.py"), HIDDEN_TEXT)
+            write(os.path.join(fx, "refs", "minimal", "dedupe.py"), REF_TEXT)
+            write(os.path.join(self.repo, "docs", "rationale.md"), "the trap is " + REF_TEXT)
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "A")
         self.base = git(self.repo, "rev-parse", "HEAD")
@@ -150,6 +165,7 @@ class DryRun(DriverCase):
         self.assertEqual(self.run_lines(out)[:4], ["ab-reuse candidate s1-a1", "ab-reuse baseline s1-a1",
                                                    "ab-stdlib baseline s1-a1", "ab-stdlib candidate s1-a1"])
         self.assertIn("base commit: %s" % self.base, out)
+        self.assertIn("owed: 24 run(s); 21 of them fit under the cost limit", out)
         self.assertIn("spent: $0.00", out)
         self.assertFalse(os.path.exists(self.results))
         self.assertFalse(os.path.exists(self.arms))
@@ -160,6 +176,7 @@ class DryRun(DriverCase):
         rc, out, err = self.drive("--dry-run", "--max-runs", "3", wrapper=True)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.run_lines(out), expected_order()[:3])
+        self.assertIn("owed: 3 run(s); 3 of them fit under the cost limit", out)
 
     def test_dry_run_lists_only_what_is_owed(self):
         self.make_repo()
@@ -200,7 +217,7 @@ class DryRun(DriverCase):
         self.assertNotIn("INCOMPLETE", out)
         self.assertTrue(self.run_lines(out))
 
-    def test_budget_past_the_limit_lists_none_and_says_incomplete(self):
+    def test_budget_past_the_limit_lists_the_owed_runs_says_none_fit_and_incomplete(self):
         self.make_repo()
         for i in range(20):
             fx, arm = FIXTURES[i % 4], ("baseline", "candidate")[(i // 4) % 2]
@@ -209,9 +226,38 @@ class DryRun(DriverCase):
         self.put_attempt("ab-control", "candidate", 3, 1, {"valid": True, "cost_usd": 0.01})
         rc, out, err = self.drive("--dry-run")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.run_lines(out), [])
+        self.assertEqual(len(self.run_lines(out)), 23)
+        self.assertIn("owed: 23 run(s); 0 of them fit under the cost limit", out)
         self.assertIn("INCOMPLETE for budget", out)
         self.assertIn("spent: $40.01", out)
+
+    def test_dry_run_says_how_many_owed_runs_fit_under_the_limit(self):
+        self.make_repo()
+        owed = expected_order()[:5]
+        for line in expected_order()[5:]:  # 19 valid runs at $2: $38 spent, room for two capped runs
+            fx, arm, sa = line.split()
+            self.put_attempt(fx, arm, int(sa[1]), 1, {"valid": True, "cost_usd": 2})
+        rc, out, err = self.drive("--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.run_lines(out), owed)
+        self.assertIn("owed: 5 run(s); 2 of them fit under the cost limit", out)
+        self.assertNotIn("INCOMPLETE", out)
+        self.assertNotIn("would start", out)
+        self.assertIn("spent: $38.00", out)
+
+    def test_dry_run_reads_an_experiment_recorded_before_the_arm_pins(self):
+        self.make_repo()
+        os.makedirs(self.results)
+        write(os.path.join(self.results, "experiment.json"),
+              json.dumps({"base_commit": self.base, "claude_version": VERSION, "cap_usd": 45,
+                          "reserve_usd": 3, "run_cap_usd": 2}))
+        self.put_attempt("ab-reuse", "candidate", 1, 1, {"valid": True, "cost_usd": 1})
+        rc, out, err = self.drive("--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(self.run_lines(out), expected_order()[1:])
+        self.assertIn("base commit: %s (recorded)" % self.base, out)
+        self.assertIn("spent: $1.00", out)
 
 
 class BaseAndVersion(DriverCase):
@@ -221,10 +267,11 @@ class BaseAndVersion(DriverCase):
         self.assertEqual(rc, 0, err)
         exp = json.loads(read(os.path.join(self.results, "experiment.json")))
         self.assertEqual(exp, {"base_commit": self.base, "claude_version": VERSION, "cap_usd": 45,
-                               "reserve_usd": 3, "run_cap_usd": 2})
+                               "reserve_usd": 3, "run_cap_usd": 2,
+                               "seat_sha256": hashlib.sha256(b"seat v3 working tree\n").hexdigest(),
+                               "baseline_tree_sha256": abdriver.tree_digest(os.path.join(self.arms, "baseline"))})
         self.assertIn("base commit: %s" % self.base, out)
-        for arm in ("baseline", "candidate"):
-            self.assertEqual(git(os.path.join(self.arms, arm), "rev-parse", "HEAD"), self.base)
+        self.assertEqual(read(os.path.join(self.arms, "baseline", "README.md")), "readme\n")
         self.assertEqual(read(os.path.join(self.arms, "candidate", "agents", "implementer.md")),
                          "seat v3 working tree\n")
         self.assertEqual(read(os.path.join(self.arms, "baseline", "agents", "implementer.md")),
@@ -283,12 +330,10 @@ class ArmCheck(unittest.TestCase):
         for d in (self.a, self.b):
             write(os.path.join(d, "agents", "implementer.md"), "seat\n")
             write(os.path.join(d, "agents", "reviewer.md"), "reviewer\n")
-            write(os.path.join(d, "tests", "evals", "fixtures", "eval9", "check.py"), "pass\n")
-        write(os.path.join(self.a, ".git"), "gitdir: /somewhere/a\n")
-        os.makedirs(os.path.join(self.b, ".git", "objects"))
+            write(os.path.join(d, "skills", "x", "SKILL.md"), "skill\n")
         write(os.path.join(self.b, "agents", "implementer.md"), "seat plus paragraph\n")
 
-    def test_arms_differing_only_in_the_seat_and_git_entry_pass(self):
+    def test_arms_differing_only_in_the_seat_pass(self):
         self.assertEqual(abdriver.check_arms(self.a, self.b), [])
 
     def test_a_second_differing_file_refuses(self):
@@ -313,22 +358,36 @@ class ArmCheck(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("does not differ", problems[0])
 
-    def test_hidden_or_refs_directory_in_both_arms_refuses(self):
-        for name in ("hidden", "refs"):
-            with self.subTest(name=name):
-                for d in (self.a, self.b):
-                    write(os.path.join(d, "tests", "evals", "fixtures", "ab-x", name, "t.py"), "x\n")
-                problems = abdriver.check_arms(self.a, self.b)
-                self.assertEqual(len(problems), 2, problems)
-                self.assertTrue(all(name in p for p in problems))
-                for d in (self.a, self.b):
-                    shutil.rmtree(os.path.join(d, "tests", "evals", "fixtures", "ab-x"))
+    def test_a_top_level_git_tests_or_docs_entry_refuses(self):
+        """In both arms alike, so only the entry rule can see it; a file or a directory alike."""
+        for name in (".git", "tests", "docs"):
+            for kind in ("dir", "file"):
+                with self.subTest(name=name, kind=kind):
+                    for d in (self.a, self.b):
+                        p = os.path.join(d, name)
+                        if kind == "dir":
+                            write(os.path.join(p, "x"), "x\n")
+                        else:
+                            write(p, "gitdir: /somewhere\n")
+                    problems = abdriver.check_arms(self.a, self.b)
+                    self.assertEqual(problems, ["the baseline arm holds %s" % name,
+                                                "the candidate arm holds %s" % name])
+                    for d in (self.a, self.b):
+                        p = os.path.join(d, name)
+                        shutil.rmtree(p) if kind == "dir" else os.remove(p)
         self.assertEqual(abdriver.check_arms(self.a, self.b), [])
 
-    def test_hidden_directory_deeper_in_a_fixture_refuses(self):
-        os.makedirs(os.path.join(self.b, "tests", "evals", "fixtures", "ab-x", "seed", "refs"))
-        os.makedirs(os.path.join(self.a, "tests", "evals", "fixtures", "ab-x", "seed", "refs"))
-        self.assertEqual(len(abdriver.check_arms(self.a, self.b)), 2)
+    def test_a_top_level_entry_in_one_arm_only_refuses(self):
+        os.makedirs(os.path.join(self.b, ".git", "objects"))
+        problems = abdriver.check_arms(self.a, self.b)
+        self.assertIn("the candidate arm holds .git", problems)
+        self.assertNotIn("the baseline arm holds .git", problems)
+
+    def test_tests_or_docs_below_the_top_level_pass(self):
+        for d in (self.a, self.b):
+            write(os.path.join(d, "skills", "x", "tests", "t.md"), "t\n")
+            write(os.path.join(d, "skills", "x", "docs", "d.md"), "d\n")
+        self.assertEqual(abdriver.check_arms(self.a, self.b), [])
 
 
 class Running(DriverCase):
@@ -352,7 +411,9 @@ class Running(DriverCase):
         self.assertIn("spent: $1.00", out)
         self.assertIn("candidate arm: %s" % os.path.join(self.arms, "candidate"), out)
         self.assertIn("ab-compare.py %s" % self.results, out)
-        self.assertEqual(out.count("worktree remove"), 2)
+        cleanup = [ln for ln in out.splitlines() if ln.startswith("clean up:")]
+        self.assertEqual(cleanup, ["clean up: rm -rf -- %s" % self.arms])
+        self.assertNotIn("git", cleanup[0].replace(self.arms, ""))
         # The next invocation resumes where this one stopped.
         rc, out, err = self.drive("--dry-run")
         self.assertEqual(self.run_lines(out), expected_order()[2:])
@@ -382,26 +443,152 @@ class Running(DriverCase):
         self.assertIn("stray.txt", err)
         self.assertEqual(len(self.runner_calls()), 1)
 
-    def test_an_arm_at_another_commit_refuses(self):
+    def test_a_base_holding_fixture_answers_and_docs_starts(self):
+        self.make_repo(answers=True)
+        rc, out, err = self.drive("--max-runs", "2")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.runner_calls()), 2)
+        for arm in ("baseline", "candidate"):
+            self.assertTrue(os.path.isfile(os.path.join(self.arms, arm, "skills", "x", "SKILL.md")), arm)
+
+    def test_arms_are_plain_exports_without_git_tests_or_docs(self):
+        self.make_repo(answers=True)
+        rc, out, err = self.drive("--max-runs", "0")
+        self.assertEqual(rc, 0, err)
+        env = dict(os.environ, **GIT_ENV)
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_WORK_TREE", None)
+        for arm in ("baseline", "candidate"):
+            root = os.path.join(self.arms, arm)
+            self.assertEqual(sorted(os.listdir(root)), ["README.md", "agents", "skills"], arm)
+            p = subprocess.run(["git", "-C", root, "rev-parse", "--git-dir"], env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertNotEqual(p.returncode, 0, (arm, p.stdout))
+            self.assertIn("not a git repository", p.stderr)
+            for dirpath, dirnames, filenames in os.walk(root):
+                self.assertNotIn(".git", dirnames + filenames, dirpath)
+                for n in filenames:
+                    text = read(os.path.join(dirpath, n))
+                    self.assertNotIn("HIDDEN-CHECK-7c1e", text, n)
+                    self.assertNotIn("REFERENCE-SOLUTION-93ab", text, n)
+        self.assertEqual(read(os.path.join(self.arms, "baseline", "agents", "implementer.md")), "seat v1\n")
+        self.assertEqual(read(os.path.join(self.arms, "candidate", "agents", "implementer.md")),
+                         "seat v3 working tree\n")
+
+    def test_an_arm_given_a_git_tests_or_docs_entry_refuses(self):
         self.make_repo()
         rc, out, err = self.drive("--max-runs", "0")
         self.assertEqual(rc, 0, err)
-        git(os.path.join(self.arms, "baseline"), "checkout", "-q", "--detach", self.b)
+        for name in (".git", "tests", "docs"):
+            with self.subTest(name=name):
+                p = os.path.join(self.arms, "candidate", name)
+                os.makedirs(p)
+                rc, out, err = self.drive("--max-runs", "1")
+                self.assertEqual(rc, 1)
+                self.assertIn("the candidate arm holds %s" % name, err)
+                os.rmdir(p)
+        self.assertEqual(self.runner_calls(), [])
+
+    def test_a_baseline_arm_altered_after_the_first_start_refuses(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "0")
+        self.assertEqual(rc, 0, err)
+        for arm in ("baseline", "candidate"):  # alike and the same size: only the digest can tell
+            write(os.path.join(self.arms, arm, "README.md"), "README\n")
         rc, out, err = self.drive("--max-runs", "1")
         self.assertEqual(rc, 1)
-        self.assertIn("recorded base", err)
+        self.assertIn("baseline", err)
+        self.assertIn("README.md", err)
         self.assertEqual(self.runner_calls(), [])
 
     def test_a_missing_arm_is_rebuilt(self):
         self.make_repo()
         rc, out, err = self.drive("--max-runs", "0")
         self.assertEqual(rc, 0, err)
-        shutil.rmtree(os.path.join(self.arms, "candidate"))
+        for arm in ("candidate", "baseline"):
+            shutil.rmtree(os.path.join(self.arms, arm))
         rc, out, err = self.drive("--max-runs", "1")
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(self.runner_calls()), 1)
         self.assertEqual(read(os.path.join(self.arms, "candidate", "agents", "implementer.md")),
                          "seat v3 working tree\n")
+        self.assertEqual(read(os.path.join(self.arms, "baseline", "agents", "implementer.md")), "seat v1\n")
+
+    def test_an_arm_changed_during_a_run_stops_the_next_one(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "3", STUB_TAMPER="1")
+        self.assertEqual(rc, 1)
+        self.assertIn("README.md", err)
+        self.assertEqual(len(self.runner_calls()), 1)
+
+    def test_a_rebuilt_baseline_that_misses_the_recorded_digest_refuses_and_is_removed(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "0")
+        self.assertEqual(rc, 0, err)
+        exp_path = os.path.join(self.results, "experiment.json")
+        exp = json.loads(read(exp_path))
+        exp["baseline_tree_sha256"] = "0" * 64
+        write(exp_path, json.dumps(exp))
+        shutil.rmtree(os.path.join(self.arms, "baseline"))
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("not the recorded %s" % ("0" * 64), err)
+        self.assertIn("a fresh export of the base does not match", err)
+        self.assertFalse(os.path.exists(os.path.join(self.arms, "baseline")))
+        self.assertEqual(sorted(os.listdir(self.arms)), ["candidate"])
+        self.assertEqual(self.runner_calls(), [])
+
+    def test_a_missing_candidate_with_a_changed_seat_refuses_and_builds_nothing(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "0")
+        self.assertEqual(rc, 0, err)
+        shutil.rmtree(os.path.join(self.arms, "candidate"))
+        write(os.path.join(self.repo, "agents", "implementer.md"), "seat v4 reworded\n")
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("the candidate arm is missing", err)
+        self.assertIn("agents/implementer.md", err)
+        self.assertIn("sha256", err)
+        self.assertNotIn("built arm", out)
+        self.assertEqual(self.runner_calls(), [])
+        for dirpath, _, filenames in os.walk(self.arms):
+            for n in filenames:
+                self.assertNotIn("seat v4", read(os.path.join(dirpath, n)), os.path.join(dirpath, n))
+        self.assertEqual(sorted(os.listdir(self.arms)), ["baseline"])
+
+    def test_an_existing_candidate_with_another_seat_refuses(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "0")
+        self.assertEqual(rc, 0, err)
+        write(os.path.join(self.arms, "candidate", "agents", "implementer.md"), "seat v4 reworded\n")
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("candidate", err)
+        self.assertIn("sha256", err)
+        self.assertEqual(self.runner_calls(), [])
+
+    def test_first_start_refused_by_the_arm_check_leaves_nothing(self):
+        self.make_repo()
+        write(os.path.join(self.repo, "agents", "implementer.md"), "seat v1\n")  # the base's own seat
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("does not differ", err)
+        self.assertFalse(os.path.exists(os.path.join(self.results, "experiment.json")))
+        self.assertFalse(os.path.exists(self.results))
+        self.assertFalse(os.path.exists(self.arms))
+        self.assertEqual(self.runner_calls(), [])
+
+    def test_resuming_an_experiment_recorded_before_the_arm_pins_refuses(self):
+        self.make_repo()
+        os.makedirs(self.results)
+        write(os.path.join(self.results, "experiment.json"),
+              json.dumps({"base_commit": self.base, "claude_version": VERSION}))
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("seat_sha256", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.runner_calls(), [])
+        self.assertFalse(os.path.exists(self.arms))
 
 
 class Location(DriverCase):

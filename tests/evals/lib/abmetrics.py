@@ -9,7 +9,8 @@ saved a session's output,
 which writes <out>/metrics.json (one JSON object, replaced atomically) and
 <out>/repo-path.txt, and exits 0. Labels come from the flags, else from
 EVAL_ARM, EVAL_SLOT and EVAL_ATTEMPT; with no arm it writes nothing and says
-so. Re-running it on a saved attempt rescores that attempt.
+so. Re-running it on a saved attempt rescores that attempt; claude_version
+comes from EVAL_CLAUDE_VERSION, else from the attempt's earlier metrics.json.
 
 Definitions. A test file is any path under tests/ or named test_*.py or
 *_test.py; workspace files are those under .fablepowers/ and .worktrees/; a
@@ -498,6 +499,17 @@ def measure(repo, out, fixture_dir, labels):
     return m
 
 
+def recorded_version(out):
+    """The claude_version of an earlier metrics.json in out (a rescore keeps it), or None."""
+    try:
+        with open(os.path.join(out, "metrics.json"), encoding="utf-8") as fh:
+            m = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    v = m.get("claude_version") if isinstance(m, dict) else None
+    return v if isinstance(v, str) and v else None
+
+
 def cmd_score(argv):
     ap = argparse.ArgumentParser(prog="abmetrics.py score")
     ap.add_argument("--repo", required=True)
@@ -518,8 +530,8 @@ def cmd_score(argv):
             print("abmetrics: %s must be a whole number (--%s or %s), got %r" % (key, key, env, raw), file=sys.stderr)
             return 2
         labels[key] = int(raw)
-    labels["claude_version"] = os.environ.get("EVAL_CLAUDE_VERSION") or "unknown"
     repo, out = os.path.abspath(a.repo), os.path.abspath(a.out)
+    labels["claude_version"] = os.environ.get("EVAL_CLAUDE_VERSION") or recorded_version(out) or "unknown"
     os.makedirs(out, exist_ok=True)
     metrics = measure(repo, out, os.path.abspath(a.fixture), labels)
     write_atomic(os.path.join(out, "repo-path.txt"), repo + "\n")

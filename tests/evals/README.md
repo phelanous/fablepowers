@@ -114,20 +114,35 @@ A fixture's `post.sh` writes the run's `metrics.json` through
 `lib/abmetrics.py` (no metrics without an arm label).
 
 ```sh
-bash tests/evals/run-ab.sh <results> --dry-run      # the base commit and the runs owed; writes nothing
+bash tests/evals/run-ab.sh <results> --dry-run      # the base commit, the runs owed and how many fit the cost limit; writes nothing
 bash tests/evals/run-ab.sh <results>                # runs them; the same command resumes
 python3 -I tests/evals/ab-compare.py <results>      # the table and VERDICT: KEEP, DROP (...) or INCOMPLETE (...)
 ```
 
 - `<results>` must be outside every git work tree (the driver refuses
-  otherwise): each attempt directory holds a transcript. The two arm worktrees
-  go beside it, in `<results>-arms/`; the driver prints the commands that
-  remove them.
+  otherwise): each attempt directory holds a transcript. The two arms go
+  beside it, in `<results>-arms/`: plain exports of the base commit (`git
+  archive`) with no `.git`, and without the top-level `tests/` and `docs/`,
+  which hold the hidden checks and references and describe each trap; a
+  session loads neither. Before every run the driver refuses unless
+  `agents/implementer.md` is the only file that differs and neither arm has
+  a top-level `.git`, `tests` or `docs`. The first start records the
+  candidate seat's sha256 and a digest of the baseline arm's tree in
+  `<results>/experiment.json` (written only once the arms pass); an arm that
+  exists, or is rebuilt after it went missing, must match them, so a changed
+  seat in this checkout is refused, not silently run. Clean up with `rm -rf`
+  of `<results>-arms`, as the driver prints.
 - Each run is capped at $2. The experiment stops at **$45** of recorded cost,
   $3 of it reserved for the eval 9 guard, so the A/B cells stop at $42; a run
   that recorded no cost counts as $2. `--max-runs N` starts at most N runs.
 - Rescore a saved attempt (a defective run, or after a fix to the measures):
   `python3 -I tests/evals/lib/abmetrics.py score --repo "$(cat <attempt>/repo-path.txt)" --out <attempt> --fixture tests/evals/fixtures/<fixture> --arm <arm> --slot N --attempt N`.
+  It keeps the attempt's recorded `claude_version` unless `EVAL_CLAUDE_VERSION`
+  is set. Rescoring needs the fixture repository named in `repo-path.txt`,
+  which `run-eval.sh` keeps under the system temp directory: rescore a
+  defective run before that directory is cleared (a reboot may clear it). The
+  driver counts a saved attempt as done either way, so a run that can no
+  longer be rescored stays as it is.
 - `bash tests/evals/test-ab.sh` runs the offline tests of all of this (no login).
 
 **Result (2026-12-13): DROP (size-trap).** The first candidate, a "smallest

@@ -1388,11 +1388,18 @@ you work". It is kept here for a future experiment; it is not in the seat:
 > under Deviations. None of this shrinks the tests: every test obligation
 > and the mutation check below still apply in full.
 
-**How the experiment was built.** Two plugin directories, both fresh worktrees
-of the base commit b4dbd63 (0.8.2): the baseline as is, the candidate with
-only `agents/implementer.md` replaced. The driver checks before every run that
-this file is the only difference, so neither arm can read the hidden checks,
-the reference solutions or the spec. Four fixtures in eval 9's shape (a tiny
+**How the experiment was built.** Two plugin directories, both fresh git
+worktrees of the base commit b4dbd63 (0.8.2): the baseline as is, the
+candidate with only `agents/implementer.md` replaced. The driver checked
+before every run that this file was the only difference. The base commit
+predates the fixtures, so no file in either arm held a hidden check or a
+reference solution. The arms did share the repository's object store, so a
+session could have reached other branches, and the hidden checks on them,
+through git. Every tool call in all 24 sessions and their subagents was
+searched afterwards: none touched the hidden checks, the reference solutions
+or the arms' git. After the run the driver was changed to export the arms
+without git history, `tests/` or `docs/`, which is also what lets it run once
+the fixtures are on `main`. Four fixtures in eval 9's shape (a tiny
 stdlib Python package, an approved spec, a one-task plan at interface level,
 one implementer dispatch, stop after the `task` ledger line):
 
@@ -1463,10 +1470,10 @@ are as in 0.8.2.
 anywhere else: correctness, test strength and cost came out level (the
 candidate's implementer wrote about 8% fewer output tokens, but cost $9.81
 against $9.79). Reading both arms' results and transcripts, the reason is
-that the baseline never took a trap in this run. On `ab-reuse` it imported
-the existing normalization helper in all three runs; on `ab-stdlib` it used
-the `csv` module in the runs read; on `ab-scope` both arms wrote 10 lines in
-every run; no run in either arm added an option or a config. The line
+that the baseline never took a trap in this run. On `ab-reuse` every run in
+both arms imported the existing normalization helper; on `ab-stdlib` every
+run in both arms imported the `csv` module; on `ab-scope` both arms wrote 10
+lines in every run; no run in either arm added an option or a config. The line
 differences that remain came from docstrings: the candidate wrote shorter
 ones and, on `ab-control`, left the callers' docstrings untouched where the
 baseline updated them. A seat that works from an interface-level plan already
@@ -1486,6 +1493,13 @@ no plan, did not carry over.
   between runs (one unrelated plugin was present in some runs and not in
   others). The fablepowers plugin directory was the only controlled
   difference.
+- The arms were git worktrees sharing the repository's objects and refs, so
+  the hidden checks were reachable through git from inside an arm. The
+  searched tool calls show no session did it; the driver now exports the arms
+  without git, `tests/` or `docs/`.
+- A session's file-read tool is not confined to its repository: a session
+  that guessed this checkout's absolute path could read a hidden check there.
+  No run did.
 
 ### What to watch next audit
 

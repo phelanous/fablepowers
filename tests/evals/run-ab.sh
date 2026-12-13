@@ -6,9 +6,11 @@
 # Usage: bash tests/evals/run-ab.sh <results-dir> [--dry-run] [--max-runs N] [--base <ref>]
 #
 # The results directory must be outside every git work tree: it holds the
-# transcripts. The arm worktrees go beside it, in <results-dir>-arms/. The same
-# command resumes an interrupted experiment. --dry-run lists the runs owed and
-# writes nothing. Everything else is in tests/evals/lib/abdriver.py.
+# transcripts. The arms (plain exports of the base commit, no git, tests or
+# docs) go beside it, in <results-dir>-arms/. The same command resumes an
+# interrupted experiment. --dry-run lists the runs owed and how many fit under
+# the cost limit, and writes nothing. Everything else is in
+# tests/evals/lib/abdriver.py.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

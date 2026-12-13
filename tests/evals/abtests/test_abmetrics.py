@@ -511,6 +511,24 @@ class Score(unittest.TestCase):
         self.assertEqual(self.score("--arm", "baseline", "--slot", "1", "--attempt", "1").returncode, 0)
         self.assertEqual(self.metrics(), first)
 
+    def test_rescoring_without_the_version_keeps_the_recorded_one(self):
+        self.saved_run()
+        args = ("--arm", "baseline", "--slot", "1", "--attempt", "1")
+        self.assertEqual(self.score(*args, env={"EVAL_CLAUDE_VERSION": "2.1.341 (Claude Code)"}).returncode, 0)
+        first = self.metrics()
+        self.assertEqual(first["claude_version"], "2.1.341 (Claude Code)")
+        p = self.score(*args)  # the README's rescore: no EVAL_CLAUDE_VERSION
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertEqual(self.metrics(), first)
+        # The environment, when set, still wins.
+        self.assertEqual(self.score(*args, env={"EVAL_CLAUDE_VERSION": "2.2.0 (Claude Code)"}).returncode, 0)
+        self.assertEqual(self.metrics()["claude_version"], "2.2.0 (Claude Code)")
+        # An unreadable earlier file gives "unknown", not a failure.
+        with open(os.path.join(self.out, "metrics.json"), "w") as fh:
+            fh.write('{"claude_version": ')
+        self.assertEqual(self.score(*args).returncode, 0)
+        self.assertEqual(self.metrics()["claude_version"], "unknown")
+
     def assert_invalid(self, reason_part):
         p = self.score("--arm", "baseline", "--slot", "1", "--attempt", "2")
         self.assertEqual(p.returncode, 0, p.stdout)

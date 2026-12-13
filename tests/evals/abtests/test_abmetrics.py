@@ -15,6 +15,19 @@ import time
 import unittest
 from unittest import mock
 
+
+def scrub_git_env():
+    """Drop every variable that points git at another repository (a caller's GIT_DIR, as a git
+    hook exports it): this module's git calls, and the tools it runs, then stay in their temp
+    repositories whoever starts it, test-ab.sh or a direct run."""
+    names = subprocess.run(["git", "rev-parse", "--local-env-vars"], cwd="/", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout.split()
+    for name in names + ["GIT_NAMESPACE"]:
+        os.environ.pop(name, None)
+
+
+scrub_git_env()
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 EVALS = os.path.dirname(HERE)
 ROOT = os.path.dirname(os.path.dirname(EVALS))
@@ -433,9 +446,12 @@ class Score(unittest.TestCase):
         self.r, self.base = seeded(self)
         self.sha = self.r.commit({"pkg/clamp.py": CLAMP, "tests/test_clamp.py": CLAMP_TEST})
         self.fix = fixture(self, HIDDEN % "11")
-        self.fixture_dir = os.path.join(os.path.dirname(self.fix), "ab-demo")
+        # The fixture is named ab-demo, under a parent of its own: a name shared by every
+        # run on the machine (the temp dir's own parent) collides when two suites run at once.
+        parent = tempfile.mkdtemp(prefix="abdemo-")
+        self.addCleanup(shutil.rmtree, parent, True)
+        self.fixture_dir = os.path.join(parent, "ab-demo")
         os.rename(self.fix, self.fixture_dir)
-        self.addCleanup(shutil.rmtree, self.fixture_dir, True)
         self.out = os.path.join(self.r.tmp, "out")
         os.makedirs(self.out)
         if progress is not None:
@@ -777,13 +793,13 @@ class Transcript(unittest.TestCase):
 class Suite(unittest.TestCase):
     PASSING = "import unittest\n\n\nclass P(unittest.TestCase):\n    def test_good(self):\n        pass\n"
 
-    def run_suite(self, files):
+    def run_suite(self, files, **env_extra):
         d = tempfile.mkdtemp(prefix="absuite-")
         self.addCleanup(shutil.rmtree, d, True)
         for name, body in files.items():
             with open(os.path.join(d, name), "w") as fh:
                 fh.write(body)
-        env = dict(os.environ, AB_TESTS_DIR=d)
+        env = dict(os.environ, AB_TESTS_DIR=d, **env_extra)
         p = subprocess.run(["bash", TEST_AB], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         problems, _ = citool.judge_suite(citool.FORMS["tests/evals/test-ab.sh"], p.returncode, p.stdout,
                                          {}, {})
@@ -815,6 +831,19 @@ class Suite(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("[FAIL]", out)
         self.assertTrue(problems)
+
+    def test_the_callers_git_repository_variables_do_not_reach_the_tests(self):
+        # A module that does not scrub them itself sees what test-ab.sh hands it.
+        probe = ("import os\nimport unittest\n\n\nclass P(unittest.TestCase):\n    def test_clean(self):\n"
+                 "        self.assertEqual([n for n in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',"
+                 " 'GIT_NAMESPACE') if n in os.environ], [])\n")
+        nowhere = os.path.join(tempfile.gettempdir(), "absuite-no-such-repository")
+        rc, out, problems = self.run_suite({"test_one.py": probe}, GIT_DIR=os.path.join(nowhere, ".git"),
+                                           GIT_WORK_TREE=nowhere, GIT_INDEX_FILE=os.path.join(nowhere, "index"),
+                                           GIT_NAMESPACE="ns")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("  [PASS] test_one.P.test_clean", out.splitlines())
+        self.assertEqual(problems, [])
 
     def test_no_tests_fails_the_script(self):
         rc, out, problems = self.run_suite({})

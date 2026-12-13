@@ -8,7 +8,21 @@ frontmatter is the seat's, byte for byte. Reads tracked files only.
 """
 import os
 import re
+import subprocess
 import unittest
+
+
+def scrub_git_env():
+    """Drop every variable that points git at another repository (a caller's GIT_DIR, as a git
+    hook exports it): this module's git calls, and the tools it runs, then stay in their temp
+    repositories whoever starts it, test-ab.sh or a direct run."""
+    names = subprocess.run(["git", "rev-parse", "--local-env-vars"], cwd="/", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout.split()
+    for name in names + ["GIT_NAMESPACE"]:
+        os.environ.pop(name, None)
+
+
+scrub_git_env()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))

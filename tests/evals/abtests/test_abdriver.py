@@ -13,6 +13,19 @@ import sys
 import tempfile
 import unittest
 
+
+def scrub_git_env():
+    """Drop every variable that points git at another repository (a caller's GIT_DIR, as a git
+    hook exports it): this module's git calls, and the tools it runs, then stay in their temp
+    repositories whoever starts it, test-ab.sh or a direct run."""
+    names = subprocess.run(["git", "rev-parse", "--local-env-vars"], cwd="/", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout.split()
+    for name in names + ["GIT_NAMESPACE"]:
+        os.environ.pop(name, None)
+
+
+scrub_git_env()
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 EVALS = os.path.dirname(HERE)
 THIS_REPO = os.path.dirname(os.path.dirname(EVALS))
@@ -772,19 +785,31 @@ class SessionLaunch(unittest.TestCase):
         os.chmod(self.claude, 0o755)
         self.out = os.path.join(self.tmp, "out")
         os.makedirs(os.path.join(self.tmp, "t"))
+        os.makedirs(os.path.join(self.tmp, "home"))
+
+    # Set by the tests on purpose and meant to reach the session, so left out of the check that no
+    # value names a checkout: the caller's PATH may hold one (a virtualenv's bin, direnv's PATH_add),
+    # and so may the interpreter in FABLEPOWERS_PYTHON.
+    PASSED_THROUGH = {"PATH", "HOME", "FABLEPOWERS_PYTHON", "TMPDIR", "CLAUDE_CONFIG_DIR", "KEPT_BY_THE_SESSION"} \
+        | set(GIT_ENV)
+
+    def base_env(self):
+        """A base the test controls, not the caller's whole environment: run-eval.sh passes every
+        other variable through, and a host's own (CI's GITHUB_WORKSPACE, an exported EVAL_RECHECK)
+        may name this checkout or change what the script does."""
+        env = {"PATH": os.environ["PATH"], "HOME": os.path.join(self.tmp, "home"),
+               "FABLEPOWERS_PYTHON": sys.executable, "TMPDIR": os.path.join(self.tmp, "t"),
+               "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "config")}
+        env.update(GIT_ENV)
+        return env
 
     def test_claude_gets_no_eval_variables_or_oldpwd_while_post_sh_keeps_them(self):
-        # A base the test controls, not the caller's whole environment: run-eval.sh passes every
-        # other variable through, and a host's own (CI's GITHUB_WORKSPACE) may name this checkout.
-        env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
-        env.update(GIT_ENV)
+        env = self.base_env()
         env.update({
             "EVAL_ARM": "baseline", "EVAL_SLOT": "1", "EVAL_ATTEMPT": "1", "EVAL_OUT": self.out,
             "EVAL_PLUGIN_DIR": self.plugin, "EVAL_MAX_BUDGET": "2", "EVAL_CLAUDE_VERSION": VERSION,
             "EVAL_SOMETHING_ELSE": "x", "CLAUDE_BIN": self.claude, "AB_RUNNER": "/nowhere/runner.sh",
-            "FABLEPOWERS_PYTHON": sys.executable, "OLDPWD": THIS_REPO,
-            "TMPDIR": os.path.join(self.tmp, "t"), "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "config"),
-            "KEPT_BY_THE_SESSION": "yes",
+            "OLDPWD": THIS_REPO, "KEPT_BY_THE_SESSION": "yes",
         })
         p = subprocess.run(["bash", self.script, "envprobe"], cwd=THIS_REPO, env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -799,7 +824,15 @@ class SessionLaunch(unittest.TestCase):
         # The plugin's interpreter override: its approval gate and plan-waves read it in the session.
         self.assertEqual(got["env"].get("FABLEPOWERS_PYTHON"), sys.executable)
         self.assertEqual(got["env"].get("KEPT_BY_THE_SESSION"), "yes")
-        self.assertNotIn(os.path.realpath(THIS_REPO), json.dumps(got["env"]))
+        # No other value names a checkout: this one (through what the caller hands in), nor the
+        # copy's root, which is the script's own REPO_ROOT (through what run-eval.sh itself adds).
+        copy_root = os.path.join(self.tmp, "repo")
+        needles = {THIS_REPO, os.path.realpath(THIS_REPO), copy_root, os.path.realpath(copy_root)}
+        for name, value in got["env"].items():
+            if name in self.PASSED_THROUGH:
+                continue
+            for needle in needles:
+                self.assertNotIn(needle, value, "%s=%s names a checkout" % (name, value))
         self.assertTrue(os.path.basename(got["cwd"]) == "repo" and got["cwd"].startswith(
             os.path.realpath(os.path.join(self.tmp, "t"))), got["cwd"])
         self.assertEqual(read(os.path.join(self.out, "post-eval-arm.txt")), "baseline\n")
@@ -811,10 +844,9 @@ class SessionLaunch(unittest.TestCase):
         dead = os.path.join(self.tmp, "dead-claude")
         write(dead, "#!/bin/sh\nexit 3\n")
         os.chmod(dead, 0o755)
-        env = dict(os.environ, **GIT_ENV)
+        env = self.base_env()
         env.update({"EVAL_ARM": "candidate", "EVAL_OUT": self.out, "EVAL_PLUGIN_DIR": self.plugin,
-                    "CLAUDE_BIN": dead, "FABLEPOWERS_PYTHON": sys.executable,
-                    "TMPDIR": os.path.join(self.tmp, "t"), "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "config")})
+                    "CLAUDE_BIN": dead})
         p = subprocess.run(["bash", self.script, "envprobe"], cwd=self.tmp, env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            universal_newlines=True, timeout=120)

@@ -769,7 +769,10 @@ class SessionLaunch(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "t"))
 
     def test_claude_gets_no_eval_variables_or_oldpwd_while_post_sh_keeps_them(self):
-        env = dict(os.environ, **GIT_ENV)
+        # A base the test controls, not the caller's whole environment: run-eval.sh passes every
+        # other variable through, and a host's own (CI's GITHUB_WORKSPACE) may name this checkout.
+        env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
+        env.update(GIT_ENV)
         env.update({
             "EVAL_ARM": "baseline", "EVAL_SLOT": "1", "EVAL_ATTEMPT": "1", "EVAL_OUT": self.out,
             "EVAL_PLUGIN_DIR": self.plugin, "EVAL_MAX_BUDGET": "2", "EVAL_CLAUDE_VERSION": VERSION,

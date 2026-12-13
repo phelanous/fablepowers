@@ -37,10 +37,15 @@
 # kept for inspection and its path printed; it holds the transcript, which can
 # contain private data, so don't commit it.
 #
-# claude itself is launched without OLDPWD, any EVAL_* variable, CLAUDE_BIN,
-# AB_RUNNER or FABLEPOWERS_PYTHON: they name this checkout, the results and the
-# plugin directories, which the session has no use for. setup.sh and post.sh
-# keep them. This is not a sandbox: the session's file-read tool is unconfined.
+# claude itself is launched without OLDPWD, any EVAL_* variable, CLAUDE_BIN or
+# AB_RUNNER: they name this checkout, the results and the plugin directories,
+# which the session has no use for. setup.sh and post.sh keep them.
+# FABLEPOWERS_PYTHON is kept: it names an interpreter, and the plugin's
+# approval gate and plan-waves read it inside the session. The rest of the
+# caller's environment passes through, so a run started from inside a Claude
+# Code session also hands over that session's variables (some name the
+# checkout); start experiments from a plain terminal. This is not a sandbox:
+# the session's file-read tool is unconfined.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -161,7 +166,7 @@ ALLOWED=(
 )
 
 # What the session's environment leaves out (see the header).
-SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER -u FABLEPOWERS_PYTHON)
+SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER)
 while IFS= read -r name; do
   if [[ "$name" == EVAL_* ]]; then SCRUB+=(-u "$name"); fi
 done < <(compgen -e)
@@ -205,7 +210,8 @@ fi
 
 # Captured state.
 G() { git -C "$R" "$@" 2>/dev/null || true; }
-progress="$(find "$R/.fablepowers" -mindepth 2 -maxdepth 2 -name progress.md 2>/dev/null | head -n 1)"
+# A session that died early leaves no .fablepowers/; carry on to post.sh and the checker.
+progress="$({ find "$R/.fablepowers" -mindepth 2 -maxdepth 2 -name progress.md 2>/dev/null || true; } | head -n 1)"
 if [[ -n "$progress" ]]; then cp "$progress" "$OUT/progress.md"; else : > "$OUT/progress.md"; fi
 [[ -d "$R/.fablepowers" ]] && cp -a "$R/.fablepowers" "$OUT/fablepowers"
 G worktree list --porcelain > "$OUT/worktrees.txt"

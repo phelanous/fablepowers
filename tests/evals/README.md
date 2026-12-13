@@ -133,17 +133,25 @@ python3 -I tests/evals/ab-compare.py <results>      # the table and VERDICT: KEE
   is rebuilt: the candidate from the stored copy, whatever this checkout's
   seat now says, and a stored copy that no longer matches its sha256 is
   refused. (Results recorded before the copy existed rebuild the candidate
-  from this checkout's seat, which must still match.) Once no run is owed the
-  driver prints the clean-up, `rm -rf` of `<results>-arms`.
+  from this checkout's seat, which must still match.) Once no run is owed, or
+  a budget stop leaves runs owed that can never fit, the driver prints the
+  clean-up, `rm -rf` of `<results>-arms`.
 - Each session runs from a fresh fixture repo under the system temp
   directory; the runner starts from `/`, and `run-eval.sh` launches `claude`
-  without `OLDPWD`, `EVAL_*`, `CLAUDE_BIN`, `AB_RUNNER` or
-  `FABLEPOWERS_PYTHON`. That is not a sandbox: the plugin directory is on the
-  session's command line, the other arm sits beside it, and the file-read
-  tool is unconfined. So after the experiment, before trusting the table,
-  search every transcript (`session.jsonl` and `session/subagents/` in each
-  attempt directory) for reads outside the fixture repo and the session's own
-  plugin directory.
+  without `OLDPWD`, `EVAL_*`, `CLAUDE_BIN` or `AB_RUNNER`
+  (`FABLEPOWERS_PYTHON` is kept: the plugin's approval gate and plan-waves
+  read it in the session). Every other variable of the caller's environment
+  passes through. Started from inside a Claude Code session, the eval
+  sessions inherit that host session's variables, some of which name the
+  checkout (`GIT_CEILING_DIRECTORIES`, `CLAUDE_CODE_CHILD_NOTES_DIR`), and
+  the scrub does not remove them; so start an experiment from a plain
+  terminal, not from inside a Claude Code session. That is not a sandbox:
+  the plugin directory is on the session's command line, the other arm sits
+  beside it, and the file-read tool is unconfined. So after the experiment,
+  before trusting the table, search every transcript (`session.jsonl` and
+  `session/subagents/` in each attempt directory) for reads outside the
+  fixture repo, the session's own plugin directory and the session's own
+  scratch directory (sessions may legitimately write scripts there).
 - Each run is capped at $2. The experiment stops at **$45** of recorded cost,
   $3 of it reserved for the eval 9 guard, so the A/B cells stop at $42; a run
   that recorded no cost counts as $2. `--max-runs N` starts at most N runs

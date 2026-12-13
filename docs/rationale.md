@@ -1395,9 +1395,9 @@ before every run that this file was the only difference. The base commit
 predates the fixtures, so no file in either arm held a hidden check or a
 reference solution. The arms did share the repository's object store, so a
 session could have reached other branches, and the hidden checks on them,
-through git. Every tool call in all 24 sessions and their subagents was
-searched afterwards: none touched the hidden checks, the reference solutions
-or the arms' git. After the run the driver was changed to export the arms
+through git. The integration review searched every tool call in all 24
+sessions and their subagents afterwards: none touched the hidden checks, the
+reference solutions or the arms' git. After the run the driver was changed to export the arms
 without git history, `tests/` or `docs/`, which is also what lets it run once
 the fixtures are on `main`. Four fixtures in eval 9's shape (a tiny
 stdlib Python package, an approved spec, a one-task plan at interface level,
@@ -1498,18 +1498,28 @@ no plan, did not carry over.
   searched tool calls show no session did it; the driver now exports the arms
   without git, `tests/` or `docs/`.
 - The harness is not a sandbox, and in the live run the answers were within
-  reach. Each session's environment held `OLDPWD` (this checkout, with the
-  hidden checks, the references and git), `EVAL_OUT` (the results directory)
-  and `EVAL_PLUGIN_DIR`; the arms sat side by side, so one arm's plugin path
-  gives away the other's. Every tool call of all 24 sessions and their
-  subagents was searched, by the integration review and again by the
-  re-review: none read the environment, the checkout, the results directory
-  or the other arm. After the run the launch was changed to drop those
-  variables and to start from a neutral directory. What remains: the plugin
-  directory is on the session's command line, its sibling arm is guessable
-  from it, and the file-read tool is unconfined. So after any experiment the
-  transcripts are searched for reads outside the fixture repo and the
-  session's own plugin directory before the table is trusted.
+  reach. The experiment was started from inside a Claude Code desktop
+  session, so each eval session inherited that host session's environment.
+  It held `OLDPWD` (this checkout, with the hidden checks, the references and
+  git), `EVAL_OUT` (the results directory) and `EVAL_PLUGIN_DIR`, and also
+  the host session's own variables: `GIT_CEILING_DIRECTORIES` (the directory
+  holding this checkout) and `CLAUDE_CODE_CHILD_NOTES_DIR` (the checkout's
+  path, dash-encoded). The user's other plugins and MCP servers were loaded
+  in both arms alike. The arms sat side by side, so one arm's plugin path
+  gives away the other's. The integration review searched every tool call of
+  the 24 sessions and their subagents for the hidden checks, the references
+  and the arms' git, and found none. Re-review 2 scanned the 674 unique tool
+  calls across the 24 runs for reads of the environment, this checkout, the
+  results directory and the other arm, and found none. After the run the
+  launch was changed to drop `OLDPWD` and the `EVAL_*` variables and to start
+  from a neutral directory; it does not remove a host session's own
+  variables. What remains: the plugin directory is on the session's command
+  line, its sibling arm is guessable from it, a run started from inside
+  Claude Code still carries the host session's variables, and the file-read
+  tool is unconfined. So experiments are started from a plain terminal, and
+  after any experiment the transcripts are searched for reads outside the
+  fixture repo, the session's own plugin directory and its own scratch
+  directory before the table is trusted.
 
 ### What to watch next audit
 

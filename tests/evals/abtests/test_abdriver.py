@@ -121,13 +121,13 @@ class DriverCase(unittest.TestCase):
         # The candidate takes the working-tree copy, uncommitted.
         write(os.path.join(self.repo, "agents", "implementer.md"), "seat v3 working tree\n")
 
-    def drive(self, *args, results=None, wrapper=False, **env_extra):
+    def drive(self, *args, results=None, wrapper=False, cwd=None, **env_extra):
         env = dict(os.environ, **GIT_ENV)
         env.update(CLAUDE_BIN=self.claude, AB_RUNNER=self.runner, STUB_LOG=self.log)
         env.update(env_extra)
         argv = [results or self.results, "--repo", self.repo] + list(args)
         cmd = (["bash", WRAPPER] if wrapper else [sys.executable, "-I", DRIVER]) + argv
-        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        p = subprocess.run(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
         return p.returncode, p.stdout, p.stderr
 
@@ -483,7 +483,23 @@ class Running(DriverCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(self.runner_calls()), 4)  # $42 recorded; a fifth could pass $42
         self.assertIn("INCOMPLETE for budget", out)
-        self.assertNotIn("clean up:", out)
+        # Runs are still owed, but none can ever fit again: the arms are no longer needed.
+        cleanup = [ln for ln in out.splitlines() if ln.startswith("clean up:")]
+        self.assertEqual(cleanup, ["clean up: rm -rf -- %s" % self.arms])
+        rc, out, err = self.drive("--max-runs", "30", STUB_COST="10.5")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.runner_calls()), 4)
+        self.assertIn("INCOMPLETE for budget", out)
+        self.assertEqual([ln for ln in out.splitlines() if ln.startswith("clean up:")], cleanup)
+
+    def test_a_relative_runner_path_is_resolved_before_the_runner_starts_from_root(self):
+        self.make_repo()
+        rel = os.path.relpath(self.runner, self.tmp)
+        self.assertFalse(os.path.isabs(rel))
+        rc, out, err = self.drive("--max-runs", "1", cwd=self.tmp, AB_RUNNER=rel)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.runner_calls()), 1)
+        self.assertIn("runner exit status 7; valid", out)
 
     def test_an_unclean_arm_refuses_before_running(self):
         self.make_repo()
@@ -628,6 +644,21 @@ class Running(DriverCase):
                     self.assertNotIn("built arm", out)
                 self.assertEqual(self.runner_calls(), [])
 
+    def test_an_experiment_naming_another_seat_copy_refuses_the_resume(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "0")
+        self.assertEqual(rc, 0, err)
+        exp_path = os.path.join(self.results, "experiment.json")
+        exp = json.loads(read(exp_path))
+        exp["seat_copy"] = "other-seat.md"
+        write(exp_path, json.dumps(exp))
+        write(os.path.join(self.results, "other-seat.md"), "seat v3 working tree\n")
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("records the seat copy as 'other-seat.md'", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.runner_calls(), [])
+
     def test_an_older_experiment_without_a_stored_seat_and_a_changed_seat_refuses(self):
         """Results recorded before the stored copy keep the earlier rule: the checkout's seat must match."""
         self.make_repo()
@@ -722,8 +753,9 @@ class SessionLaunch(unittest.TestCase):
         write(os.path.join(fx, "prompt.txt"), "do nothing\n")
         write(os.path.join(fx, "check.py"), "print('check: ok')\n")
         write(os.path.join(fx, "seed", "README.md"), "seed\n")
-        # As every real fixture's seed has: run-eval.sh looks for a progress file under it.
+        # A progress file for run-eval.sh to capture (no real fixture's seed has one; a session makes it).
         write(os.path.join(fx, "seed", ".fablepowers", "demo", "progress.md"), "progress\n")
+        self.fx = fx
         write(os.path.join(fx, "post.sh"),
               'printf \'%s\\n\' "${EVAL_ARM-<unset>}" > "$OUT/post-eval-arm.txt"\n')
         self.plugin = os.path.join(self.tmp, "plugin")
@@ -754,14 +786,40 @@ class SessionLaunch(unittest.TestCase):
         names = sorted(got["env"])
         self.assertNotIn("OLDPWD", names)
         self.assertEqual([n for n in names if n.startswith("EVAL_")], [])
-        for n in ("CLAUDE_BIN", "AB_RUNNER", "FABLEPOWERS_PYTHON"):
+        for n in ("CLAUDE_BIN", "AB_RUNNER"):
             self.assertNotIn(n, names)
+        # The plugin's interpreter override: its approval gate and plan-waves read it in the session.
+        self.assertEqual(got["env"].get("FABLEPOWERS_PYTHON"), sys.executable)
         self.assertEqual(got["env"].get("KEPT_BY_THE_SESSION"), "yes")
         self.assertNotIn(os.path.realpath(THIS_REPO), json.dumps(got["env"]))
         self.assertTrue(os.path.basename(got["cwd"]) == "repo" and got["cwd"].startswith(
             os.path.realpath(os.path.join(self.tmp, "t"))), got["cwd"])
         self.assertEqual(read(os.path.join(self.out, "post-eval-arm.txt")), "baseline\n")
         self.assertIn("check: ok", p.stdout)
+
+
+    def test_a_session_that_creates_nothing_still_gets_post_sh_and_the_checker(self):
+        shutil.rmtree(os.path.join(self.fx, "seed", ".fablepowers"))
+        dead = os.path.join(self.tmp, "dead-claude")
+        write(dead, "#!/bin/sh\nexit 3\n")
+        os.chmod(dead, 0o755)
+        env = dict(os.environ, **GIT_ENV)
+        env.update({"EVAL_ARM": "candidate", "EVAL_OUT": self.out, "EVAL_PLUGIN_DIR": self.plugin,
+                    "CLAUDE_BIN": dead, "FABLEPOWERS_PYTHON": sys.executable,
+                    "TMPDIR": os.path.join(self.tmp, "t"), "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "config")})
+        p = subprocess.run(["bash", self.script, "envprobe"], cwd=self.tmp, env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=120)
+        self.assertIn("claude exit status: 3", p.stdout)
+        self.assertIn("transcript not found", p.stdout)
+        self.assertEqual(read(os.path.join(self.out, "post-eval-arm.txt")), "candidate\n")
+        self.assertEqual(read(os.path.join(self.out, "progress.md")), "")
+        self.assertIn("check: ok", p.stdout)
+        kept = [ln[len("kept: "):] for ln in p.stdout.splitlines() if ln.startswith("kept: ")]
+        self.assertEqual(len(kept), 1, p.stdout)
+        self.assertTrue(kept[0].startswith(os.path.join(self.tmp, "t") + os.sep), kept[0])
+        self.assertTrue(os.path.isdir(os.path.join(kept[0], "repo")), kept[0])
+        self.assertEqual(p.returncode, 0, p.stdout)
 
 
 class Location(DriverCase):

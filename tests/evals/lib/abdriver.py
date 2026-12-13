@@ -17,7 +17,8 @@ capped run. Earlier attempts are read from the results directory, so the same
 command resumes an interrupted experiment. The driver never launches the
 comparison, and the only arms it removes are ones it built in the same call
 when that call is refused. It prints the comparison command at the end, and
-the clean-up command for the arms once no run is owed.
+the clean-up command for the arms once no run is owed or none can fit the
+budget any more.
 
 Env: CLAUDE_BIN (default claude); AB_RUNNER (the runner script, default this
 checkout's tests/evals/run-eval.sh; the tests stub it). --repo points the driver
@@ -574,7 +575,8 @@ def drive(args):
     print("spent: %s" % money(spent(results)))
     print("candidate arm: %s" % os.path.join(arms, "candidate"))
     print("compare: python3 -I %s %s" % (os.path.join(repo, "tests", "evals", "ab-compare.py"), results))
-    if not owed_runs(results):  # while a run is owed the arms are kept for the resume
+    # While a run is owed and could still fit, the arms are kept for the resume.
+    if not owed_runs(results) or not budget_allows(results):
         print("clean up: rm -rf -- %s" % shlex.quote(arms))
     return 0
 

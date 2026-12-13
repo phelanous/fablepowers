@@ -1,28 +1,41 @@
 """The implementer A/B experiment driver (run through tests/evals/run-ab.sh).
 
     python3 -I tests/evals/lib/abdriver.py <results-dir> [--dry-run] [--max-runs N] [--base <ref>]
+        [--seat-model {sonnet,haiku,opus}] [--candidate-seat <file>] [--runs N] [--cap USD] [--reserve USD]
 
 Builds two arms beside the results directory (<results>-arms/baseline and
 <results>-arms/candidate): plain exports of the base commit with no git
 metadata and without its top-level tests/ and docs/ (a session loads neither,
 and both hold the answers), the candidate with this checkout's
-agents/implementer.md. The first start keeps a copy of that seat text in the
-results directory (candidate-seat.md) and pins its sha256 and the baseline
-tree's digest in experiment.json; an arm that exists must match them, and a
-missing arm is rebuilt, the candidate from the stored copy whatever this
-checkout's seat now says. It then runs every owed cell through
-tests/evals/run-eval.sh in the fixed run order, one at a time, from the
-neutral working directory /, while the recorded cost leaves room for one more
-capped run. Earlier attempts are read from the results directory, so the same
-command resumes an interrupted experiment. The driver never launches the
-comparison, and the only arms it removes are ones it built in the same call
-when that call is refused. It prints the comparison command at the end, and
-the clean-up command for the arms once no run is owed or none can fit the
-budget any more.
+agents/implementer.md, or the file --candidate-seat names. That candidate must
+be the base commit's seat plus added lines only. With --seat-model, both arms'
+seat files get their frontmatter model: line replaced by that alias and
+nothing else changed. The first start keeps a copy of the candidate seat text,
+as given, in the results directory (candidate-seat.md), pins its sha256 and the
+baseline tree's digest (as built) in experiment.json, and records the settings
+there (seat_model, runs, cap_usd, reserve_usd, candidate_seat); a resume uses
+the recorded settings and refuses a flag that gives another value. An arm that
+exists must match the pins, and a missing arm is rebuilt, the candidate from
+the stored copy whatever this checkout's seat now says. It then runs every
+owed cell (slots 1 to --runs, default 3) through tests/evals/run-eval.sh in the
+fixed run order, one at a time, from the neutral working directory /, with an
+environment it builds from an allow-list (nothing else of the caller's), while
+the recorded cost leaves room for one more capped run under the limit
+(--cap minus --reserve, default $45 minus $3). Earlier attempts are read from
+the results directory, so the same command resumes an interrupted experiment.
+The driver never launches the comparison, and the only arms it removes are
+ones it built in the same call when that call is refused. It prints the
+comparison command at the end, and the clean-up command for the arms once no
+run is owed or none can fit the budget any more.
 
 Env: CLAUDE_BIN (default claude); AB_RUNNER (the runner script, default this
-checkout's tests/evals/run-eval.sh; the tests stub it). --repo points the driver
-at another checkout (the tests use temporary repositories).
+checkout's tests/evals/run-eval.sh; the tests stub it); AB_PASS_ENV (a
+comma-separated list of further variable names handed to the runner; not
+EVAL_*). The runner gets PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*, TERM,
+TMPDIR, TZ, CLAUDE_CONFIG_DIR, CLAUDE_BIN, FABLEPOWERS_PYTHON,
+FABLEPOWERS_BASH, the AB_PASS_ENV names and its seven EVAL_* labels. The
+driver's own git calls drop the caller's git location variables. --repo points
+the driver at another checkout (the tests use temporary repositories).
 
 Exit status: 0 on a normal stop (done, --max-runs reached, or the budget
 reached, which prints INCOMPLETE), 1 on a refusal, 2 on a usage error.
@@ -46,11 +59,20 @@ DEFAULT_REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 
 FIXTURES = ("ab-reuse", "ab-stdlib", "ab-scope", "ab-control")
 ARMS = ("baseline", "candidate")
-SLOTS = (1, 2, 3)
 MAX_ATTEMPTS = 2
-CAP_USD = Fraction(45)
-RESERVE_USD = Fraction(3)
 RUN_CAP_USD = Fraction(2)
+SEAT_MODELS = ("sonnet", "haiku", "opus")
+# The settings experiment.json records, and the value each has when a flag and the record are silent.
+DEFAULTS = {"seat_model": None, "runs": 3, "cap_usd": Fraction(45), "reserve_usd": Fraction(3),
+            "candidate_seat": None}
+FLAGS = {"seat_model": "--seat-model", "runs": "--runs", "cap_usd": "--cap", "reserve_usd": "--reserve",
+         "candidate_seat": "--candidate-seat"}
+# The runner's environment: these names when the caller has them, the AB_PASS_ENV names, the EVAL_* labels.
+ALLOWED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "TZ",
+               "CLAUDE_CONFIG_DIR", "CLAUDE_BIN", "FABLEPOWERS_PYTHON", "FABLEPOWERS_BASH")
+NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# A top-level frontmatter key model:, at the start of its line.
+MODEL_LINE_RE = re.compile(rb"^model[ \t]*:")
 SEAT = "agents/implementer.md"
 # The stored copy of the candidate seat, beside experiment.json; recorded there as seat_copy.
 SEAT_COPY = "candidate-seat.md"
@@ -65,9 +87,30 @@ class Refused(Exception):
     """The driver will not go on; the message says why."""
 
 
+class UsageError(Exception):
+    """The command line asks for something the driver does not take (exit status 2)."""
+
+
+_GIT_LOCAL_VARS = None
+
+
+def git_env(extra_drop=()):
+    """The caller's environment without the variables that point git at another repository."""
+    global _GIT_LOCAL_VARS
+    if _GIT_LOCAL_VARS is None:
+        p = subprocess.run(["git", "rev-parse", "--local-env-vars"], cwd="/", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        if p.returncode != 0:
+            raise Refused("git rev-parse --local-env-vars failed: %s" % p.stderr.strip())
+        _GIT_LOCAL_VARS = frozenset(p.stdout.split()) | {"GIT_NAMESPACE"}
+    drop = _GIT_LOCAL_VARS | set(extra_drop)
+    return {k: v for k, v in os.environ.items() if k not in drop}
+
+
 def git(args, cwd, env=None):
-    p = subprocess.run(["git"] + list(args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    p = subprocess.run(["git"] + list(args), cwd=cwd, env=git_env() if env is None else env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True)
     return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 
@@ -101,8 +144,7 @@ def check_outside_work_trees(path):
         raise Refused("%s exists and is not a directory" % path)
     if not os.path.isdir(anc):
         anc = os.path.dirname(anc)
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES")}
+    env = git_env(("GIT_CEILING_DIRECTORIES",))
     rc, out, err = git(["rev-parse", "--is-inside-work-tree", "--is-inside-git-dir"], anc, env=env)
     if rc != 0:
         if "not a git repository" in err:
@@ -152,9 +194,9 @@ def spent(results):
     return total
 
 
-def run_order():
-    """(fixture, arm, slot) in the contract's order."""
-    for slot in SLOTS:
+def run_order(runs):
+    """(fixture, arm, slot) in the contract's order, over slots 1 to runs."""
+    for slot in range(1, runs + 1):
         for i, fixture in enumerate(FIXTURES):
             arms = ARMS if (slot + i) % 2 == 0 else ARMS[::-1]
             for arm in arms:
@@ -172,29 +214,29 @@ def owed_attempt(results, fixture, arm, slot):
     return None
 
 
-def owed_runs(results):
+def owed_runs(results, runs):
     """(fixture, arm, slot, attempt) of every run owed, in the run order."""
     out = []
-    for fixture, arm, slot in run_order():
+    for fixture, arm, slot in run_order(runs):
         attempt = owed_attempt(results, fixture, arm, slot)
         if attempt:
             out.append((fixture, arm, slot, attempt))
     return out
 
 
-def budget_allows(results):
-    return spent(results) + RUN_CAP_USD <= CAP_USD - RESERVE_USD
+def budget_allows(results, limit):
+    return spent(results) + RUN_CAP_USD <= limit
 
 
-def runs_that_fit(results):
+def runs_that_fit(results, limit):
     """How many more runs fit under the limit if each costs its cap."""
-    room = CAP_USD - RESERVE_USD - spent(results)
+    room = limit - spent(results)
     return max(0, math.floor(room / RUN_CAP_USD))
 
 
-def say_budget_stop(results):
+def say_budget_stop(results, limit):
     print("INCOMPLETE for budget: %s spent; one more run at its %s cap would pass %s"
-          % (money(spent(results)), money(RUN_CAP_USD), money(CAP_USD - RESERVE_USD)))
+          % (money(spent(results)), money(RUN_CAP_USD), money(limit)))
 
 
 # --- arms ---------------------------------------------------------------------------------
@@ -267,8 +309,8 @@ def check_arms(baseline, candidate):
 
 def export_base(repo, base, dest):
     """Unpack `git archive <base>` into dest, a new directory, leaving out LEFT_OUT."""
-    p = subprocess.run(["git", "archive", "--format=tar", base], cwd=repo, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.run(["git", "archive", "--format=tar", base], cwd=repo, env=git_env(),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p.returncode != 0:
         raise Refused("exporting the base %s failed: %s" % (base, p.stderr.decode("utf-8", "replace").strip()))
     os.makedirs(dest)
@@ -310,34 +352,100 @@ def read_seat(path):
         raise Refused("cannot read %s, which the candidate arm takes its seat from: %s" % (path, e))
 
 
-def build_arm(repo, path, base, seat_text=None):
+def base_seat(repo, base):
+    """The base commit's seat file, bytes."""
+    p = subprocess.run(["git", "show", "%s:%s" % (base, SEAT)], cwd=repo, env=git_env(),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        raise Refused("cannot read the base's %s: %s" % (SEAT, p.stderr.decode("utf-8", "replace").strip()))
+    return p.stdout
+
+
+# --- the seat model and the candidate text --------------------------------------------------
+
+def model_line_index(text, what):
+    """(lines, index) of the one model: line in text's frontmatter, the first block between --- lines."""
+    lines = text.splitlines(True)
+    found = []
+    if lines and lines[0].rstrip(b"\r\n") == b"---":
+        for i in range(1, len(lines)):
+            if lines[i].rstrip(b"\r\n") == b"---":
+                found = [j for j in range(1, i) if MODEL_LINE_RE.match(lines[j])]
+                break
+    if len(found) != 1:
+        raise Refused("%s has %s model: line in its frontmatter, so a seat model cannot be set on it"
+                      % (what, "no" if not found else "more than one"))
+    return lines, found[0]
+
+
+def with_model(text, seat_model, what="the seat"):
+    """text with its frontmatter model: line made `model: <seat_model>`; text itself when none is set."""
+    if seat_model is None:
+        return text
+    lines, i = model_line_index(text, what)
+    body = lines[i].rstrip(b"\r\n")
+    lines[i] = b"model: " + seat_model.encode("ascii") + lines[i][len(body):]
+    return b"".join(lines)
+
+
+def check_candidate(base_text, cand_text, seat_model):
+    """Refuse a candidate that is not the base seat plus added lines (model lines aside under a seat model)."""
+    base_lines, cand_lines = base_text.splitlines(True), cand_text.splitlines(True)
+    if seat_model is not None:
+        base_lines, i = model_line_index(base_text, "the base's " + SEAT)
+        del base_lines[i]
+        cand_lines, i = model_line_index(cand_text, "the candidate seat")
+        del cand_lines[i]
+    rest = iter(cand_lines)
+    missing = [n for n, line in enumerate(base_lines, 1) if not any(c == line for c in rest)]
+    if missing:
+        raise Refused("the candidate seat is not the base's %s plus added lines: its line %d (%r) is "
+                      "not found in order in the candidate"
+                      % (SEAT, missing[0], base_lines[missing[0] - 1].decode("utf-8", "replace")))
+    if len(cand_lines) <= len(base_lines):
+        raise Refused("the candidate seat does not differ from the base's %s by any added line" % SEAT)
+
+
+# --- arms (continued) -----------------------------------------------------------------------
+
+def export_arm(repo, base, dest, seat_model, seat_text=None):
+    """An arm's tree in dest: the base's export, its seat seat_text (default its own) with the seat model."""
+    export_base(repo, base, dest)
+    seat = os.path.join(dest, SEAT)
+    if seat_text is None and seat_model is not None:
+        seat_text = read_seat(seat)
+    if seat_text is not None:
+        with open(seat, "wb") as f:
+            f.write(with_model(seat_text, seat_model))
+
+
+def build_arm(repo, path, base, seat_model, seat_text=None):
     """Export the base to path (the candidate with seat_text, bytes, as its seat), all or nothing."""
     partial = path + ".partial"
     remove_tree(partial)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
-        export_base(repo, base, partial)
-        if seat_text is not None:
-            with open(os.path.join(partial, SEAT), "wb") as f:
-                f.write(seat_text)
+        export_arm(repo, base, partial, seat_model, seat_text)
         os.rename(partial, path)
     finally:
         remove_tree(partial)
     print("built arm %s" % path)
 
 
-def pin_problems(repo, arms, exp):
-    """How the arms differ from the pins recorded in exp; empty when they match."""
+def pin_problems(repo, arms, exp, seat_want):
+    """How the arms differ from the pins recorded in exp; empty when they match.
+
+    seat_want is the sha256 the candidate arm's seat must have: the stored copy with the seat model."""
     problems = []
     baseline, candidate = os.path.join(arms, "baseline"), os.path.join(arms, "candidate")
     entries = tree_entries(baseline)
     got = entries_digest(entries)
     if got != exp["baseline_tree_sha256"]:
-        # Name the paths: compare with a fresh export of the recorded base.
+        # Name the paths: compare with a fresh export of the recorded base, the model line applied.
         fresh = os.path.join(arms, ".verify")
         remove_tree(fresh)
         try:
-            export_base(repo, exp["base_commit"], fresh)
+            export_arm(repo, exp["base_commit"], fresh, exp.get("seat_model"))
             fresh_entries = tree_entries(fresh)
         finally:
             remove_tree(fresh)
@@ -349,9 +457,10 @@ def pin_problems(repo, arms, exp):
                         % (got, exp["baseline_tree_sha256"], what))
     seat = os.path.join(candidate, SEAT)
     got = sha256_file(seat) if os.path.isfile(seat) else "missing"
-    if got != exp["seat_sha256"]:
-        problems.append("the candidate arm's %s has sha256 %s, not the recorded %s"
-                        % (SEAT, got, exp["seat_sha256"]))
+    if got != seat_want:
+        problems.append("the candidate arm's %s has sha256 %s, not the %s"
+                        % (SEAT, got, "recorded %s" % seat_want if exp.get("seat_model") is None else
+                           "%s of the stored copy with model: %s" % (seat_want, exp["seat_model"])))
     return problems
 
 
@@ -363,6 +472,8 @@ def refuse_on(problems, what):
 def stored_seat(results, exp):
     """The stored candidate seat's bytes, or None for an experiment recorded before the copy."""
     if "seat_copy" not in exp:
+        if exp.get("seat_model") is not None:
+            raise Refused("experiment.json records a seat model but no stored candidate seat")
         return None
     if exp["seat_copy"] != SEAT_COPY:
         raise Refused("experiment.json records the seat copy as %r, not %r" % (exp["seat_copy"], SEAT_COPY))
@@ -383,9 +494,15 @@ def ensure_arms(repo, arms, results, exp):
     """Resume: rebuild a missing arm, then require both to match the recorded pins.
 
     The candidate is rebuilt from the stored seat copy; an experiment recorded before the copy
-    existed rebuilds it from this checkout's seat, which must then still match the pin."""
+    existed rebuilds it from this checkout's seat, which must then still match the pin.
+    Returns the sha256 the candidate arm's seat must have."""
     missing = [arm for arm in ARMS if not os.path.lexists(os.path.join(arms, arm))]
+    seat_model = exp.get("seat_model")
     seat_text = stored_seat(results, exp)
+    if seat_text is None:
+        seat_want = exp["seat_sha256"]
+    else:
+        seat_want = hashlib.sha256(with_model(seat_text, seat_model, "the stored candidate seat")).hexdigest()
     if seat_text is None and "candidate" in missing:
         seat_source = os.path.join(repo, SEAT)
         got = sha256_file(seat_source) if os.path.isfile(seat_source) else "missing"
@@ -398,28 +515,33 @@ def ensure_arms(repo, arms, results, exp):
     try:
         for arm in missing:
             path = os.path.join(arms, arm)
-            build_arm(repo, path, exp["base_commit"], seat_text if arm == "candidate" else None)
+            build_arm(repo, path, exp["base_commit"], seat_model, seat_text if arm == "candidate" else None)
             built.append(path)
-        refuse_on(pin_problems(repo, arms, exp), "the arms do not match the experiment")
+        refuse_on(pin_problems(repo, arms, exp, seat_want), "the arms do not match the experiment")
     except BaseException:
         for path in built:  # a rebuilt arm that does not match is not left behind
             remove_tree(path)
         raise
+    return seat_want
 
 
-def first_arms(repo, arms, base, seat_text):
-    """First start: build both arms; on a refusal remove what this call built. Returns the pins."""
+def first_arms(repo, arms, base, seat_text, seat_model):
+    """First start: build both arms; on a refusal remove what this call built. Returns the pins.
+
+    seat_text is the candidate seat as given; both arms get the seat model's line."""
     for arm in ARMS:
         if os.path.lexists(os.path.join(arms, arm)):
             raise Refused("%s exists but no experiment.json records it; remove it to start"
                           % os.path.join(arms, arm))
+    # Before any arm is built: the model lines, then the candidate's relation to the base seat.
+    check_candidate(base_seat(repo, base), seat_text, seat_model)
     made_arms = not os.path.lexists(arms)
     baseline, candidate = os.path.join(arms, "baseline"), os.path.join(arms, "candidate")
     try:
-        build_arm(repo, baseline, base)
-        build_arm(repo, candidate, base, seat_text=seat_text)
+        build_arm(repo, baseline, base, seat_model)
+        build_arm(repo, candidate, base, seat_model, seat_text=seat_text)
         refuse_on(check_arms(baseline, candidate), "the arms are not clean")
-        return {"seat_sha256": sha256_file(os.path.join(candidate, SEAT)),
+        return {"seat_sha256": hashlib.sha256(seat_text).hexdigest(),
                 "baseline_tree_sha256": tree_digest(baseline)}
     except BaseException:
         for p in (baseline, candidate):
@@ -470,11 +592,18 @@ def write_bytes(path, data):
     os.replace(tmp, path)
 
 
-def run_cell(repo, runner, results, arms, version, fixture, arm, slot, attempt):
+def run_env(pass_names, labels):
+    """The runner's environment: the allow-list's names the caller has, the pass-through names, the labels."""
+    env = {k: v for k, v in os.environ.items()
+           if k in ALLOWED_ENV or k.startswith("LC_") or k in pass_names}
+    env.update(labels)
+    return env
+
+
+def run_cell(repo, runner, results, arms, version, pass_names, fixture, arm, slot, attempt):
     out = attempt_dir(results, fixture, arm, slot, attempt)
     os.makedirs(out, exist_ok=True)
-    env = dict(os.environ)
-    env.update({
+    env = run_env(pass_names, {
         "EVAL_ARM": arm, "EVAL_SLOT": str(slot), "EVAL_ATTEMPT": str(attempt), "EVAL_OUT": out,
         "EVAL_PLUGIN_DIR": os.path.join(arms, arm), "EVAL_MAX_BUDGET": "2",
         "EVAL_CLAUDE_VERSION": version,
@@ -486,6 +615,92 @@ def run_cell(repo, runner, results, arms, version, fixture, arm, slot, attempt):
     print("  runner exit status %d; %s, cost %s" % (rc, "valid" if valid else "invalid", money(cost)),
           flush=True)
 
+
+# --- settings -----------------------------------------------------------------------------
+
+def as_fraction(x):
+    return Fraction(x) if isinstance(x, int) else Fraction(repr(x))
+
+
+def json_number(f):
+    return int(f) if f.denominator == 1 else float(f)
+
+
+def show(value):
+    if value is None:
+        return "none"
+    if isinstance(value, Fraction):
+        return str(json_number(value))
+    return str(value)
+
+
+def is_number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def recorded_settings(exp, path):
+    """The settings experiment.json records, each absent one at its default; refuses a bad value."""
+    out = {}
+    for key, default in DEFAULTS.items():
+        if key not in exp:
+            out[key] = default
+            continue
+        v = exp[key]
+        if key == "seat_model":
+            ok = v is None or v in SEAT_MODELS
+        elif key == "runs":
+            ok = isinstance(v, int) and not isinstance(v, bool) and v >= 1 and v % 2 == 1
+        elif key in ("cap_usd", "reserve_usd"):
+            ok = is_number(v) and v >= 0
+            v = as_fraction(v) if ok else v
+        else:
+            ok = v is None or isinstance(v, str)
+        if not ok:
+            raise Refused("%s records %s as %s, which this driver does not take" % (path, key, json.dumps(exp[key])))
+        out[key] = v
+    if out["reserve_usd"] > out["cap_usd"]:
+        raise Refused("%s records a reserve_usd above its cap_usd" % path)
+    return out
+
+
+def settings_for(args, exp, exp_path):
+    """The experiment's settings: recorded ones on a resume (a flag must agree), else the flags or defaults."""
+    given = {"seat_model": args.seat_model, "runs": args.runs, "cap_usd": args.cap, "reserve_usd": args.reserve}
+    if exp is None:
+        settings = {k: (given[k] if given[k] is not None else DEFAULTS[k]) for k in given}
+        settings["candidate_seat"] = args.candidate_seat
+        if settings["reserve_usd"] > settings["cap_usd"]:
+            raise UsageError("the reserve %s is above the cost limit %s"
+                             % (money(settings["reserve_usd"]), money(settings["cap_usd"])))
+        return settings
+    settings = recorded_settings(exp, exp_path)
+    for key, value in given.items():
+        if value is not None and value != settings[key]:
+            raise Refused("%s %s differs from the recorded %s %s; refusing to resume"
+                          % (FLAGS[key], show(value), key, show(settings[key])))
+    if args.candidate_seat is not None:
+        # Accepted whatever its path when it holds the stored copy's bytes (pinned by seat_sha256).
+        if not isinstance(exp.get("seat_sha256"), str):
+            raise Refused("--candidate-seat %s cannot be checked: %s records no candidate seat"
+                          % (args.candidate_seat, exp_path))
+        got = hashlib.sha256(read_seat(args.candidate_seat)).hexdigest()
+        if got != exp["seat_sha256"]:
+            raise Refused("--candidate-seat %s has sha256 %s, not the recorded candidate seat's %s; "
+                          "refusing to resume" % (args.candidate_seat, got, exp["seat_sha256"]))
+    return settings
+
+
+def say_settings(settings, recorded):
+    print("settings: %s" % ("recorded in experiment.json" if recorded else "for a first start"))
+    print("seat model: %s" % (settings["seat_model"] or "none (the seat's own pin)"))
+    print("runs per cell: %d" % settings["runs"])
+    print("cost limit: %s, reserve %s (runs stop before passing %s)"
+          % (money(settings["cap_usd"]), money(settings["reserve_usd"]),
+             money(settings["cap_usd"] - settings["reserve_usd"])))
+    print("candidate seat: %s" % (settings["candidate_seat"] or "this checkout's %s" % SEAT))
+
+
+# --- the driver ---------------------------------------------------------------------------
 
 def drive(args):
     repo = os.path.abspath(args.repo)
@@ -508,23 +723,28 @@ def drive(args):
                           % (args.base, base))
         print("base commit: %s (recorded)" % base)
     else:
+        exp = None
         ref = args.base if args.base is not None else "origin/main"
         base = merge_base(repo, ref)
         print("base commit: %s (merge-base of HEAD and %s)" % (base, ref))
     print("claude version: %s" % version)
+    settings = settings_for(args, exp, exp_path)
+    say_settings(settings, resuming)
+    runs, seat_model = settings["runs"], settings["seat_model"]
+    limit = settings["cap_usd"] - settings["reserve_usd"]
 
     if args.dry_run:
-        owed = owed_runs(results)
+        owed = owed_runs(results, runs)
         listed = owed if args.max_runs is None else owed[:args.max_runs]
         for fixture, arm, slot, attempt in listed:
             print("%s %s s%d-a%d" % (fixture, arm, slot, attempt))
-        fit = runs_that_fit(results)
+        fit = runs_that_fit(results, limit)
         print("owed: %d run(s); %d of them fit under the cost limit if each costs its %s cap"
               % (len(owed), min(len(owed), fit), money(RUN_CAP_USD)))
         if len(listed) < len(owed):
             print("listed: the first %d (--max-runs)" % len(listed))
         if owed and fit == 0:  # the real run would stop before the next owed run
-            say_budget_stop(results)
+            say_budget_stop(results, limit)
         print("spent: %s" % money(spent(results)))
         return 0
 
@@ -534,14 +754,17 @@ def drive(args):
             raise Refused("%s predates the arm pins (it lacks %s), so this driver cannot check its arms; "
                           "--dry-run and ab-compare.py still read it, but a resume needs a new results "
                           "directory" % (exp_path, ", ".join(lacking)))
-        ensure_arms(repo, arms, results, exp)
+        seat_want = ensure_arms(repo, arms, results, exp)
     else:
-        seat_text = read_seat(os.path.join(repo, SEAT))
-        pins = first_arms(repo, arms, base, seat_text)
-        exp = {"base_commit": base, "claude_version": version, "cap_usd": int(CAP_USD),
-               "reserve_usd": int(RESERVE_USD), "run_cap_usd": int(RUN_CAP_USD)}
+        seat_text = read_seat(args.candidate_seat or os.path.join(repo, SEAT))
+        pins = first_arms(repo, arms, base, seat_text, seat_model)
+        seat_want = hashlib.sha256(with_model(seat_text, seat_model)).hexdigest()
+        exp = {"base_commit": base, "claude_version": version,
+               "cap_usd": json_number(settings["cap_usd"]), "reserve_usd": json_number(settings["reserve_usd"]),
+               "run_cap_usd": int(RUN_CAP_USD)}
         exp.update(pins)
         exp["seat_copy"] = SEAT_COPY
+        exp.update({"seat_model": seat_model, "runs": runs, "candidate_seat": settings["candidate_seat"]})
         os.makedirs(results, exist_ok=True)
         write_bytes(os.path.join(results, SEAT_COPY), seat_text)  # before experiment.json names it
         write_json(exp_path, exp)
@@ -549,7 +772,7 @@ def drive(args):
     runner = os.path.abspath(os.environ.get("AB_RUNNER") or os.path.join(repo, "tests", "evals", "run-eval.sh"))
     started = 0
     stopped = False
-    for fixture, arm, slot in run_order():
+    for fixture, arm, slot in run_order(runs):
         while not stopped:
             attempt = owed_attempt(results, fixture, arm, slot)
             if not attempt:
@@ -560,14 +783,14 @@ def drive(args):
                 print("stopped after %d run(s) (--max-runs)" % started)
                 stopped = True
                 break
-            if not budget_allows(results):
-                say_budget_stop(results)
+            if not budget_allows(results, limit):
+                say_budget_stop(results, limit)
                 stopped = True
                 break
             refuse_on(check_arms(os.path.join(arms, "baseline"), os.path.join(arms, "candidate")),
                       "the arms are not clean")
-            refuse_on(pin_problems(repo, arms, exp), "the arms do not match the experiment")
-            run_cell(repo, runner, results, arms, version, fixture, arm, slot, attempt)
+            refuse_on(pin_problems(repo, arms, exp, seat_want), "the arms do not match the experiment")
+            run_cell(repo, runner, results, arms, version, args.pass_env, fixture, arm, slot, attempt)
             started += 1
         if stopped:
             break
@@ -576,9 +799,32 @@ def drive(args):
     print("candidate arm: %s" % os.path.join(arms, "candidate"))
     print("compare: python3 -I %s %s" % (os.path.join(repo, "tests", "evals", "ab-compare.py"), results))
     # While a run is owed and could still fit, the arms are kept for the resume.
-    if not owed_runs(results) or not budget_allows(results):
+    if not owed_runs(results, runs) or not budget_allows(results, limit):
         print("clean up: rm -rf -- %s" % shlex.quote(arms))
     return 0
+
+
+def odd_runs(text):
+    if not re.match(r"^[0-9]+$", text) or int(text) < 1 or int(text) % 2 == 0:
+        raise argparse.ArgumentTypeError("must be an odd whole number, 1 or more, not %r" % text)
+    return int(text)
+
+
+def usd(text):
+    if not re.match(r"^[0-9]+(\.[0-9]+)?$", text):
+        raise argparse.ArgumentTypeError("must be a number of dollars, 0 or more, not %r" % text)
+    return Fraction(text)
+
+
+def pass_env_names(value):
+    """The names AB_PASS_ENV lists; a UsageError for one that is not a variable name or is EVAL_*."""
+    names = [n for n in value.split(",") if n != ""]
+    for n in names:
+        if not NAME_RE.match(n):
+            raise UsageError("AB_PASS_ENV lists %r, which is not a variable name" % n)
+        if n.startswith("EVAL_"):
+            raise UsageError("AB_PASS_ENV lists %s; the driver sets the EVAL_* labels itself" % n)
+    return frozenset(names)
 
 
 def main(argv=None):
@@ -588,12 +834,27 @@ def main(argv=None):
                     help="list the runs owed and how many fit under the cost limit; write and build nothing")
     ap.add_argument("--max-runs", type=int, metavar="N", help="start at most N runs, then stop (with --dry-run: list at most N)")
     ap.add_argument("--base", metavar="REF", help="base ref (default origin/main); merge-base with HEAD")
+    ap.add_argument("--seat-model", choices=SEAT_MODELS,
+                    help="the model line both arms' seat files carry (default: the seat's own)")
+    ap.add_argument("--candidate-seat", metavar="FILE",
+                    help="the candidate's seat text (default this checkout's %s)" % SEAT)
+    ap.add_argument("--runs", type=odd_runs, metavar="N", help="valid runs per fixture and arm, odd (default 3)")
+    ap.add_argument("--cap", type=usd, metavar="USD", help="the experiment's cost limit (default 45)")
+    ap.add_argument("--reserve", type=usd, metavar="USD", help="the part of the limit kept back (default 3)")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.max_runs is not None and args.max_runs < 0:
         ap.error("--max-runs must be 0 or more")
+    if args.cap is not None and args.reserve is not None and args.reserve > args.cap:
+        ap.error("--reserve must not be above --cap")
+    try:
+        args.pass_env = pass_env_names(os.environ.get("AB_PASS_ENV", ""))
+    except UsageError as e:
+        ap.error(str(e))
     try:
         return drive(args)
+    except UsageError as e:
+        ap.error(str(e))
     except Refused as e:
         print("run-ab: refused: %s" % e, file=sys.stderr)
         return 1

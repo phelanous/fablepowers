@@ -42,10 +42,12 @@
 # which the session has no use for. setup.sh and post.sh keep them.
 # FABLEPOWERS_PYTHON is kept: it names an interpreter, and the plugin's
 # approval gate and plan-waves read it inside the session. The rest of the
-# caller's environment passes through, so a run started from inside a Claude
-# Code session also hands over that session's variables (some name the
-# checkout); start experiments from a plain terminal. This is not a sandbox:
-# the session's file-read tool is unconfined.
+# caller's environment passes through. The A/B driver (run-ab.sh) starts this
+# script with an environment it builds from an allow-list, so its runs carry
+# nothing else of its caller's. Run directly, a run started from inside a
+# Claude Code session hands over that session's variables (some name the
+# checkout): run it from a plain terminal. This is not a sandbox: the
+# session's file-read tool is unconfined.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

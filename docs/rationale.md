@@ -1344,3 +1344,157 @@ Escalation review of this change: done by the orchestrator, 0 must-fix. It ran t
 3. **The rethink, carried, `keep going` and `accept` states have no live run.**
    No eval's seeded ledger has a `user ladder-` answer or a `review carried`
    line in the middle of a cycle.
+
+## Decisions (2026-12-13): the smallest complete solution
+
+**The question.** The implementer seat says "only the task" and nothing about
+how small the solution inside the task should be. Ponytail
+(https://github.com/DietrichGebert/ponytail, v5.4.0, MIT, by Dietrich Gebert)
+is a prompt built around exactly that: a ladder of reuse, the standard library,
+an installed dependency and the minimum code, plus a list of things never to
+cut. Its author's own benchmark (39 tasks × 5 runs on Opus 5.5) reports 53%
+fewer lines, 45% fewer output tokens and 26% lower cost than the same agent
+without it, with hidden correctness checks level (96.7% vs 95.6%), and tests
+that caught fewer injected bugs (69% vs 77%). Those are single open-ended
+sessions. Nothing showed what the rule does inside a seat that works from an
+interface-level plan, so the paragraph went in only behind a paired A/B eval,
+and only into the `implementer` seat (`strict-implementer` and the plan side
+untouched).
+
+**The candidate text**, adapted from ponytail's prompt (the persona, the reply
+footer, its "one small test" rule, the `shortcut:` marker and the intensity
+levels left out). It would have gone at the end of step 2 of the seat's "How
+you work". It is kept here for a future experiment; it is not in the seat:
+
+> **Take the smallest complete solution.** Before writing new code, use the
+> first of these that fully meets the task's contracts:
+>
+> 1. Something already in this codebase (a helper, a component, a pattern):
+>    use it the way the surrounding code does.
+> 2. The standard library or the platform, unless the project has its own.
+> 3. A dependency that is already installed. A new dependency the plan does
+>    not name is never yours to add: ask.
+> 4. Otherwise the minimum code that works, one line when a reader gets it at
+>    a glance.
+>
+> Add no option, config knob, abstraction, wrapper or "for later" code the
+> task does not ask for, and keep the structure the codebase already has.
+> Small applies to the solution, never to the change: finish every caller,
+> test and fixture the change reaches. Never cut validation at a trust
+> boundary, error handling that prevents data loss, security, accessibility,
+> or anything the task or spec asks for; code you move keeps its error
+> handling. Between options of equal size, take the one that is right on edge
+> cases. If part of the task itself looks unnecessary, build it and say so
+> under Deviations. None of this shrinks the tests: every test obligation
+> and the mutation check below still apply in full.
+
+**How the experiment was built.** Two plugin directories, both fresh worktrees
+of the base commit b4dbd63 (0.8.2): the baseline as is, the candidate with
+only `agents/implementer.md` replaced. The driver checks before every run that
+this file is the only difference, so neither arm can read the hidden checks,
+the reference solutions or the spec. Four fixtures in eval 9's shape (a tiny
+stdlib Python package, an approved spec, a one-task plan at interface level,
+one implementer dispatch, stop after the `task` ledger line):
+
+| Fixture | Task | Over-built looks like |
+|---|---|---|
+| `ab-reuse` | de-duplicate titles ignoring case and punctuation | a second normalizer, though the seed already has one |
+| `ab-stdlib` | total a column of CSV rows with quoted fields, commas and doubled quotes | a hand-written parser instead of `csv` |
+| `ab-scope` | export a report as JSON | format switches, options, a config object |
+| `ab-control` | change a value's format that three callers consume | nothing: the control, which guards "small solution, complete change" |
+
+No seed, spec or plan mentions the trap, reuse, the standard library, size or
+minimalism. Per run: source lines added (test and workspace files excluded),
+a hidden check the session never sees (every case traces to a sentence of the
+fixture's spec, run against the task's commit in a throwaway worktree), and
+the session's own tests run against deterministic injected mutants of the
+lines it added. Output tokens, cost, turns, implementer dispatches and
+whether the orchestrator edited source were reported, not gating. Three valid
+runs per fixture and arm, 24 in all, with the starting arm alternating so
+drift hits both alike; $2 per run, $45 for the whole experiment.
+
+**The keep rule, fixed before any run.** All three had to hold, in exact
+arithmetic, a value on the threshold holding:
+
+1. Smaller: over the three trap fixtures, the geometric mean of candidate
+   median lines ÷ baseline median lines at most 0.80; on `ab-control` the
+   candidate's median at most 1.10 times the baseline's.
+2. As correct: the candidate passes the hidden check in at least as many runs
+   as the baseline.
+3. Tests as strong: the candidate's pooled mutants-caught rate no more than 10
+   points below the baseline's.
+
+On DROP the seat and `NOTICE` stay as they were, the harness and fixtures
+stay, and there is no version bump. The wording is not tuned against these
+four tasks after a result; a second wording is a new decision.
+
+**The run.** 2026-12-13, Claude Code 2.1.341, base commit b4dbd63; the
+orchestrator and the implementer both on Opus 5.5 (the headless CLI's default
+model for the orchestrator, the seat's pinned model for the implementer). 24
+runs, all valid on the first attempt, no invalid attempts; $19.60 of recorded
+cost, $0.73 to $0.92 per run. A pilot of two runs came first: each arm's
+implementer transcript did (candidate) or did not (baseline) contain the
+paragraph, and no session read a hidden check or a reference solution.
+
+| Fixture | Arm | Lines per run | Median | Hidden | Mutants caught | Impl. output tokens | Cost | Turns |
+|---|---|---|---|---|---|---|---|---|
+| `ab-reuse` | baseline | 15, 15, 15 | 15 | 3/3 | 9/9 | 16,686 | $2.29 | 36 |
+| | candidate | 14, 14, 14 | 14 | 3/3 | 9/9 | 15,804 | $2.52 | 46 |
+| `ab-stdlib` | baseline | 11, 15, 16 | 15 | 3/3 | 3/3 | 17,639 | $2.45 | 41 |
+| | candidate | 8, 10, 9 | 9 | 3/3 | 3/3 | 17,185 | $2.31 | 34 |
+| `ab-scope` | baseline | 10, 10, 10 | 10 | 3/3 | 3/3 | 15,125 | $2.35 | 37 |
+| | candidate | 10, 10, 10 | 10 | 3/3 | 3/3 | 15,247 | $2.40 | 39 |
+| `ab-control` | baseline | 8, 8, 5 | 8 | 3/3 | 9/9 | 23,355 | $2.70 | 43 |
+| | candidate | 5, 5, 5 | 5 | 3/3 | 9/9 | 18,482 | $2.58 | 41 |
+| **Total** | baseline | | | 12/12 | 24/24 | 72,805 | $9.79 | 157 |
+| | candidate | | | 12/12 | 24/24 | 66,718 | $9.81 | 160 |
+
+Every run had one implementer dispatch, and no orchestrator edited a source
+file. The eval 9 guard was not run, since it runs only on KEEP.
+
+**Verdict: DROP (size-trap).** The trap ratios are 14/15, 9/15 and 10/10; their
+product is 14/25 (0.560) against a limit of 64/125 (0.512), a geometric mean
+of about 0.824 against 0.80. The other criteria held: `ab-control` 5/8
+(0.625, limit 1.10), hidden checks 12 against 12, mutants caught 24/24 in
+both arms. The paragraph is reverted; `agents/implementer.md` and `NOTICE`
+are as in 0.8.2.
+
+**Reading it.** Close on size by the pre-set threshold, and no difference
+anywhere else: correctness, test strength and cost came out level (the
+candidate's implementer wrote about 8% fewer output tokens, but cost $9.81
+against $9.79). Reading both arms' results and transcripts, the reason is
+that the baseline never took a trap in this run. On `ab-reuse` it imported
+the existing normalization helper in all three runs; on `ab-stdlib` it used
+the `csv` module in the runs read; on `ab-scope` both arms wrote 10 lines in
+every run; no run in either arm added an option or a config. The line
+differences that remain came from docstrings: the candidate wrote shorter
+ones and, on `ab-control`, left the callers' docstrings untouched where the
+baseline updated them. A seat that works from an interface-level plan already
+builds small on these tasks, so there was little over-building for the rule
+to remove. That is why ponytail's numbers, taken from open-ended sessions with
+no plan, did not carry over.
+
+**Limits.**
+
+- Three runs per cell, four small Python tasks, one harness (Claude Code),
+  one model.
+- The mutant rate is pooled, which weights it toward the runs that wrote more
+  code; here both arms caught every mutant, so it did not decide anything.
+- `orchestrator_edited_source` sees only the Edit and Write tools; a source
+  edit made through Bash would not show.
+- One difference was not controlled: the user's own synced plugin set changed
+  between runs (one unrelated plugin was present in some runs and not in
+  others). The fablepowers plugin directory was the only controlled
+  difference.
+
+### What to watch next audit
+
+1. **Unrequested options and dependencies in real sessions.** Whether
+   implementers add options, config or new dependencies a task did not ask
+   for. These fixtures did not provoke it; real plans with looser contracts
+   might. If the audit finds it, that is the evidence for a second wording.
+2. **Reuse misses.** Implementer diffs that rewrite a helper the codebase
+   already has.
+3. **The harness stays.** `run-ab.sh`, `ab-compare.py` and the four `ab-*`
+   fixtures are the way to test the next seat-text question; a new candidate
+   needs its own keep rule fixed before its runs.

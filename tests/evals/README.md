@@ -130,6 +130,17 @@ python3 -I tests/evals/ab-compare.py <results>      # the table and VERDICT: KEE
   `python3 -I tests/evals/lib/abmetrics.py score --repo "$(cat <attempt>/repo-path.txt)" --out <attempt> --fixture tests/evals/fixtures/<fixture> --arm <arm> --slot N --attempt N`.
 - `bash tests/evals/test-ab.sh` runs the offline tests of all of this (no login).
 
+**Result (2026-12-13): DROP (size-trap).** The first candidate, a "smallest
+complete solution" paragraph in the implementer seat, ran 24 valid runs on
+Claude Code 2.1.341 against base commit b4dbd63 (0.8.2), $19.60 in all. Over
+the three trap fixtures the product of the median line ratios was 14/25
+(0.560) against a limit of 64/125 (0.512), a geometric mean of about 0.824
+against 0.80; the control (5/8), hidden checks (12/12 in both arms) and
+mutants (24/24 in both arms) held. The paragraph was reverted and the seat is
+unchanged. The table, the paragraph's text and the reading are in
+`docs/rationale.md` (Decisions 2026-12-13: the smallest complete solution).
+The harness and fixtures stay for the next seat-text question.
+
 ## Offline checker tests
 
 ```sh

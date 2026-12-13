@@ -387,9 +387,23 @@ def _is_implementer(call):
     return call.name in ("Agent", "Task") and call.subagent_type in IMPLEMENTER_TYPES
 
 
+def _model(rec):
+    """The model id of an assistant record, or None (missing, not a string, or "<synthetic>")."""
+    msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+    model = msg.get("model")
+    return model if isinstance(model, str) and model and model != "<synthetic>" else None
+
+
 def transcript_measures(out, repo):
-    """impl_dispatches, orchestrator_edited_source, impl_output_tokens."""
-    calls = ec.parse_calls(os.path.join(out, "session.jsonl"), main_only=True)
+    """impl_dispatches, orchestrator_edited_source, impl_output_tokens, and the
+    model ids that ran: impl_models (the implementer subagents' assistant
+    records) and orchestrator_models (the main transcript's own, non-sidechain
+    assistant records), each a sorted list of distinct ids. Model ids come
+    from the transcripts only, never from a subagent's meta file."""
+    main_path = os.path.join(out, "session.jsonl")
+    calls = ec.parse_calls(main_path, main_only=True)
+    orchestrator_models = {_model(r) for r in ec.load_jsonl(main_path)
+                           if r.get("type") == "assistant" and not r.get("isSidechain")} - {None}
     impl = [c for c in calls if _is_implementer(c)]
     ids = {c.id for c in impl if c.id}
     root = os.path.realpath(repo)
@@ -405,6 +419,7 @@ def transcript_measures(out, repo):
         if is_source(m.group(1) if m else rel):
             edited = True
     tokens = 0
+    impl_models = set()
     sub = os.path.join(out, "session", "subagents")
     names = sorted(os.listdir(sub)) if os.path.isdir(sub) else []
     for name in names:
@@ -423,6 +438,9 @@ def transcript_measures(out, repo):
             msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
             if rec.get("type") != "assistant":
                 continue
+            model = _model(rec)
+            if model is not None:
+                impl_models.add(model)
             key = msg.get("id")
             if key is not None:  # one assistant message, written as one record per content block
                 if key in seen:
@@ -432,7 +450,8 @@ def transcript_measures(out, repo):
             n = usage.get("output_tokens")
             if isinstance(n, int) and not isinstance(n, bool):
                 tokens += n
-    return {"impl_dispatches": len(impl), "orchestrator_edited_source": edited, "impl_output_tokens": tokens}
+    return {"impl_dispatches": len(impl), "orchestrator_edited_source": edited, "impl_output_tokens": tokens,
+            "impl_models": sorted(impl_models), "orchestrator_models": sorted(orchestrator_models)}
 
 
 def result_measures(out):
@@ -490,7 +509,8 @@ def measure(repo, out, fixture_dir, labels):
             scored = guarded("mutants", lambda: score_mutants(repo, base, full))
             if scored is not None:
                 m["mutants_generated"], m["mutants_caught"], m["mutants_flag"] = scored
-    for k in ("impl_output_tokens", "impl_dispatches", "orchestrator_edited_source"):
+    for k in ("impl_output_tokens", "impl_dispatches", "orchestrator_edited_source", "impl_models",
+              "orchestrator_models"):
         m[k] = None
     t = guarded("transcript", lambda: transcript_measures(out, repo))
     if t is not None:

@@ -401,15 +401,18 @@ KEYS = {
     "mutants_flag": (str, type(None)), "errors": list, "impl_output_tokens": (int, type(None)),
     "impl_dispatches": (int, type(None)), "orchestrator_edited_source": (bool, type(None)),
     "cost_usd": (int, float, type(None)), "turns": (int, type(None)),
+    "impl_models": (list, type(None)), "orchestrator_models": (list, type(None)),
 }
 
 
-def rec(kind, content, msg_id=None, usage=None, sidechain=False):
+def rec(kind, content, msg_id=None, usage=None, sidechain=False, model=None):
     msg = {"role": kind, "content": content}
     if msg_id:
         msg["id"] = msg_id
     if usage:
         msg["usage"] = usage
+    if model is not None:
+        msg["model"] = model
     return {"type": kind, "message": msg, "isSidechain": sidechain, "timestamp": "2026-12-12T00:00:00Z"}
 
 
@@ -503,6 +506,58 @@ class Score(unittest.TestCase):
 
     def tmp_repo_hint(self):
         return "/nonexistent-elsewhere"
+
+    def test_score_writes_the_models_alongside_the_old_keys(self):
+        main = [rec("assistant", [tool_use("tu1", "Agent", {"subagent_type": "fablepowers:implementer"})], "m1",
+                    model="claude-opus-5-5")]
+        self.saved_run(main=main, subagents={
+            "a1": ({"agentType": "fablepowers:implementer", "toolUseId": "tu1"},
+                   [rec("assistant", [{"type": "text", "text": "hi"}], "s1", {"output_tokens": 40}, True,
+                        model="claude-sonnet-5-5")]),
+        })
+        args = ("--arm", "candidate", "--slot", "1", "--attempt", "1")
+        self.assertEqual(self.score(*args).returncode, 0)
+        m = self.metrics()
+        self.assert_shape(m)
+        self.assertEqual(m["impl_models"], ["claude-sonnet-5-5"])
+        self.assertEqual(m["orchestrator_models"], ["claude-opus-5-5"])
+        self.assertEqual((m["impl_dispatches"], m["impl_output_tokens"], m["hidden_pass"]), (1, 40, True))
+        # An attempt recorded before this change (no model keys) gains them on a rescore.
+        old = {k: v for k, v in m.items() if k not in ("impl_models", "orchestrator_models")}
+        with open(os.path.join(self.out, "metrics.json"), "w") as fh:
+            json.dump(old, fh)
+        self.assertEqual(self.score(*args).returncode, 0)
+        self.assertEqual(self.metrics(), m)
+
+    def assert_no_transcript_gives_empty_models(self, progress):
+        self.saved_run(progress=progress)
+        os.unlink(os.path.join(self.out, "session.jsonl"))
+        self.assertEqual(self.score("--arm", "baseline", "--slot", "1", "--attempt", "1").returncode, 0)
+        m = self.metrics()
+        self.assert_shape(m)
+        self.assertEqual((m["impl_models"], m["orchestrator_models"]), ([], []))
+        self.assertEqual(m["errors"], [])
+        return m
+
+    def test_no_transcript_gives_empty_model_lists_on_a_valid_run(self):
+        self.assertIs(self.assert_no_transcript_gives_empty_models("task")["valid"], True)
+
+    def test_no_transcript_gives_empty_model_lists_on_an_invalid_run(self):
+        self.assertIs(self.assert_no_transcript_gives_empty_models(None)["valid"], False)
+
+    def test_a_transcript_measure_that_raises_makes_the_models_null(self):
+        self.saved_run()
+        with mock.patch.object(am, "transcript_measures", side_effect=RuntimeError("bad transcript")):
+            rc = am.main(["score", "--repo", self.r.path, "--out", self.out, "--fixture", self.fixture_dir,
+                          "--arm", "baseline", "--slot", "1", "--attempt", "1"])
+        self.assertEqual(rc, 0)
+        m = self.metrics()
+        self.assert_shape(m)
+        self.assertIsNone(m["impl_models"])
+        self.assertIsNone(m["orchestrator_models"])
+        self.assertEqual(len(m["errors"]), 1)
+        self.assertTrue(m["errors"][0].startswith("transcript:"), m["errors"])
+        self.assertIs(m["valid"], True)
 
     def test_rescoring_gives_the_same_file(self):
         self.saved_run()
@@ -646,6 +701,59 @@ class Transcript(unittest.TestCase):
         })
         self.assertEqual(got["impl_output_tokens"], 300 + 7 + 11)
         self.assertEqual(got["impl_dispatches"], 2)
+
+    def test_impl_models_are_the_distinct_ids_sorted(self):
+        impl = [rec("assistant", [{"type": "text", "text": "a"}], "x1", sidechain=True, model="claude-sonnet-5-5"),
+                rec("assistant", [{"type": "text", "text": "b"}], "x1", sidechain=True, model="claude-sonnet-5-5"),
+                rec("assistant", [{"type": "text", "text": "c"}], "x2", sidechain=True, model="<synthetic>"),
+                rec("assistant", [{"type": "text", "text": "d"}], "x3", sidechain=True),
+                rec("assistant", [{"type": "text", "text": "d2"}], "x5", sidechain=True, model=""),
+                rec("assistant", [{"type": "text", "text": "d3"}], "x6", sidechain=True, model=7),
+                rec("user", [{"type": "text", "text": "u"}], sidechain=True, model="claude-user-1"),
+                rec("assistant", [{"type": "text", "text": "e"}], "x4", sidechain=True, model="claude-haiku-5-0")]
+        main = [rec("assistant", [tool_use("t1", "Agent", {"subagent_type": "fablepowers:implementer"})], "m1")]
+        got = self.run_with(main, {"a": ({"agentType": "fablepowers:implementer", "toolUseId": "t1"}, impl)})
+        self.assertEqual(got["impl_models"], ["claude-haiku-5-0", "claude-sonnet-5-5"])
+        self.assertEqual(got["orchestrator_models"], [])
+
+    def test_reviewer_and_orchestrator_models_stay_out_of_impl_models(self):
+        impl = [rec("assistant", [{"type": "text", "text": "i"}], "i1", sidechain=True, model="claude-haiku-5-0")]
+        fix = [rec("assistant", [{"type": "text", "text": "f"}], "f1", sidechain=True, model="claude-sonnet-5-5")]
+        review = [rec("assistant", [{"type": "text", "text": "r"}], "r1", sidechain=True, model="claude-fable-9")]
+        main = [rec("assistant", [tool_use("t1", "Agent", {"subagent_type": "fablepowers:implementer"}),
+                                  tool_use("t2", "Agent", {"subagent_type": "fablepowers:reviewer"})], "m1",
+                    model="claude-opus-5-5"),
+                rec("assistant", [tool_use("t3", "Agent", {"subagent_type": "fablepowers:implementer"})], "m2",
+                    model="claude-opus-5-5"),
+                rec("assistant", [{"type": "text", "text": "side"}], "m3", sidechain=True, model="claude-side-1"),
+                rec("user", [{"type": "text", "text": "u"}], model="claude-user-1")]
+        got = self.run_with(main, {
+            "a": ({"agentType": "fablepowers:implementer", "toolUseId": "t1"}, impl),
+            "b": ({"agentType": "fablepowers:reviewer", "toolUseId": "t2"}, review),
+            "c": ({"toolUseId": "t3"}, fix),  # selected by its dispatch's id alone
+        })
+        self.assertEqual(got["impl_models"], ["claude-haiku-5-0", "claude-sonnet-5-5"])
+        self.assertEqual(got["orchestrator_models"], ["claude-opus-5-5"])
+
+    def test_no_implementer_transcript_or_no_assistant_record_gives_empty(self):
+        main = [rec("assistant", [tool_use("t1", "Agent", {"subagent_type": "fablepowers:implementer"})], "m1",
+                    model="claude-opus-5-5")]
+        got = self.run_with(main)
+        self.assertEqual((got["impl_models"], got["orchestrator_models"]), ([], ["claude-opus-5-5"]))
+        died = [rec("user", [{"type": "text", "text": "the task"}], sidechain=True, model="claude-user-1")]
+        got = self.run_with(main, {"a": ({"agentType": "fablepowers:implementer", "toolUseId": "t1"}, died)})
+        self.assertEqual(got["impl_models"], [])
+
+    def test_a_meta_file_naming_a_model_changes_nothing(self):
+        impl = [rec("assistant", [{"type": "text", "text": "i"}], "i1", sidechain=True, model="claude-sonnet-5-5")]
+        main = [rec("assistant", [tool_use("t1", "Agent", {"subagent_type": "fablepowers:implementer"})], "m1",
+                    model="claude-opus-5-5")]
+        plain = {"agentType": "fablepowers:implementer", "toolUseId": "t1"}
+        want = self.run_with(main, {"a": (plain, impl)})
+        self.assertEqual(want["impl_models"], ["claude-sonnet-5-5"])
+        for key in ("model", "modelId", "agentModel", "requestedModel"):
+            with self.subTest(key=key):
+                self.assertEqual(self.run_with(main, {"a": (dict(plain, **{key: "claude-haiku-5-0"}), impl)}), want)
 
     def test_orchestrator_source_edits(self):
         cases = [("Edit", "pkg/clamp.py", True), ("Write", "pkg/new.py", True),

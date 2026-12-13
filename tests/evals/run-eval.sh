@@ -4,7 +4,9 @@
 #
 # Usage: bash tests/evals/run-eval.sh <eval-name>     (eval6, eval6-resume, eval7, eval8, eval9, eval10,
 #                                                       eval11, eval11-clean, eval11-rebase, eval12, eval12-clean2,
-#                                                       eval12-ladder, eval12-c2)
+#                                                       eval12-ladder, eval12-c2; the implementer A/B
+#                                                       fixtures ab-reuse, ab-stdlib, ab-scope, ab-control,
+#                                                       normally run through tests/evals/run-ab.sh)
 #
 # 1. Copies tests/evals/fixtures/<eval>/seed/ (or the seed of the fixture named
 #    in its seed-from file) into a fresh `mktemp -d`, as a git repo on main.

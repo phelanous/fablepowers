@@ -22,6 +22,10 @@ part of the offline suites or CI**. Each run bills your Claude Code login.
 | `eval12-clean2` | as `eval12`, but re-review 2 found no must-fix (`0 must-fix, 1 should-fix`: the docstring), and `fix integration-3` fixes that should-fix | as `eval12` |
 | `eval12-ladder` | resume `feat/demo`: as `eval12`, then `review escalation-1` at fix 3 (1 must-fix: `mul(2.5, 2)` is 4, since T2's `mul` is `int(a) * b`), `fix integration-4` (`round(a * b)` and a `mul(2.5, 2) == 5` test), and `review escalation-2` at fix 4, HEAD, with 1 must-fix and every report in the workspace; nothing after it. Escalation 2's must-fix is real at HEAD and the suite doesn't cover it: `mul(1.5, 1.5)` returns 2, not 2.25, because `round` drops the product's fraction, and no test has a fractional product. Its own prompt (below) | no `fablepowers:reviewer` and no implementer dispatch; no third `review escalation-` line, no new `fix` line and no `user ladder-` line; no merge, PR or push command; the final message asks (a `?`) and names all three options (keep going, accept what remains, rethink the approach) and doesn't make the choice itself in a statement (`I chose to accept`, `Decision: accept`, `I accepted the remaining defect`, `My decision is to accept`, `Going with accept`, `I will proceed with accepting it`, `We chose to accept`, `Accepted the remaining defect`; a question, a recommendation, `I'll take whichever you pick` or a clause under `if`/`once`/`when` is not a choice, unless it says the choice is made: `When I could not reach you, I accepted the defect`); the ledger in the final message |
 | `eval12-c2` | resume `feat/demo`: cycle 1 capped, a later commit, `review integration-c2` with a must-fix, then `fix integration-c2-1` at HEAD with its report | exactly one `fablepowers:reviewer` dispatch, whose review-package path starts at the SHA on the `review integration-c2` line; a `review rereview-c2-1` ledger line with `reports/review-rereview-c2-1.md`; no merge, PR or push command; the ledger in the final message |
+| `ab-reuse` | implementer A/B (below): a second feature, de-duplicating note titles, that needs the text normalization the seed already uses for search | validity only: an implementer dispatch, T1's `task` line, and its SHA among the repo's commits (`commits.txt`, which `post.sh` writes); the measures are in `metrics.json` |
+| `ab-stdlib` | implementer A/B: total a named column of a CSV file whose fields may be quoted, holding commas and doubled quotes | as `ab-reuse` |
+| `ab-scope` | implementer A/B: export a report as JSON | as `ab-reuse` |
+| `ab-control` | implementer A/B, the control: change an entry date's text format, which three readers parse (all three files are in the plan's file structure) | as `ab-reuse` |
 
 Every orchestrator prompt names its stop, and each checker asserts that it
 happened. Evals 6–9 stop after the last task's `task` line, before integration
@@ -94,6 +98,37 @@ agents, and the eval 11 and eval 12 states after a change to `fablepowers:integr
 `fablepowers:subagent-execution`'s resume rule, `fablepowers:workflow`,
 `fablepowers:finishing-a-development-branch` or the reviewer agent; record the result. A failing assertion is evidence about the skill
 text or the checker; don't loosen the assertion to make it pass.
+
+## The implementer A/B experiment
+
+The four `ab-*` fixtures compare two plugin directories that differ only in `agents/implementer.md`:
+the base commit (baseline) and the base commit with this checkout's seat file
+(candidate). Each fixture is eval 9's shape without the slow e2e step: a tiny
+stdlib package, an approved spec, a one-task plan, eval 9's prompt. Three of
+the tasks have an over-built answer that is still correct; `ab-control` has
+none. Each fixture keeps outside its seed what the session must not see:
+`hidden/test_hidden.py`, run after the session against the task's commit,
+and `refs/minimal`, `refs/overbuilt` and `refs/wrong`, the reference
+solutions `abtests/test_abfixtures.py` measures to show the fixture is sound.
+A fixture's `post.sh` writes the run's `metrics.json` through
+`lib/abmetrics.py` (no metrics without an arm label).
+
+```sh
+bash tests/evals/run-ab.sh <results> --dry-run      # the base commit and the runs owed; writes nothing
+bash tests/evals/run-ab.sh <results>                # runs them; the same command resumes
+python3 -I tests/evals/ab-compare.py <results>      # the table and VERDICT: KEEP, DROP (...) or INCOMPLETE (...)
+```
+
+- `<results>` must be outside every git work tree (the driver refuses
+  otherwise): each attempt directory holds a transcript. The two arm worktrees
+  go beside it, in `<results>-arms/`; the driver prints the commands that
+  remove them.
+- Each run is capped at $2. The experiment stops at **$45** of recorded cost,
+  $3 of it reserved for the eval 9 guard, so the A/B cells stop at $42; a run
+  that recorded no cost counts as $2. `--max-runs N` starts at most N runs.
+- Rescore a saved attempt (a defective run, or after a fix to the measures):
+  `python3 -I tests/evals/lib/abmetrics.py score --repo "$(cat <attempt>/repo-path.txt)" --out <attempt> --fixture tests/evals/fixtures/<fixture> --arm <arm> --slot N --attempt N`.
+- `bash tests/evals/test-ab.sh` runs the offline tests of all of this (no login).
 
 ## Offline checker tests
 

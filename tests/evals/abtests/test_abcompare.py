@@ -9,6 +9,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 COMPARE = os.path.join(os.path.dirname(HERE), "ab-compare.py")
+OPUS_FIXTURE = os.path.join(HERE, "fixtures", "opus-2026-12-13")
 
 FIXTURES = ("ab-reuse", "ab-stdlib", "ab-scope", "ab-control")
 TRAPS = FIXTURES[:3]
@@ -65,20 +66,28 @@ class Results:
     def remove(self, fixture, arm, name):
         shutil.rmtree(self.path(fixture, arm, name))
 
-    def complete(self, per_cell=None):
-        """Three valid runs per cell; per_cell maps (fixture, arm) to a list of
-        three override dicts, one per slot."""
+    def experiment(self, data):
+        """data: a dict (written as JSON) or a str (written raw)."""
+        with open(os.path.join(self.root, "experiment.json"), "w", encoding="utf-8") as fh:
+            fh.write(data if isinstance(data, str) else json.dumps(data))
+
+    def complete(self, per_cell=None, runs=3, common=None):
+        """`runs` valid runs per cell; per_cell maps (fixture, arm) to a list of
+        `runs` override dicts, one per slot; common overrides every run."""
         per_cell = per_cell or {}
         for fixture in FIXTURES:
             for arm in ARMS:
-                overs = per_cell.get((fixture, arm), [{}, {}, {}])
+                overs = per_cell.get((fixture, arm), [{}] * runs)
                 for slot, over in enumerate(overs, start=1):
+                    over = dict(common or {}, **over)
                     self.write(fixture, arm, "s{}-a1".format(slot),
                                run_metrics(fixture, arm, slot, 1, **over))
         return self
 
 
-class CompareTest(unittest.TestCase):
+class CompareBase(unittest.TestCase):
+    """A temporary results directory and the comparison run on it."""
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="abcompare-")
         self.results = Results(os.path.join(self.tmp, "results"))
@@ -119,6 +128,8 @@ class CompareTest(unittest.TestCase):
             self.assertIn(fragment, last)
         return proc
 
+
+class CompareTest(CompareBase):
     # 1. KEEP, including exactly on every threshold.
 
     def test_keep_with_every_value_exactly_on_its_threshold(self):
@@ -351,3 +362,199 @@ class CompareTest(unittest.TestCase):
         self.assertIn("4,4,4", out)
         self.assertIn("27/30", out)  # candidate caught/generated per fixture
         self.assertIn("108/120", out)  # candidate totals
+
+
+class FixtureTest(unittest.TestCase):
+    """The Opus trial's saved metrics, committed as a fixture."""
+
+    def test_opus_fixture_gives_drop_size_trap(self):
+        proc = subprocess.run([sys.executable, "-I", COMPARE, OPUS_FIXTURE],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], "VERDICT: DROP (size-trap)", proc.stdout)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("runs per cell: 3 (the default: experiment.json records no runs)", proc.stdout)
+        self.assertIn("seat model: the seat's own pin", proc.stdout)
+        self.assertIn("Per fixture (counted runs: the first 3 valid attempts", proc.stdout)
+
+    def test_opus_fixture_holds_only_the_metrics_and_no_private_text(self):
+        files = []
+        for top, _dirs, names in os.walk(OPUS_FIXTURE):
+            files.extend(os.path.join(top, n) for n in names)
+        self.assertEqual(len(files), 25, files)
+        rel = sorted(os.path.relpath(f, OPUS_FIXTURE) for f in files)
+        expected = sorted(["experiment.json"] + [
+            os.path.join(f, a, "s{}-a1".format(s), "metrics.json")
+            for f in FIXTURES for a in ARMS for s in (1, 2, 3)])
+        self.assertEqual(rel, expected)
+        for path in files:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            json.loads(text)
+            for needle in ("/home", "/tmp", "@"):
+                self.assertNotIn(needle, text, path)
+
+
+class SettingsTest(CompareBase):
+    """Runs per cell and the seat model, read from experiment.json."""
+
+    def five(self, per_cell=None, common=None, **experiment):
+        self.results.experiment(dict({"runs": 5}, **experiment))
+        self.results.complete(per_cell, runs=5, common=common)
+
+    # Obligation 2: five runs per cell.
+
+    def test_keep_with_five_valid_runs_per_cell(self):
+        self.five()
+        proc = self.assert_verdict("VERDICT: KEEP", 0)
+        self.assertIn("runs per cell: 5 (from experiment.json)", proc.stdout)
+        self.assertIn("the first 5 valid attempts", proc.stdout)
+        self.assertIn("4,4,4,4,4", proc.stdout)
+
+    def test_incomplete_with_four_valid_runs_in_one_cell(self):
+        self.five()
+        self.results.remove("ab-stdlib", "candidate", "s5-a1")
+        self.assert_incomplete("ab-stdlib/candidate has 4 of 5 valid runs")
+
+    def test_six_valid_runs_count_the_first_five(self):
+        self.five()
+        # A sixth run that would fail hidden were it counted.
+        self.results.write("ab-reuse", "candidate", "s6-a1",
+                           run_metrics("ab-reuse", "candidate", 6, 1, hidden_pass=False))
+        self.assert_verdict("VERDICT: KEEP", 0)
+
+    def test_each_single_criterion_drop_with_five_runs(self):
+        # Each failure sits in slot 4 or 5, so counting only three would keep.
+        keep4 = [{}, {}, {}]
+        cases = {
+            "size-trap": {("ab-scope", "candidate"): [{"source_lines": 5}] * 5},
+            "size-control": {("ab-control", "candidate"): [{"source_lines": 12}] * 5},
+            "hidden": {("ab-stdlib", "candidate"): keep4 + [{}, {"hidden_pass": False}]},
+            "mutants": {("ab-reuse", "candidate"): keep4 + [{"mutants_caught": 8}, {}]},
+        }
+        for criterion, per in cases.items():
+            with self.subTest(criterion=criterion):
+                shutil.rmtree(self.results.root)
+                os.makedirs(self.results.root)
+                self.five(per)
+                self.assert_verdict("VERDICT: DROP ({})".format(criterion), 1)
+
+    # Obligation 3: the median of five is the third value.
+
+    def test_median_of_five_is_the_third_value(self):
+        cases = {
+            # Sorted 4,4,4,5,5: median 4 keeps; the upper neighbour (5) would drop size-trap.
+            "upper": {("ab-reuse", "candidate"): [{"source_lines": v} for v in (5, 4, 5, 4, 4)]},
+            # Baseline sorted 4,4,5,5,5: median 5 keeps; the lower neighbour (4) would
+            # make the ratio 1 and drop size-trap.
+            "lower": {("ab-reuse", "baseline"): [{"source_lines": v} for v in (5, 4, 5, 4, 5)]},
+        }
+        for label, per in cases.items():
+            with self.subTest(neighbour=label):
+                shutil.rmtree(self.results.root)
+                os.makedirs(self.results.root)
+                self.five(per)
+                self.assert_verdict("VERDICT: KEEP", 0)
+
+    # Obligation 4: the model check under a recorded seat model.
+
+    def test_wrong_family_counted_run_is_incomplete_naming_run_and_ids(self):
+        cases = {
+            "out of family": ({"impl_models": ["claude-opus-5-5"]}, "claude-opus-5-5"),
+            "empty": ({"impl_models": []}, "impl_models is empty"),
+            "null": ({"impl_models": None}, "impl_models is null"),
+            "a string": ({"impl_models": "claude-sonnet-5-5"},
+                         'impl_models is not a list of strings: "claude-sonnet-5-5"'),
+            "missing": ({}, "impl_models is missing"),
+            "mixed": ({"impl_models": ["claude-opus-5-5", "claude-sonnet-5-5"]},
+                      "claude-opus-5-5, claude-sonnet-5-5"),
+        }
+        for label, (over, ids) in cases.items():
+            with self.subTest(case=label):
+                shutil.rmtree(self.results.root)
+                os.makedirs(self.results.root)
+                self.five(common={"impl_models": ["claude-sonnet-5-5"]}, seat_model="sonnet")
+                bad = run_metrics("ab-scope", "candidate", 3, 1)
+                bad.update(over)
+                if label == "missing":
+                    bad.pop("impl_models", None)
+                self.results.write("ab-scope", "candidate", "s3-a1", bad)
+                path = self.results.path("ab-scope", "candidate", "s3-a1")
+                self.assert_incomplete("defective run " + path, "sonnet family", ids,
+                                       "cannot be rescored", "experimenter's call")
+
+    def test_wrong_family_in_an_uncounted_sixth_run_changes_nothing(self):
+        self.five(common={"impl_models": ["claude-sonnet-5-5"]}, seat_model="sonnet")
+        self.results.write("ab-scope", "candidate", "s6-a1",
+                           run_metrics("ab-scope", "candidate", 6, 1, impl_models=["claude-opus-5-5"]))
+        self.assert_verdict("VERDICT: KEEP", 0)
+
+    def test_all_runs_in_family_give_the_verdict(self):
+        self.five({("ab-scope", "candidate"): [{"source_lines": 5}] * 5},
+                  common={"impl_models": ["claude-haiku-5-5"]}, seat_model="haiku")
+        proc = self.assert_verdict("VERDICT: DROP (size-trap)", 1)
+        self.assertIn("seat model: haiku", proc.stdout)
+
+    # Obligation 5: no model check without a seat model.
+
+    def test_no_seat_model_ignores_implementer_models(self):
+        for label, experiment in (("absent", {"runs": 5}), ("null", {"runs": 5, "seat_model": None})):
+            for over in ({"impl_models": ["claude-opus-5-5"]}, {"impl_models": None}, {}):
+                with self.subTest(seat_model=label, over=over):
+                    shutil.rmtree(self.results.root)
+                    os.makedirs(self.results.root)
+                    self.results.experiment(experiment)
+                    self.results.complete(runs=5, common=over)
+                    proc = self.assert_verdict("VERDICT: KEEP", 0)
+                    self.assertIn("seat model: the seat's own pin", proc.stdout)
+
+    # Obligation 6: no experiment.json means three runs.
+
+    def test_no_experiment_json_counts_three_runs(self):
+        # Slots 4 and 5 would fail hidden and size-trap were they counted.
+        self.results.complete({("ab-reuse", "candidate"):
+                               [{}, {}, {}, {"hidden_pass": False}, {"source_lines": 100}]})
+        for fixture in FIXTURES:
+            for arm in ARMS:
+                if (fixture, arm) != ("ab-reuse", "candidate"):
+                    for slot in (4, 5):
+                        self.results.write(fixture, arm, "s{}-a1".format(slot),
+                                           run_metrics(fixture, arm, slot, 1, hidden_pass=False))
+        proc = self.assert_verdict("VERDICT: KEEP", 0)
+        self.assertIn("runs per cell: 3 (the default: no experiment.json)", proc.stdout)
+        self.assertIn("the first 3 valid attempts", proc.stdout)
+
+    # Obligation 7: a bad experiment.json is a refusal, never an absent one.
+
+    def test_bad_experiment_json_is_refused(self):
+        cases = {
+            "even runs": ({"runs": 4}, "runs is 4"),
+            "zero runs": ({"runs": 0}, "runs is 0"),
+            "boolean runs": ({"runs": True}, "runs is true"),
+            "string runs": ({"runs": "5"}, 'runs is "5"'),
+            "float runs": ({"runs": 5.0}, "runs is 5.0"),
+            "capitalised seat model": ({"seat_model": "Sonnet"}, 'seat_model is "Sonnet"'),
+            "truncated": ('{"runs": 5, "seat_mo', "not JSON"),
+            "a list": ("[5]", "not a JSON object"),
+        }
+        for label, (data, message) in cases.items():
+            with self.subTest(case=label):
+                self.results.complete()
+                self.results.experiment(data)
+                proc = self.compare()
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertNotIn("VERDICT", proc.stdout)
+                self.assertIn("experiment.json", proc.stderr)
+                self.assertIn(message, proc.stderr)
+
+    # Printing: models seen, gating nothing.
+
+    def test_table_lists_implementer_and_orchestrator_models(self):
+        self.results.complete({("ab-reuse", "baseline"):
+                               [{"impl_models": ["claude-sonnet-5-5", "claude-sonnet-5-4"]}, {}, {}]},
+                              common={"impl_models": ["claude-sonnet-5-5"],
+                                      "orchestrator_models": ["claude-opus-5-5"]})
+        proc = self.assert_verdict("VERDICT: KEEP", 0)
+        self.assertIn("| claude-sonnet-5-4,claude-sonnet-5-5\n", proc.stdout)
+        self.assertIn("orchestrator models: claude-opus-5-5", proc.stdout)

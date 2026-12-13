@@ -32,9 +32,19 @@ used under the MIT license. The package declares MIT in its package.json and
 ships no LICENSE file; the MIT license text below applies to it as to
 superpowers, with the copyright holder Mario Zechner.
 
-The rest of this repository — every other skill, the agents, the hook, the
-scripts and the docs — is original work licensed under this repository's
-LICENSE. The workflow it encodes is a fork of the ideas in superpowers, but the
+The "smallest complete solution" paragraph in agents/implementer.md (step 2
+of "How you work") is adapted from ponytail
+(https://github.com/DietrichGebert/ponytail) v5.4.0 by Dietrich Gebert, used
+under the MIT license. Its copyright line is:
+
+  Copyright (c) 2026 DietrichGebert
+
+and the MIT license text below applies to it as to superpowers, with that
+copyright holder.
+
+The rest of this repository — every other skill, the agents (except that
+paragraph), the hook, the scripts and the docs — is original work licensed
+under this repository's LICENSE. The workflow it encodes is a fork of the ideas in superpowers, but the
 text is not copied from it except where a skill says so in an attribution
 sentence.
 

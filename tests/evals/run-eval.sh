@@ -36,6 +36,11 @@
 # re-runs only the checker on an earlier run's output. The temp directory is
 # kept for inspection and its path printed; it holds the transcript, which can
 # contain private data, so don't commit it.
+#
+# claude itself is launched without OLDPWD, any EVAL_* variable, CLAUDE_BIN,
+# AB_RUNNER or FABLEPOWERS_PYTHON: they name this checkout, the results and the
+# plugin directories, which the session has no use for. setup.sh and post.sh
+# keep them. This is not a sandbox: the session's file-read tool is unconfined.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -155,9 +160,15 @@ ALLOWED=(
   "Bash(true)" "Bash(until:*)" "Bash(while:*)" "Bash(wait:*)"
 )
 
+# What the session's environment leaves out (see the header).
+SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER -u FABLEPOWERS_PYTHON)
+while IFS= read -r name; do
+  if [[ "$name" == EVAL_* ]]; then SCRUB+=(-u "$name"); fi
+done < <(compgen -e)
+
 echo "eval $EVAL: repo $R, plugin $PLUGIN_DIR, budget \$$BUDGET, max turns $MAX_TURNS"
 rc_claude=0
-(cd "$R" && "${CLAUDE_BIN:-claude}" -p "$(cat "$FIX/prompt.txt")" \
+(cd "$R" && env "${SCRUB[@]}" "${CLAUDE_BIN:-claude}" -p "$(cat "$FIX/prompt.txt")" \
   --allowedTools "${ALLOWED[@]}" \
   --plugin-dir "$PLUGIN_DIR" \
   --settings '{"enabledPlugins":{"fablepowers@fablepowers":false}}' \

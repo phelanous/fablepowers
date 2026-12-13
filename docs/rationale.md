@@ -1497,9 +1497,19 @@ no plan, did not carry over.
   the hidden checks were reachable through git from inside an arm. The
   searched tool calls show no session did it; the driver now exports the arms
   without git, `tests/` or `docs/`.
-- A session's file-read tool is not confined to its repository: a session
-  that guessed this checkout's absolute path could read a hidden check there.
-  No run did.
+- The harness is not a sandbox, and in the live run the answers were within
+  reach. Each session's environment held `OLDPWD` (this checkout, with the
+  hidden checks, the references and git), `EVAL_OUT` (the results directory)
+  and `EVAL_PLUGIN_DIR`; the arms sat side by side, so one arm's plugin path
+  gives away the other's. Every tool call of all 24 sessions and their
+  subagents was searched, by the integration review and again by the
+  re-review: none read the environment, the checkout, the results directory
+  or the other arm. After the run the launch was changed to drop those
+  variables and to start from a neutral directory. What remains: the plugin
+  directory is on the session's command line, its sibling arm is guessable
+  from it, and the file-read tool is unconfined. So after any experiment the
+  transcripts are searched for reads outside the fixture repo and the
+  session's own plugin directory before the table is trusted.
 
 ### What to watch next audit
 

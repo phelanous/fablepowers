@@ -126,15 +126,28 @@ python3 -I tests/evals/ab-compare.py <results>      # the table and VERDICT: KEE
   which hold the hidden checks and references and describe each trap; a
   session loads neither. Before every run the driver refuses unless
   `agents/implementer.md` is the only file that differs and neither arm has
-  a top-level `.git`, `tests` or `docs`. The first start records the
-  candidate seat's sha256 and a digest of the baseline arm's tree in
-  `<results>/experiment.json` (written only once the arms pass); an arm that
-  exists, or is rebuilt after it went missing, must match them, so a changed
-  seat in this checkout is refused, not silently run. Clean up with `rm -rf`
-  of `<results>-arms`, as the driver prints.
+  a top-level `.git`, `tests` or `docs`. The first start keeps a copy of the
+  candidate seat in `<results>/candidate-seat.md` and records its sha256 and
+  a digest of the baseline arm's tree in `<results>/experiment.json` (written
+  only once the arms pass); an arm that exists must match them. A missing arm
+  is rebuilt: the candidate from the stored copy, whatever this checkout's
+  seat now says, and a stored copy that no longer matches its sha256 is
+  refused. (Results recorded before the copy existed rebuild the candidate
+  from this checkout's seat, which must still match.) Once no run is owed the
+  driver prints the clean-up, `rm -rf` of `<results>-arms`.
+- Each session runs from a fresh fixture repo under the system temp
+  directory; the runner starts from `/`, and `run-eval.sh` launches `claude`
+  without `OLDPWD`, `EVAL_*`, `CLAUDE_BIN`, `AB_RUNNER` or
+  `FABLEPOWERS_PYTHON`. That is not a sandbox: the plugin directory is on the
+  session's command line, the other arm sits beside it, and the file-read
+  tool is unconfined. So after the experiment, before trusting the table,
+  search every transcript (`session.jsonl` and `session/subagents/` in each
+  attempt directory) for reads outside the fixture repo and the session's own
+  plugin directory.
 - Each run is capped at $2. The experiment stops at **$45** of recorded cost,
   $3 of it reserved for the eval 9 guard, so the A/B cells stop at $42; a run
-  that recorded no cost counts as $2. `--max-runs N` starts at most N runs.
+  that recorded no cost counts as $2. `--max-runs N` starts at most N runs
+  (with `--dry-run`, lists at most N; the owed count is still every run).
 - Rescore a saved attempt (a defective run, or after a fix to the measures):
   `python3 -I tests/evals/lib/abmetrics.py score --repo "$(cat <attempt>/repo-path.txt)" --out <attempt> --fixture tests/evals/fixtures/<fixture> --arm <arm> --slot N --attempt N`.
   It keeps the attempt's recorded `claude_version` unless `EVAL_CLAUDE_VERSION`

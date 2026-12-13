@@ -36,6 +36,7 @@ set -euo pipefail
   for v in EVAL_ARM EVAL_SLOT EVAL_ATTEMPT EVAL_OUT EVAL_PLUGIN_DIR EVAL_MAX_BUDGET EVAL_CLAUDE_VERSION; do
     printf '%s=%s\n' "$v" "${!v-<unset>}"
   done
+  printf 'CWD=%s\n' "$(pwd)"
 } >> "$STUB_LOG"
 printf '{"valid": %s, "cost_usd": %s}\n' "${STUB_VALID:-true}" "${STUB_COST:-0.5}" > "$EVAL_OUT/metrics.json"
 if [ -n "${STUB_TAMPER:-}" ]; then  # a session that edits both arms alike
@@ -176,7 +177,31 @@ class DryRun(DriverCase):
         rc, out, err = self.drive("--dry-run", "--max-runs", "3", wrapper=True)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.run_lines(out), expected_order()[:3])
-        self.assertIn("owed: 3 run(s); 3 of them fit under the cost limit", out)
+        self.assertIn("owed: 24 run(s); 21 of them fit under the cost limit", out)
+        self.assertIn("listed: the first 3 (--max-runs)", out)
+
+    def test_max_runs_caps_the_listing_not_the_owed_count(self):
+        self.make_repo()
+        rc, out, err = self.drive("--dry-run", "--max-runs", "3")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.run_lines(out)), 3)
+        self.assertIn("owed: 24 run(s);", out)
+        self.assertNotIn("owed: 3 run(s)", out)
+        rc, out, err = self.drive("--dry-run")  # no cap: everything is listed, no listed line
+        self.assertEqual(len(self.run_lines(out)), 24)
+        self.assertNotIn("listed:", out)
+
+    def test_a_finished_experiment_past_the_limit_is_not_called_incomplete(self):
+        self.make_repo()
+        for line in expected_order():  # 24 valid runs at $1.70: $40.80 spent, nothing owed
+            fx, arm, sa = line.split()
+            self.put_attempt(fx, arm, int(sa[1]), 1, {"valid": True, "cost_usd": 1.7})
+        rc, out, err = self.drive("--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.run_lines(out), [])
+        self.assertIn("owed: 0 run(s); 0 of them fit", out)
+        self.assertIn("spent: $40.80", out)
+        self.assertNotIn("INCOMPLETE", out)
 
     def test_dry_run_lists_only_what_is_owed(self):
         self.make_repo()
@@ -269,7 +294,9 @@ class BaseAndVersion(DriverCase):
         self.assertEqual(exp, {"base_commit": self.base, "claude_version": VERSION, "cap_usd": 45,
                                "reserve_usd": 3, "run_cap_usd": 2,
                                "seat_sha256": hashlib.sha256(b"seat v3 working tree\n").hexdigest(),
-                               "baseline_tree_sha256": abdriver.tree_digest(os.path.join(self.arms, "baseline"))})
+                               "baseline_tree_sha256": abdriver.tree_digest(os.path.join(self.arms, "baseline")),
+                               "seat_copy": "candidate-seat.md"})
+        self.assertEqual(read(os.path.join(self.results, "candidate-seat.md")), "seat v3 working tree\n")
         self.assertIn("base commit: %s" % self.base, out)
         self.assertEqual(read(os.path.join(self.arms, "baseline", "README.md")), "readme\n")
         self.assertEqual(read(os.path.join(self.arms, "candidate", "agents", "implementer.md")),
@@ -405,18 +432,42 @@ class Running(DriverCase):
                 "fixture": fx, "EVAL_ARM": arm, "EVAL_SLOT": slot, "EVAL_ATTEMPT": attempt,
                 "EVAL_OUT": os.path.join(self.results, fx, arm, sa),
                 "EVAL_PLUGIN_DIR": os.path.join(self.arms, arm), "EVAL_MAX_BUDGET": "2",
-                "EVAL_CLAUDE_VERSION": VERSION,
+                "EVAL_CLAUDE_VERSION": VERSION, "CWD": "/",
             })
             self.assertTrue(os.path.isfile(os.path.join(self.results, fx, arm, sa, "metrics.json")))
         self.assertIn("spent: $1.00", out)
         self.assertIn("candidate arm: %s" % os.path.join(self.arms, "candidate"), out)
         self.assertIn("ab-compare.py %s" % self.results, out)
-        cleanup = [ln for ln in out.splitlines() if ln.startswith("clean up:")]
-        self.assertEqual(cleanup, ["clean up: rm -rf -- %s" % self.arms])
-        self.assertNotIn("git", cleanup[0].replace(self.arms, ""))
+        # Runs are still owed, so no clean-up line: the arms are needed to resume.
+        self.assertEqual([ln for ln in out.splitlines() if ln.startswith("clean up:")], [])
         # The next invocation resumes where this one stopped.
         rc, out, err = self.drive("--dry-run")
         self.assertEqual(self.run_lines(out), expected_order()[2:])
+
+    def test_the_runner_starts_outside_the_checkout(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 0, err)
+        calls = self.runner_calls()
+        self.assertEqual(len(calls), 1)
+        cwd = os.path.realpath(calls[0]["CWD"])
+        for checkout in (self.repo, THIS_REPO):
+            inside = os.path.relpath(cwd, os.path.realpath(checkout))
+            self.assertTrue(inside == ".." or inside.startswith(".." + os.sep), (cwd, checkout))
+        self.assertEqual(cwd, "/")
+
+    def test_the_clean_up_line_comes_only_once_no_run_is_owed(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "23")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("stopped after 23 run(s)", out)
+        self.assertNotIn("clean up:", out)
+        rc, out, err = self.drive()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.runner_calls()), 24)
+        cleanup = [ln for ln in out.splitlines() if ln.startswith("clean up:")]
+        self.assertEqual(cleanup, ["clean up: rm -rf -- %s" % self.arms])
+        self.assertNotIn("git", cleanup[0].replace(self.arms, ""))
 
     def test_an_invalid_first_attempt_gets_its_second_right_away(self):
         self.make_repo()
@@ -432,6 +483,7 @@ class Running(DriverCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(self.runner_calls()), 4)  # $42 recorded; a fifth could pass $42
         self.assertIn("INCOMPLETE for budget", out)
+        self.assertNotIn("clean up:", out)
 
     def test_an_unclean_arm_refuses_before_running(self):
         self.make_repo()
@@ -538,10 +590,54 @@ class Running(DriverCase):
         self.assertEqual(sorted(os.listdir(self.arms)), ["candidate"])
         self.assertEqual(self.runner_calls(), [])
 
-    def test_a_missing_candidate_with_a_changed_seat_refuses_and_builds_nothing(self):
+    def test_removed_arms_are_rebuilt_from_the_stored_seat_whatever_the_checkout_says(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 0, err)
+        shutil.rmtree(self.arms)
+        write(os.path.join(self.repo, "agents", "implementer.md"), "seat v4 reworded\n")
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(read(os.path.join(self.arms, "candidate", "agents", "implementer.md")),
+                         "seat v3 working tree\n")
+        self.assertEqual(read(os.path.join(self.arms, "baseline", "agents", "implementer.md")), "seat v1\n")
+        self.assertEqual(len(self.runner_calls()), 2)
+
+    def test_an_altered_stored_seat_refuses_the_resume(self):
+        for how in ("altered", "removed"):
+            with self.subTest(how=how):
+                if os.path.exists(self.tmp):
+                    shutil.rmtree(self.tmp)
+                os.makedirs(self.tmp)
+                write(self.runner, STUB_RUNNER)
+                self.set_version(VERSION)
+                self.make_repo()
+                rc, out, err = self.drive("--max-runs", "0")
+                self.assertEqual(rc, 0, err)
+                copy = os.path.join(self.results, "candidate-seat.md")
+                if how == "altered":
+                    write(copy, "seat v3 working tree, edited\n")
+                else:
+                    os.remove(copy)
+                for remove_candidate in (False, True):
+                    if remove_candidate:
+                        shutil.rmtree(os.path.join(self.arms, "candidate"))
+                    rc, out, err = self.drive("--max-runs", "1")
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("candidate-seat.md", err)
+                    self.assertNotIn("built arm", out)
+                self.assertEqual(self.runner_calls(), [])
+
+    def test_an_older_experiment_without_a_stored_seat_and_a_changed_seat_refuses(self):
+        """Results recorded before the stored copy keep the earlier rule: the checkout's seat must match."""
         self.make_repo()
         rc, out, err = self.drive("--max-runs", "0")
         self.assertEqual(rc, 0, err)
+        exp_path = os.path.join(self.results, "experiment.json")
+        exp = json.loads(read(exp_path))
+        del exp["seat_copy"]
+        write(exp_path, json.dumps(exp))
+        os.remove(os.path.join(self.results, "candidate-seat.md"))
         shutil.rmtree(os.path.join(self.arms, "candidate"))
         write(os.path.join(self.repo, "agents", "implementer.md"), "seat v4 reworded\n")
         rc, out, err = self.drive("--max-runs", "1")
@@ -555,6 +651,11 @@ class Running(DriverCase):
             for n in filenames:
                 self.assertNotIn("seat v4", read(os.path.join(dirpath, n)), os.path.join(dirpath, n))
         self.assertEqual(sorted(os.listdir(self.arms)), ["baseline"])
+        # With the checkout's seat restored, the older experiment's candidate is rebuilt.
+        write(os.path.join(self.repo, "agents", "implementer.md"), "seat v3 working tree\n")
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.runner_calls()), 1)
 
     def test_an_existing_candidate_with_another_seat_refuses(self):
         self.make_repo()
@@ -578,6 +679,20 @@ class Running(DriverCase):
         self.assertFalse(os.path.exists(self.arms))
         self.assertEqual(self.runner_calls(), [])
 
+    def test_first_start_with_an_existing_arm_refuses_and_keeps_it(self):
+        self.make_repo()
+        marker = os.path.join(self.arms, "baseline", "marker.txt")
+        write(marker, "the user's own arm\n")
+        rc, out, err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("exists but no experiment.json records it", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(read(marker), "the user's own arm\n")
+        self.assertEqual(sorted(os.listdir(self.arms)), ["baseline"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.arms, "baseline"))), ["marker.txt"])
+        self.assertFalse(os.path.exists(self.results))
+        self.assertEqual(self.runner_calls(), [])
+
     def test_resuming_an_experiment_recorded_before_the_arm_pins_refuses(self):
         self.make_repo()
         os.makedirs(self.results)
@@ -589,6 +704,64 @@ class Running(DriverCase):
         self.assertNotIn("Traceback", err)
         self.assertEqual(self.runner_calls(), [])
         self.assertFalse(os.path.exists(self.arms))
+
+
+class SessionLaunch(unittest.TestCase):
+    """run-eval.sh's launch of claude, on a copy of the script beside a minimal fixture.
+
+    The stand-in claude dumps its environment; no session runs and nothing is billed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ablaunch-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        evals = os.path.join(self.tmp, "repo", "tests", "evals")
+        self.script = os.path.join(evals, "run-eval.sh")
+        os.makedirs(evals)
+        shutil.copyfile(os.path.join(EVALS, "run-eval.sh"), self.script)
+        fx = os.path.join(evals, "fixtures", "envprobe")
+        write(os.path.join(fx, "prompt.txt"), "do nothing\n")
+        write(os.path.join(fx, "check.py"), "print('check: ok')\n")
+        write(os.path.join(fx, "seed", "README.md"), "seed\n")
+        # As every real fixture's seed has: run-eval.sh looks for a progress file under it.
+        write(os.path.join(fx, "seed", ".fablepowers", "demo", "progress.md"), "progress\n")
+        write(os.path.join(fx, "post.sh"),
+              'printf \'%s\\n\' "${EVAL_ARM-<unset>}" > "$OUT/post-eval-arm.txt"\n')
+        self.plugin = os.path.join(self.tmp, "plugin")
+        write(os.path.join(self.plugin, ".claude-plugin", "plugin.json"), '{"name": "fablepowers"}\n')
+        self.dump = os.path.join(self.tmp, "claude-env.json")
+        self.claude = os.path.join(self.tmp, "fake-claude")
+        write(self.claude, "#!%s\nimport json, os\njson.dump({'cwd': os.getcwd(), 'env': dict(os.environ)}, "
+                           "open(%r, 'w'))\n" % (sys.executable, self.dump))
+        os.chmod(self.claude, 0o755)
+        self.out = os.path.join(self.tmp, "out")
+        os.makedirs(os.path.join(self.tmp, "t"))
+
+    def test_claude_gets_no_eval_variables_or_oldpwd_while_post_sh_keeps_them(self):
+        env = dict(os.environ, **GIT_ENV)
+        env.update({
+            "EVAL_ARM": "baseline", "EVAL_SLOT": "1", "EVAL_ATTEMPT": "1", "EVAL_OUT": self.out,
+            "EVAL_PLUGIN_DIR": self.plugin, "EVAL_MAX_BUDGET": "2", "EVAL_CLAUDE_VERSION": VERSION,
+            "EVAL_SOMETHING_ELSE": "x", "CLAUDE_BIN": self.claude, "AB_RUNNER": "/nowhere/runner.sh",
+            "FABLEPOWERS_PYTHON": sys.executable, "OLDPWD": THIS_REPO,
+            "TMPDIR": os.path.join(self.tmp, "t"), "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "config"),
+            "KEPT_BY_THE_SESSION": "yes",
+        })
+        p = subprocess.run(["bash", self.script, "envprobe"], cwd=THIS_REPO, env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        got = json.loads(read(self.dump))
+        names = sorted(got["env"])
+        self.assertNotIn("OLDPWD", names)
+        self.assertEqual([n for n in names if n.startswith("EVAL_")], [])
+        for n in ("CLAUDE_BIN", "AB_RUNNER", "FABLEPOWERS_PYTHON"):
+            self.assertNotIn(n, names)
+        self.assertEqual(got["env"].get("KEPT_BY_THE_SESSION"), "yes")
+        self.assertNotIn(os.path.realpath(THIS_REPO), json.dumps(got["env"]))
+        self.assertTrue(os.path.basename(got["cwd"]) == "repo" and got["cwd"].startswith(
+            os.path.realpath(os.path.join(self.tmp, "t"))), got["cwd"])
+        self.assertEqual(read(os.path.join(self.out, "post-eval-arm.txt")), "baseline\n")
+        self.assertIn("check: ok", p.stdout)
 
 
 class Location(DriverCase):

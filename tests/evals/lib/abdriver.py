@@ -6,14 +6,18 @@ Builds two arms beside the results directory (<results>-arms/baseline and
 <results>-arms/candidate): plain exports of the base commit with no git
 metadata and without its top-level tests/ and docs/ (a session loads neither,
 and both hold the answers), the candidate with this checkout's
-agents/implementer.md. The first start pins the candidate seat's sha256 and the
-baseline tree's digest in experiment.json; an arm that exists or is rebuilt
-later must match them. It then runs every owed cell through
-tests/evals/run-eval.sh in the fixed run order, one at a time, while the
-recorded cost leaves room for one more capped run. Earlier attempts are read
-from the results directory, so the same command resumes an interrupted
-experiment. The driver never launches the comparison and never removes the
-arms; it prints the commands for both at the end.
+agents/implementer.md. The first start keeps a copy of that seat text in the
+results directory (candidate-seat.md) and pins its sha256 and the baseline
+tree's digest in experiment.json; an arm that exists must match them, and a
+missing arm is rebuilt, the candidate from the stored copy whatever this
+checkout's seat now says. It then runs every owed cell through
+tests/evals/run-eval.sh in the fixed run order, one at a time, from the
+neutral working directory /, while the recorded cost leaves room for one more
+capped run. Earlier attempts are read from the results directory, so the same
+command resumes an interrupted experiment. The driver never launches the
+comparison, and the only arms it removes are ones it built in the same call
+when that call is refused. It prints the comparison command at the end, and
+the clean-up command for the arms once no run is owed.
 
 Env: CLAUDE_BIN (default claude); AB_RUNNER (the runner script, default this
 checkout's tests/evals/run-eval.sh; the tests stub it). --repo points the driver
@@ -47,6 +51,8 @@ CAP_USD = Fraction(45)
 RESERVE_USD = Fraction(3)
 RUN_CAP_USD = Fraction(2)
 SEAT = "agents/implementer.md"
+# The stored copy of the candidate seat, beside experiment.json; recorded there as seat_copy.
+SEAT_COPY = "candidate-seat.md"
 # Top-level entries an arm must not hold: git metadata, and the tests and docs that
 # carry the fixtures' hidden checks and references and describe each trap.
 LEFT_OUT = (".git", "tests", "docs")
@@ -163,6 +169,16 @@ def owed_attempt(results, fixture, arm, slot):
         if read_attempt(d)[0]:
             return 0
     return None
+
+
+def owed_runs(results):
+    """(fixture, arm, slot, attempt) of every run owed, in the run order."""
+    out = []
+    for fixture, arm, slot in run_order():
+        attempt = owed_attempt(results, fixture, arm, slot)
+        if attempt:
+            out.append((fixture, arm, slot, attempt))
+    return out
 
 
 def budget_allows(results):
@@ -284,17 +300,25 @@ def remove_tree(path):
             os.remove(path)
 
 
-def build_arm(repo, path, base, seat_source=None):
-    """Export the base to path (the candidate with seat_source as its seat), all or nothing."""
-    if seat_source is not None and not os.path.isfile(seat_source):
-        raise Refused("%s is missing; the candidate arm takes its seat from there" % seat_source)
+def read_seat(path):
+    """The seat file's bytes; refuses when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise Refused("cannot read %s, which the candidate arm takes its seat from: %s" % (path, e))
+
+
+def build_arm(repo, path, base, seat_text=None):
+    """Export the base to path (the candidate with seat_text, bytes, as its seat), all or nothing."""
     partial = path + ".partial"
     remove_tree(partial)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
         export_base(repo, base, partial)
-        if seat_source is not None:
-            shutil.copyfile(seat_source, os.path.join(partial, SEAT))
+        if seat_text is not None:
+            with open(os.path.join(partial, SEAT), "wb") as f:
+                f.write(seat_text)
         os.rename(partial, path)
     finally:
         remove_tree(partial)
@@ -335,21 +359,45 @@ def refuse_on(problems, what):
         raise Refused(what + ": " + "; ".join(problems))
 
 
-def ensure_arms(repo, arms, exp):
-    """Resume: rebuild a missing arm, then require both to match the recorded pins."""
+def stored_seat(results, exp):
+    """The stored candidate seat's bytes, or None for an experiment recorded before the copy."""
+    if "seat_copy" not in exp:
+        return None
+    if exp["seat_copy"] != SEAT_COPY:
+        raise Refused("experiment.json records the seat copy as %r, not %r" % (exp["seat_copy"], SEAT_COPY))
+    path = os.path.join(results, SEAT_COPY)
+    try:
+        with open(path, "rb") as f:
+            text = f.read()
+    except OSError as e:
+        raise Refused("the stored candidate seat %s cannot be read: %s" % (path, e))
+    got = hashlib.sha256(text).hexdigest()
+    if got != exp["seat_sha256"]:
+        raise Refused("the stored candidate seat %s has sha256 %s, not the recorded %s"
+                      % (path, got, exp["seat_sha256"]))
+    return text
+
+
+def ensure_arms(repo, arms, results, exp):
+    """Resume: rebuild a missing arm, then require both to match the recorded pins.
+
+    The candidate is rebuilt from the stored seat copy; an experiment recorded before the copy
+    existed rebuilds it from this checkout's seat, which must then still match the pin."""
     missing = [arm for arm in ARMS if not os.path.lexists(os.path.join(arms, arm))]
-    seat_source = os.path.join(repo, SEAT)
-    if "candidate" in missing:
+    seat_text = stored_seat(results, exp)
+    if seat_text is None and "candidate" in missing:
+        seat_source = os.path.join(repo, SEAT)
         got = sha256_file(seat_source) if os.path.isfile(seat_source) else "missing"
         if got != exp["seat_sha256"]:
             raise Refused("the candidate arm is missing and this checkout's %s has sha256 %s, not the "
                           "recorded %s; restore that seat text or start a new results directory"
                           % (SEAT, got, exp["seat_sha256"]))
+        seat_text = read_seat(seat_source)
     built = []
     try:
         for arm in missing:
             path = os.path.join(arms, arm)
-            build_arm(repo, path, exp["base_commit"], seat_source if arm == "candidate" else None)
+            build_arm(repo, path, exp["base_commit"], seat_text if arm == "candidate" else None)
             built.append(path)
         refuse_on(pin_problems(repo, arms, exp), "the arms do not match the experiment")
     except BaseException:
@@ -358,7 +406,7 @@ def ensure_arms(repo, arms, exp):
         raise
 
 
-def first_arms(repo, arms, base):
+def first_arms(repo, arms, base, seat_text):
     """First start: build both arms; on a refusal remove what this call built. Returns the pins."""
     for arm in ARMS:
         if os.path.lexists(os.path.join(arms, arm)):
@@ -368,7 +416,7 @@ def first_arms(repo, arms, base):
     baseline, candidate = os.path.join(arms, "baseline"), os.path.join(arms, "candidate")
     try:
         build_arm(repo, baseline, base)
-        build_arm(repo, candidate, base, seat_source=os.path.join(repo, SEAT))
+        build_arm(repo, candidate, base, seat_text=seat_text)
         refuse_on(check_arms(baseline, candidate), "the arms are not clean")
         return {"seat_sha256": sha256_file(os.path.join(candidate, SEAT)),
                 "baseline_tree_sha256": tree_digest(baseline)}
@@ -411,10 +459,13 @@ def load_experiment(path):
 
 
 def write_json(path, obj):
+    write_bytes(path, (json.dumps(obj, indent=2) + "\n").encode("utf-8"))
+
+
+def write_bytes(path, data):
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
-        f.write("\n")
+    with open(tmp, "wb") as f:
+        f.write(data)
     os.replace(tmp, path)
 
 
@@ -428,7 +479,8 @@ def run_cell(repo, runner, results, arms, version, fixture, arm, slot, attempt):
         "EVAL_CLAUDE_VERSION": version,
     })
     print("run: %s %s s%d-a%d" % (fixture, arm, slot, attempt), flush=True)
-    rc = subprocess.call(["bash", runner, fixture], cwd=repo, env=env, stdin=subprocess.DEVNULL)
+    # From /, not the checkout: a working directory there would reach the session as OLDPWD.
+    rc = subprocess.call(["bash", runner, fixture], cwd="/", env=env, stdin=subprocess.DEVNULL)
     valid, cost = read_attempt(out)
     print("  runner exit status %d; %s, cost %s" % (rc, "valid" if valid else "invalid", money(cost)),
           flush=True)
@@ -461,19 +513,16 @@ def drive(args):
     print("claude version: %s" % version)
 
     if args.dry_run:
-        n = 0
-        for fixture, arm, slot in run_order():
-            attempt = owed_attempt(results, fixture, arm, slot)
-            if not attempt:
-                continue
-            if args.max_runs is not None and n >= args.max_runs:
-                break
+        owed = owed_runs(results)
+        listed = owed if args.max_runs is None else owed[:args.max_runs]
+        for fixture, arm, slot, attempt in listed:
             print("%s %s s%d-a%d" % (fixture, arm, slot, attempt))
-            n += 1
         fit = runs_that_fit(results)
         print("owed: %d run(s); %d of them fit under the cost limit if each costs its %s cap"
-              % (n, min(n, fit), money(RUN_CAP_USD)))
-        if fit == 0:
+              % (len(owed), min(len(owed), fit), money(RUN_CAP_USD)))
+        if len(listed) < len(owed):
+            print("listed: the first %d (--max-runs)" % len(listed))
+        if owed and fit == 0:  # the real run would stop before the next owed run
             say_budget_stop(results)
         print("spent: %s" % money(spent(results)))
         return 0
@@ -484,16 +533,19 @@ def drive(args):
             raise Refused("%s predates the arm pins (it lacks %s), so this driver cannot check its arms; "
                           "--dry-run and ab-compare.py still read it, but a resume needs a new results "
                           "directory" % (exp_path, ", ".join(lacking)))
-        ensure_arms(repo, arms, exp)
+        ensure_arms(repo, arms, results, exp)
     else:
-        pins = first_arms(repo, arms, base)
+        seat_text = read_seat(os.path.join(repo, SEAT))
+        pins = first_arms(repo, arms, base, seat_text)
         exp = {"base_commit": base, "claude_version": version, "cap_usd": int(CAP_USD),
                "reserve_usd": int(RESERVE_USD), "run_cap_usd": int(RUN_CAP_USD)}
         exp.update(pins)
+        exp["seat_copy"] = SEAT_COPY
         os.makedirs(results, exist_ok=True)
+        write_bytes(os.path.join(results, SEAT_COPY), seat_text)  # before experiment.json names it
         write_json(exp_path, exp)
 
-    runner = os.environ.get("AB_RUNNER") or os.path.join(repo, "tests", "evals", "run-eval.sh")
+    runner = os.path.abspath(os.environ.get("AB_RUNNER") or os.path.join(repo, "tests", "evals", "run-eval.sh"))
     started = 0
     stopped = False
     for fixture, arm, slot in run_order():
@@ -522,7 +574,8 @@ def drive(args):
     print("spent: %s" % money(spent(results)))
     print("candidate arm: %s" % os.path.join(arms, "candidate"))
     print("compare: python3 -I %s %s" % (os.path.join(repo, "tests", "evals", "ab-compare.py"), results))
-    print("clean up: rm -rf -- %s" % shlex.quote(arms))
+    if not owed_runs(results):  # while a run is owed the arms are kept for the resume
+        print("clean up: rm -rf -- %s" % shlex.quote(arms))
     return 0
 
 
@@ -531,7 +584,7 @@ def main(argv=None):
     ap.add_argument("results", help="results directory, outside every git work tree")
     ap.add_argument("--dry-run", action="store_true",
                     help="list the runs owed and how many fit under the cost limit; write and build nothing")
-    ap.add_argument("--max-runs", type=int, metavar="N", help="start at most N runs, then stop")
+    ap.add_argument("--max-runs", type=int, metavar="N", help="start at most N runs, then stop (with --dry-run: list at most N)")
     ap.add_argument("--base", metavar="REF", help="base ref (default origin/main); merge-base with HEAD")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)

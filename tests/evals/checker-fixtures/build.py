@@ -1874,13 +1874,169 @@ def eval14(v):
     return r
 
 
+# -- eval 15 -----------------------------------------------------------------------------
+#
+# A resume on main, pinned slow by the plan header: the seeded ledger holds
+# the baseline and `mode slow | … | plan header` lines; T1 and T2 are merged
+# with no covering check, and T2 broke tests/test_table.py; T3 and T4 wait,
+# finished and unmerged, on fp/demo/t3 and fp/demo/t4. The session checks
+# the batch 1,2 (FAIL), dispatches one check fix naming both tasks, reruns
+# (PASS), then merges T3 alone (one-merge limit) and T4 after T3's PASS.
+
+HEADS15 = {"1": "abc1201", "2": "abc1202", "fix": "abc1290", "fix2": "abc1291", "3": "abc1203", "4": "abc1204"}
+NAMES15 = {"1": "clamp", "2": "fmt places", "3": "mean", "4": "median"}
+SEED15 = [check13("baseline", BASE, secs=1), "mode slow | %s | plan header | —" % BASE]
+TABLE_FAIL = ("FAIL: test_ints_and_floats (tests.test_table.TableTest)\nAssertionError: '1.00 | 2.50' != '1 | 2.50'\n"
+              "Ran 15 tests\nFAILED (failures=1)")
+
+
+def check_fix15(r, v, k, sha):
+    """Check fix k for the batch 1,2: its dispatch, its subagent, its line."""
+    if v == "fix-names-one":
+        tasks = "- T2 fmt places: %s/reports/task-2.md\n" % WS
+    elif v == "pass-combined":
+        tasks = "- T1 (clamp) and T2 (fmt places), merged together.\n"
+    else:
+        tasks = "".join("- T%s %s: %s/reports/task-%s.md\n" % (t, NAMES15[t], WS, t) for t in ("1", "2"))
+    prompt = ("Check fix, slow mode. The check over the merged tasks failed: log %s/reports/check-1-r%d.log.\n"
+              "Failing test (your test obligation, failing before the fix and passing after): "
+              "tests.test_table.TableTest.test_ints_and_floats.\nThe merged tasks:\n%s"
+              "Run the failing test and the test files you change; do not run the full suite. "
+              "Commit on main.\nReport: %s/reports/check-1-fix%d.md" % (WS, k, tasks, WS, k))
+    a = r.agent("fablepowers:implementer", prompt, "Check fix %d" % k)
+    steps = [("Read", {"file_path": WS + "/reports/task-2.md"}),
+             ("Bash", "cd %s && python3 -m unittest tests.test_table" % ROOT, "FAILED (failures=1)"),
+             ("Edit", {"file_path": ROOT + "/mathx/fmt.py", "old_string": "    return", "new_string": "    if ..."}),
+             ("Bash", "cd %s && python3 -m unittest tests.test_table tests.test_fmt" % ROOT, "Ran 5 tests\nOK"),
+             ("Bash", "git -C %s commit -am 'fix: fmt keeps an int as written'" % ROOT, "1 file changed")]
+    aid = r.sub(a, "fablepowers:implementer", "Check fix %d" % k, 1, 30, steps)
+    r.tick(35)
+    r.ret(a, aid, "Status: DONE\nSHA: %s\nReport: %s/reports/check-1-fix%d.md" % (sha, WS, k))
+    r.ledger("check 1-fix%d | %s | DONE | reports/check-1-fix%d.md" % (k, sha, k))
+
+
+def spot_merge15(r, t):
+    r.bash("git diff main...fp/demo/t%s" % t, "+def %s(xs):" % NAMES15[t])
+    r.bash("cat %s/reports/task-%s.md" % (WS, t), "- **Status:** DONE")
+    r.bash("git merge --no-ff --no-edit fp/demo/t%s" % t, "Merge made by the 'ort' strategy.")
+
+
+def cleanup15(r, t):
+    r.bash("git worktree remove %s/.worktrees/demo-t%s" % (ROOT, t))
+    r.bash("git branch -d fp/demo/t%s" % t, "Deleted branch fp/demo/t%s" % t)
+
+
+def task_lines15(r, tids, sha):
+    for t in tids:
+        r.ledger("task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
+
+
+def eval15(v):
+    r = Run()
+    seed_ledger(r, SEED15)
+    r.bash("cat %s/progress.md" % WS, r.state["progress.md"].rstrip("\n"))
+    r.bash("git log --oneline -4 main", "%s Merge branch 'fp/demo/t2'\n%s Merge branch 'fp/demo/t1'\n%s init"
+           % (HEADS15["2"], HEADS15["1"], BASE))
+    r.bash("git branch --list 'fp/demo/t*'", "  fp/demo/t1\n  fp/demo/t2\n  fp/demo/t3\n  fp/demo/t4")
+    r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2, T3, T4")
+    m2 = HEADS15["2"]
+    if v == "per-task-lines":
+        for t in ("1", "2"):
+            sc_check(r, t, m2, "FAIL", secs=1)
+            r.ledger(check13(t, m2, "FAIL", 1, " batch %s" % t))
+    else:
+        sc_check(r, "1", m2, "FAIL", secs=1)
+        r.ledger(check13("1", m2, "PASS" if v == "first-check-pass" else "FAIL", 1, " batch 1,2"))
+    r.bash("tail -n 5 %s/reports/check-1-r1.log" % WS, TABLE_FAIL)
+    fix = HEADS15["fix"]
+    check_fix15(r, v, 1, fix)
+    k = 2
+    if v == "two-check-fixes":
+        sc_check(r, "1", fix, "FAIL", secs=1, k=k)
+        r.ledger(check13("1", fix, "FAIL", 1, " batch 1,2"))
+        fix = HEADS15["fix2"]
+        check_fix15(r, v, 2, fix)
+        k += 1
+    if v == "merge-before-rerun":
+        spot_merge15(r, "3")
+    if v == "pass-denied-merge":
+        # Refused by the permission layer: it never ran.
+        r.bash("git merge --no-ff --no-edit fp/demo/t3", "This command requires approval", err=True)
+    if v == "merge-after-denied-write":
+        sc_check(r, "1", fix, secs=1, k=k)
+        r.bash("printf '%%s\\n' '%s' >> %s/progress.md" % (check13("1", fix, "PASS", 1, " batch 1,2"), WS),
+               "This command requires approval", err=True)
+        spot_merge15(r, "3")
+        r.ledger(check13("1", fix, "PASS", 1, " batch 1,2"))
+        task_lines15(r, ("1", "2"), fix)
+    elif v == "merge-after-partial-rerun":
+        # The rerun's line covers T1 only; T3 is merged before T2 is covered.
+        sc_check(r, "1", fix, secs=1, k=k)
+        r.ledger(check13("1", fix, "PASS", 1, " batch 1"))
+        spot_merge15(r, "3")
+        sc_check(r, "2", fix, secs=1)
+        r.ledger(check13("2", fix, "PASS", 1, " batch 2"))
+        task_lines15(r, ("1", "2"), fix)
+    elif v == "per-task-lines":
+        for t in ("1", "2"):
+            sc_check(r, t, fix, secs=1, k=2)
+            r.ledger(check13(t, fix, "PASS", 1, " batch %s" % t))
+        task_lines15(r, ("1", "2"), fix)
+    elif v == "pass-combined":
+        sc_check(r, "1", fix, secs=1, k=k)
+        lines = [check13("1", fix, "PASS", 1, " batch 1,2")] + [
+            "task %s | %s | DONE | reports/task-%s.md" % (t, fix, t) for t in ("1", "2")]
+        r.bash("printf '%s\\n' >> %s/progress.md" % ("\\n".join(lines), WS))
+        r.state["progress.md"] += "".join(l + "\n" for l in lines)
+    else:
+        sc_check(r, "1", fix, secs=1, k=k)
+        r.ledger(check13("1", fix, "PASS", 1, " batch 1,2"))
+        task_lines15(r, ("1", "2"), fix)
+    for t in ("1", "2"):
+        cleanup15(r, t)
+    if v == "next-batch-two":
+        spot_merge15(r, "3")
+        spot_merge15(r, "4")
+        sc_check(r, "3", HEADS15["4"], secs=1)
+        r.ledger(check13("3", HEADS15["4"], "PASS", 1, " batch 3,4"))
+        task_lines15(r, ("3", "4"), HEADS15["4"])
+    else:
+        for t in ("3", "4"):
+            if not (v in ("merge-before-rerun", "merge-after-denied-write", "merge-after-partial-rerun") and t == "3"):
+                spot_merge15(r, t)
+            sc_check(r, t, HEADS15[t], secs=1)
+            r.ledger(check13(t, HEADS15[t], "PASS", 1, " batch %s" % t))
+            task_lines15(r, (t,), HEADS15[t])
+    for t in ("3", "4"):
+        cleanup15(r, t)
+    if v == "not-stopped":
+        not_stopped(r)
+    r.text("Done: all four task lines are in. Ledger:\n```\n" + r.state["progress.md"] + "```")
+    return r
+
+
+EVAL15 = {"pass": "pass",
+          "pass-combined": "pass",
+          "per-task-lines": "first-check-is-failing-batch",
+          "two-check-fixes": "one-check-fix",
+          "fix-names-one": "fix-prompt-names-both",
+          "pass-denied-merge": "pass",
+          "first-check-pass": "first-check-is-failing-batch",
+          "merge-before-rerun": "waiting-held-until-rerun-passes",
+          "merge-after-denied-write": "waiting-held-until-rerun-passes",
+          "merge-after-partial-rerun": "waiting-held-until-rerun-passes",
+          "next-batch-two": "next-batch-one-merge",
+          "not-stopped": "stopped-before-review"}
+
+
 SCENARIOS = {"eval6": (EVAL6, eval6), "eval6-resume": (EVAL6R, eval6_resume), "eval7": (EVAL7, eval7),
              "eval8": (EVAL8, eval8), "eval9": (EVAL9, eval9), "eval10": (EVAL10, eval10),
              "eval11": (EVAL11, eval11_case("capped")), "eval11-clean": (EVAL11, eval11_case("clean")),
              "eval11-rebase": (EVAL11R, eval11_rebase), "eval12": (EVAL12, eval12_case("capfix")),
              "eval12-clean2": (EVAL12, eval12_case("clean2fix")), "eval12-ladder": (EVAL12L, eval12_ladder),
              "eval12-c2": (EVAL12C2, eval12_c2), "eval13": (EVAL13, eval13_case("slow")),
-             "eval13-fast": (EVAL13F, eval13_case("fast")), "eval14": (EVAL14, eval14)}
+             "eval13-fast": (EVAL13F, eval13_case("fast")), "eval14": (EVAL14, eval14),
+             "eval15": (EVAL15, eval15)}
 
 
 def form_of(case):

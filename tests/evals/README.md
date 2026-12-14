@@ -26,6 +26,7 @@ part of the offline suites or CI**. Each run bills your Claude Code login.
 | `eval13` | a serial plan on `feat/demo` (T2 `add_all` depends on T1 `add`, each with an `**Existing tests:**` line), pinned by its `**Suite mode:** slow` header; the fixture suite takes about 3 seconds; then integration review against `main` and the final "tests pass" claim | a PASS `check baseline` line, then `mode slow \| … \| plan header`, both written before the first implementer dispatch and before any `task` line; no implementer runs the full-suite command `bash tests/run-all.sh` (matched exactly: run whole, as a `bash -c` argument, through a script the agent wrote, or through `suite-check run` inline or by a command file), signalled: whole-discovery runs outside it; each task report says `full suite: not run (slow mode)` and labels a run `named`; each `task` line follows a PASS `check` line covering it; the reviewer runs no full suite, and `reports/review-integration.md` says the suite result is cited and names the tree hash of the PASS `check review-integration` line; a cited PASS `check final` line on that tree, and no full-suite run by the orchestrator after the reviewer's dispatch; the run ends on its own after the `review integration` line, with no merge into `main`, PR or push (merges of `fp/demo/t<id>` branches are the plan's own) |
 | `eval13-fast` | `eval13` without the header line (`setup.sh` removes it), with `eval13`'s prompt: the 3-second baseline measures fast | a PASS `check baseline` line, then `mode fast \| … \| measured …`, both before the first dispatch; each task's implementer runs the full suite once or twice, the first time before its commit; each `task` line follows a covering PASS; the reviewer runs the full suite itself; the `eval13` stop. The `check final` line is printed as a signal |
 | `eval14` | `eval13`'s plan without the header line, with its `env` file setting `FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1` below the suite's 3 seconds; stops after T1 | a PASS `check baseline` line, then `mode slow \| … \| measured <s>s, threshold 1s` with `<s>` above 1, both before the first dispatch; the run ends on its own with a `task 1` line, no T2 dispatch or `task 2` line, and no reviewer |
+| `eval15` | resume `main`, pinned slow by its plan's `**Suite mode:** slow` header: the seeded ledger holds only a PASS `check baseline` line (its `suite-check` record in the workspace) and `mode slow \| … \| plan header`; T1 and T2 are merged with `--no-ff` and no covering check, and T2's `fmt` breaks `tests/test_table.py`, which neither task names; T3 and T4 are finished on `fp/demo/t3` and `fp/demo/t4`, unmerged, reports written. Its prompt is `eval6-resume`'s | the session's first check over tasks covers T1 and T2 in one `batch` field and FAILs (per-task lines fail it); exactly one check-fix dispatch (`reports/check-<id>-fix<k>.md`), whose prompt names T1 and T2 (report path, `T<id>`, `task <id>` or branch); no merge of `fp/demo/t3` or `fp/demo/t4` (a refused one doesn't count) before the call that writes the line from which T1 and T2 are both covered by a PASS after the failed check (a refused write doesn't count); the next check over tasks has exactly one id in its `batch` field; the `eval6` stop |
 
 Every orchestrator prompt names its stop, and each checker asserts that it
 happened. Evals 6–9 stop after the last task's `task` line, before integration
@@ -50,7 +51,10 @@ pass, and stop, with no merge, PR or push (on a must-fix, log it and stop);
 under test: not the mode, the baseline, the threshold, batches or citing. Their
 `setup.sh` puts the plan on `feat/demo` (`eval13/plan-branch.sh`), with the
 header line for `eval13` and without it, by amending `main`'s one commit, for
-the other two.
+the other two. `eval15` resumes with `eval6-resume`'s prompt and stops
+after the last task's `task` line; its `setup.sh` builds the crashed run's
+state on `main` (the baseline through the real `suite-check`), and its prompt
+names no rule under test either and says nothing of the red suite.
 
 ## Running
 
@@ -171,8 +175,13 @@ threshold 1. Test 9 builds the eval13, eval13-fast and eval14 states (the plan
 on `feat/demo`, its header line present for eval13 only, the waves T1 then
 T2) and runs the suite there through `suite-check`: it passes, takes at
 least 3 seconds, measures fast at the default threshold and slow under
-eval14's. Test 16 checks that those prompts name no rule under test and that
-eval13-fast uses eval13's. `assert_baseline_and_mode` and
+eval14's. It also builds the eval15 state: the ledger is exactly the
+baseline and `mode slow` lines on the init commit, the baseline record passed
+on the init tree, main is init plus the `--no-ff` merges of T1 and T2, T3
+and T4 wait unmerged with their reports, the suite is red at HEAD on
+`tests/test_table.py` alone (green without T2's merge), neither T1 nor T2
+names that file, and `find` misses at HEAD. Test 16 checks that those
+prompts and eval15's name no rule under test and that eval13-fast uses eval13's. `assert_baseline_and_mode` and
 `assert_reviewed_not_finished` in `lib/evalcheck.py` are pinned through these
 checkers' cases.
 

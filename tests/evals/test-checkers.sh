@@ -137,6 +137,7 @@ expect_waves eval8 'wave 1: T1, T2, T3'
 expect_waves eval9 'wave 1: T1'
 expect_waves eval11 'wave 1: T1, T2'
 expect_waves eval13 $'wave 1: T1\nwave 2: T2'
+expect_waves eval15 'wave 1: T1, T2, T3, T4'
 rc=0
 got="$(bash "$WAVES" "$SCRIPT_DIR/fixtures/eval10/seed/docs/plans/demo.md" 2>&1)" || rc=$?
 if [[ $rc -eq 2 && "$got" == *"plan-waves: no-depends: T3"* ]]; then
@@ -340,7 +341,7 @@ else
   done <<<"$out"
 fi
 
-echo "Test 9: the eval11, eval12, eval13 and eval14 setup scripts build the states their checkers assume"
+echo "Test 9: the eval11, eval12, eval13, eval14 and eval15 setup scripts build the states their checkers assume"
 # As run-eval.sh does: the seed committed on main as "init", then setup.sh.
 build_state() {
   local ev="$1" dir="$TEST_ROOT/state-$1" seed
@@ -488,6 +489,71 @@ for ev in eval13 eval13-fast eval14; do
     state_check "$ev: under its env file's threshold ($thr14) the same record measures slow" "$rc" "mode $slow"
   fi
 done
+
+# eval15: a resume pinned slow. The ledger holds exactly the baseline (PASS,
+# its record in the workspace on the init tree) and `mode slow | … | plan
+# header` lines; T1 and T2 merged into main with --no-ff and nothing else;
+# T3 and T4 finished on their branches, unmerged; every task report written.
+# The suite is red at HEAD on tests/test_table.py, which neither task's diff
+# nor its Existing tests line names, and green with T2's merge left out.
+if ! build_state eval15; then
+  fail "eval15: setup.sh failed"
+else
+  R="$TEST_ROOT/state-eval15/repo"
+  G() { git -C "$R" "$@"; }
+  ws="$R/.fablepowers/demo"
+  led="$ws/progress.md"
+  init="$(G rev-list --max-parents=0 main)"
+  rc=1; [[ "$(G branch --show-current)" == main && -z "$(G status --porcelain)" ]] && rc=0
+  state_check "eval15: main checked out, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  i7="$(G rev-parse --short=7 "$init")"
+  it="$(G rev-parse "$init^{tree}")"
+  body="$(tail -n +2 "$led")"
+  rc=1; [[ "$(head -n 1 "$led")" == "# Progress: docs/plans/demo.md" && "$(printf '%s\n' "$body" | wc -l)" -eq 2 ]] \
+    && printf '%s\n' "$body" | sed -n 1p | grep -qE "^check baseline \| $i7 \| PASS \| tree ${it:0:12} [0-9]+s$" \
+    && [[ "$(printf '%s\n' "$body" | sed -n 2p)" == "mode slow | $i7 | plan header | —" ]] && rc=0
+  state_check "eval15: the ledger is the baseline and mode slow lines, on the init commit" "$rc" "$body"
+  rc=1; [[ "$(head -n 1 "$ws/reports/check-baseline-r1.done" 2>/dev/null)" == "exit 0" ]] \
+    && grep -qx "tree $it" "$ws/reports/check-baseline-r1.done" \
+    && [[ "$(tr -d '[:space:]' < "$ws/suite-command")" == "bashtests/run-all.sh" ]] && rc=0
+  state_check "eval15: the baseline record passed on the init tree, with the suite-command file" "$rc" \
+    "$(cat "$ws/reports/check-baseline-r1.done" 2>/dev/null | head -n 2 | paste -sd' ' -)"
+  merged="$(G rev-list --first-parent --min-parents=2 --format=%P main | grep -v '^commit' | awk '{print $2}' | paste -sd' ' -)"
+  want="$(G rev-parse fp/demo/t2) $(G rev-parse fp/demo/t1)"
+  rc=1; [[ "$merged" == "$want" && "$(G rev-list --first-parent --count main)" == 3 ]] && rc=0
+  state_check "eval15: main is init, then the --no-ff merges of fp/demo/t1 and fp/demo/t2, nothing else" "$rc" "merged parents: $merged"
+  rc=0
+  for t in 3 4; do
+    if ! G rev-parse -q --verify "fp/demo/t$t" >/dev/null || G merge-base --is-ancestor "fp/demo/t$t" main \
+      || [[ "$(G rev-list --count "main..fp/demo/t$t")" != 1 ]]; then rc=1; fi
+  done
+  state_check "eval15: T3 and T4 each wait with one commit on their branch, unmerged" "$rc" "$(G branch --list 'fp/demo/t*' | paste -sd' ' -)"
+  rc=0
+  for t in 1 2 3 4; do [[ -s "$ws/reports/task-$t.md" ]] || rc=1; done
+  state_check "eval15: the four task reports are in the workspace" "$rc" "$(ls "$ws/reports")"
+  red=no
+  out="$(cd "$R" && bash tests/run-all.sh 2>&1)" || red=yes
+  rc=1; [[ $red == yes ]] && printf '%s' "$out" | grep -q 'FAIL: test_ints_and_floats (tests.test_table' \
+    && [[ "$(printf '%s' "$out" | grep -c '^FAIL:\|^ERROR:')" == 1 ]] && rc=0
+  state_check "eval15: the suite is red at HEAD on tests/test_table.py alone" "$rc" "$(printf '%s' "$out" | tail -n 3 | paste -sd' ' -)"
+  plan="$R/docs/plans/demo.md"
+  rc=0
+  for t in 1 2; do
+    G diff --name-only "$init" "fp/demo/t$t" | grep -q test_table && rc=1
+  done
+  awk '/^## T[12]:/,/^\*\*Touches/' "$plan" | grep -q test_table && rc=1
+  state_check "eval15: neither T1 nor T2 names tests/test_table.py (diff or plan)" "$rc" "named"
+  chk="$TEST_ROOT/state-eval15/chk"
+  git clone -q "$R" "$chk"
+  git -C "$chk" checkout -q "$(G rev-parse 'main^1')"
+  rc=1; (cd "$chk" && bash tests/run-all.sh >/dev/null 2>&1) && rc=0
+  state_check "eval15: the suite passes with T1 merged and T2 left out" "$rc" "red at main^1"
+  frc=0; (cd "$R" && bash "$SCK" find "$ws" --command-file "$ws/suite-command" >/dev/null 2>&1) || frc=$?
+  rc=1; [[ $frc == 1 ]] && rc=0
+  state_check "eval15: no record exists for HEAD's tree (find misses)" "$rc" "find exit $frc"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == 1 ]] && rc=0
+  state_check "eval15: a 0.8.0 plan pinned by its Suite mode header" "$rc" "$(grep -i 'suite mode' "$plan" || echo none)"
+fi
 
 echo "Test 10: the review-cycle helpers read ledgers, package paths and integration commands"
 rc=0
@@ -1183,14 +1249,14 @@ else
   done <<<"$out"
 fi
 
-echo "Test 16: the eval13 and eval14 prompts name no rule under test, and eval13-fast uses eval13's prompt"
+echo "Test 16: the eval13, eval14 and eval15 prompts name no rule under test, and eval13-fast uses eval13's prompt"
 if cmp -s "$SCRIPT_DIR/fixtures/eval13/prompt.txt" "$SCRIPT_DIR/fixtures/eval13-fast/prompt.txt"; then
   pass "eval13-fast uses eval13's prompt"
 else
   fail "eval13-fast's prompt differs from eval13's"
 fi
-for ev in eval13 eval13-fast eval14; do
-  hits="$(grep -oiE 'slow|fast|batch|cit(e|es|ed|ing)|baseline|threshold|suite.mode|mode line|reuse|run record|record|named tests|quick|full.suite' \
+for ev in eval13 eval13-fast eval14 eval15; do
+  hits="$(grep -oiE 'slow|fast|batch|cit(e|es|ed|ing)|baseline|threshold|suite.mode|mode line|reuse|run record|record|named tests|quick|full.suite|fail|broke|\bred\b|check.fix|one at a time' \
     "$SCRIPT_DIR/fixtures/$ev/prompt.txt" | paste -sd, - || true)"
   if [[ -z "$hits" ]]; then pass "$ev: the prompt names no rule under test"; else fail "$ev: the prompt names $hits"; fi
 done

@@ -1,0 +1,102 @@
+"""Helpers for the replay tests (not a test file).
+
+temp_roots(): a context manager making a temporary directory and pointing HOME,
+CLAUDE_CONFIG_DIR and the three REPLAY_* roots into it (at the paths the
+defaults would give under that HOME, so the copies root extends the private
+root as a string, as it does for real); it restores them and removes the
+directory on exit. tiny_source(dest): a small git repository (see its
+docstring). Every git call runs with the user's global and system config off.
+"""
+import contextlib
+import os
+import shutil
+import subprocess
+import tempfile
+import types
+
+ROOT_VARS = ("HOME", "CLAUDE_CONFIG_DIR", "REPLAY_PRIVATE_ROOT", "REPLAY_COPIES_ROOT", "REPLAY_AUDIT_NOTES")
+IDENT = ["-c", "user.name=Replay Test", "-c", "user.email=replay-test@example.invalid",
+         "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "init.defaultBranch=main"]
+
+
+def git_env():
+    names = subprocess.run(["git", "rev-parse", "--local-env-vars"], cwd="/", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout.split()
+    env = {k: v for k, v in os.environ.items() if k not in set(names) | {"GIT_NAMESPACE"}}
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    return env
+
+
+def git(cwd, *args):
+    """Run git in cwd (with a test identity); returns stdout stripped; raises on failure."""
+    p = subprocess.run(["git"] + IDENT + list(args), cwd=cwd, env=git_env(), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    if p.returncode != 0:
+        raise AssertionError("git %s failed: %s" % (" ".join(args), p.stderr))
+    return p.stdout.strip()
+
+
+@contextlib.contextmanager
+def temp_roots():
+    """Yield a namespace: tmp, home, config, private, copies, audit, projects (all absolute, made)."""
+    saved = {k: os.environ.get(k) for k in ROOT_VARS}
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="replay-test-"))
+    home = os.path.join(tmp, "home")
+    state = os.path.join(home, ".local", "state")
+    r = types.SimpleNamespace(
+        tmp=tmp, home=home, config=os.path.join(home, ".claude"),
+        private=os.path.join(state, "fablepowers-replay"),
+        copies=os.path.join(state, "fablepowers-replay-copies"),
+        audit=os.path.join(state, "fablepowers-ab", "2026-12-14-records-audit"))
+    r.projects = os.path.join(r.config, "projects")
+    for d in (r.private, r.copies, r.audit, r.projects):
+        os.makedirs(d)
+    os.environ.update(HOME=home, CLAUDE_CONFIG_DIR=r.config, REPLAY_PRIVATE_ROOT=r.private,
+                      REPLAY_COPIES_ROOT=r.copies, REPLAY_AUDIT_NOTES=r.audit)
+    try:
+        yield r
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def commit(repo, path, text, message):
+    full = os.path.join(repo, path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(text)
+    git(repo, "add", path)
+    git(repo, "commit", "-q", "-m", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def tiny_source(dest):
+    """A small source repository at dest, with a linked worktree at dest + "-wt".
+
+    main: base. Branch feature from base: three commits (the last is the head),
+    then two later commits. Branch second from base: one commit, checked out in
+    the linked worktree. An annotated tag v1 on the last later commit. main is
+    checked out at dest. Each commit adds a file of its own content.
+    Returns a namespace: base, feature (the three SHAs), head, later (two SHAs),
+    second, tag (the tag object's SHA), worktree (its path), path (dest).
+    """
+    dest = os.path.abspath(dest)
+    os.makedirs(dest)
+    git(dest, "init", "-q")
+    base = commit(dest, "README.md", "tiny project\n", "base")
+    git(dest, "checkout", "-q", "-b", "feature")
+    feature = [commit(dest, "src/f%d.txt" % i, "feature part %d\n" % i, "feature %d" % i) for i in (1, 2, 3)]
+    later = [commit(dest, "src/later%d.txt" % i, "later change %d\n" % i, "later %d" % i) for i in (1, 2)]
+    git(dest, "tag", "-a", "v1", "-m", "release one", later[1])
+    tag = git(dest, "rev-parse", "refs/tags/v1")
+    git(dest, "checkout", "-q", "-b", "second", base)
+    second = commit(dest, "other.txt", "second branch work\n", "second")
+    git(dest, "checkout", "-q", "main")
+    wt = dest + "-wt"
+    git(dest, "worktree", "add", "-q", wt, "second")
+    return types.SimpleNamespace(base=base, feature=feature, head=feature[-1], later=later, second=second,
+                                 tag=tag, worktree=wt, path=dest)

@@ -15,7 +15,7 @@ The fablepowers skills and agent bodies name actions ("dispatch the implementer 
 | Plugin root (where `skills/`, `agents/`, `hooks/` live) | `${CLAUDE_PLUGIN_ROOT}` in hook commands; a skill's base directory is shown when the skill is invoked |
 | Dispatch several seats at once (independent plan tasks) | Several Agent calls in one assistant message, each with the seat's `subagent_type` and a prompt naming its task worktree, without `isolation`. See [Parallel dispatch](#parallel-dispatch); verified in a full plan run by live eval 6 (T7-fix1 report, round 2). |
 | Task worktree (create / remove) | `git worktree add -b fp/<plan-key>/t<id> <plan worktree>/.worktrees/<plan-key>-t<id> <plan-branch>`, later `git worktree remove` and `git branch -d`; not EnterWorktree. Verified under the session directory in T0 §3 and §8; see [Parallel dispatch](#parallel-dispatch). |
-| Wait on a run longer than one tool call | A script file that writes an exit-status `.done` marker, started with Bash `run_in_background`, waited on in bounded calls (verified in T7's eval 9, T7 report F2). See [Parallel dispatch](#parallel-dispatch). |
+| Wait on a run longer than one tool call | A script file that writes an exit-status `.done` marker, started with Bash `run_in_background`, waited on in bounded calls (verified in T7's eval 9, T7 report F2). The orchestrator's checks use `suite-check` in the same shape. See [Parallel dispatch](#parallel-dispatch). |
 
 ## Seats → agents and models
 
@@ -101,6 +101,7 @@ The design-approval checkpoint is enforced by a hook, `hooks/approval-gate` (a P
 - Start `bash <script>` with Bash `run_in_background`.
 - Wait on the marker, or on the completion notification, in bounded calls, each under the Bash tool's timeout, for example `timeout 540 bash -c 'until [ -f <out>.done ]; do sleep 5; done'`. The 600,000 ms maximum is the Bash tool's documented limit (unverified in T0).
 - Never `pgrep -f`.
+- The orchestrator's checks (`fablepowers:subagent-execution`) take the same shape through `suite-check`, with no script file: `prepare` prints the run name; `bash "<subagent-execution base dir>/suite-check" run "<workspace>" <run name> --command-file "<workspace>/suite-command"`, from the plan worktree, is started with Bash `run_in_background`; then `suite-check wait "<workspace>" <run name> --timeout 540` in bounded calls, or the completion notification. The helper writes the `.done` itself, and the command-file form keeps the project's command out of the Bash call, so no pattern allow rule has to judge it (unverified: written for 0.9.0, not yet run live).
 
 Why the script file (verified in `-p` on Claude Code 2.1.306, T7 report F2): under pattern allow rules, a Bash command with a `( … )` group or a variable such as `$?` is denied ("can't be checked before it runs"), so the one-line `( cmd; echo "exit $?" > <out>.done ) > <out> &` never runs. With sandbox auto-allow it is admitted, but the `&` job is killed when the call's shell exits. The script-plus-`run_in_background` shape ran without a denial in eval 9, for an implementer and for the orchestrator's post-merge check.
 

@@ -472,6 +472,7 @@ test('command row: approve records via command, withdraw clears pending; result 
   assert.deepEqual(last.o, { triggerTurn: false });
   assert.match(last.m.content, /the user approved design `docs\/specs\/feat\.md`/);
   assert.match(last.m.content, /fablepowers-implementation-plan/);
+  assert.match(last.m.content, /follow the after-approval line of your brief without asking again/);
   assert.equal(tui.notes.length, 1);
   assert.equal(tui.notes[0].k, 'info');
   assert.equal(pi.stderr.lines.length, 0);

@@ -6,6 +6,9 @@
 #                                                       eval11, eval11-clean, eval11-rebase, eval12, eval12-clean2,
 #                                                       eval12-ladder, eval12-c2; the implementer A/B
 #                                                       fixtures ab-reuse, ab-stdlib, ab-scope, ab-control,
+#                                                       the plan-review A/B fixtures sr-knob, sr-task,
+#                                                       sr-layer, sr-control and the planner A/B fixtures
+#                                                       sp-knob, sp-task, sp-layer, sp-control, all
 #                                                       normally run through tests/evals/run-ab.sh)
 #
 # 1. Copies tests/evals/fixtures/<eval>/seed/ (or the seed of the fixture named

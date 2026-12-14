@@ -1,0 +1,653 @@
+"""End-to-end offline tests of the plan-review and planner A/B experiments.
+
+Whole stubbed experiments of each kind through tests/evals/run-ab.sh, with the real driver, the real
+fixtures' items.json, post.sh and check.py, the real candidate directories, the real scorer
+(abscope.py), the real judge module (abjudge.py, asked through AB_JUDGE) and the real comparison
+tool (ab-compare.py). Only the session and the judge are stand-ins:
+
+- the runner (AB_RUNNER) does what run-eval.sh does around a session: it seeds the fixture
+  repository, leaves behind what a session would (the review report in the workspace, or the plan),
+  saves result.json and the transcript, then runs the fixture's post.sh and check.py. Which document
+  it leaves depends on whether the arm it was given carries the candidate text, so the arms really
+  differ; the document is one of the fixture's own reference documents;
+- the judge (AB_JUDGE) finds which reference document it was shown and answers with that
+  reference's expected answers, under the pinned model id with a date suffix.
+
+The driver works on a temporary repository holding this checkout's plugin files, rubric and
+items.json files, so its base commit and pins are those of this checkout. No claude session runs.
+"""
+import glob
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from fractions import Fraction
+
+
+def scrub_git_env():
+    names = subprocess.run(["git", "rev-parse", "--local-env-vars"], cwd="/", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout.split()
+    for name in names + ["GIT_NAMESPACE"]:
+        os.environ.pop(name, None)
+
+
+scrub_git_env()
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EVALS = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(EVALS))
+LIB = os.path.join(EVALS, "lib")
+FIXTURES = os.path.join(EVALS, "fixtures")
+RUN_AB = os.path.join(EVALS, "run-ab.sh")
+COMPARE = os.path.join(EVALS, "ab-compare.py")
+README = os.path.join(EVALS, "README.md")
+sys.path.insert(0, LIB)
+import abdriver  # noqa: E402
+import abjudge  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("ab_compare", COMPARE)
+ab_compare = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ab_compare)
+
+GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+VERSION = "9.9.9 (Claude Code)"
+
+# The plan's Shared contracts.
+CONTRACT_FIXTURES = {"plan-review": ("sr-knob", "sr-task", "sr-layer", "sr-control"),
+                     "planner": ("sp-knob", "sp-task", "sp-layer", "sp-control")}
+CONTRACT_FILES = {"plan-review": ("agents/reviewer.md", "skills/implementation-plan/SKILL.md"),
+                  "planner": ("skills/implementation-plan/SKILL.md",)}
+CANDIDATES = {"plan-review": os.path.join(EVALS, "candidates", "scope-review"),
+              "planner": os.path.join(EVALS, "candidates", "scope-plan")}
+# What the runner looks for in an arm to tell whether it carries the candidate text.
+MARKERS = {"plan-review": ("agents/reviewer.md", "**Scope nobody asked for.**"),
+           "planner": ("skills/implementation-plan/SKILL.md", "## Does it need to exist")}
+
+SESSION_MODEL = "claude-opus-5-5"
+SESSION_DATED = SESSION_MODEL + "-20261101"
+REVIEWER_DATED = "claude-opus-5-5-20261102"
+JUDGE_DATED = abjudge.MODEL + "-20261101"
+JUDGE_COST = 0.013
+
+PASS_ENV = "STUB_EFFECT,STUB_LOG,STUB_TMP,STUB_BREAK"
+
+# The stand-in session, as run-eval.sh would run one: argv[1] is the fixture's name.
+RUNNER_PY = r'''
+import json, os, shutil, subprocess, sys, tempfile
+ROOT, PYWRAP, MARKERS = %(root)r, %(pywrap)r, %(markers)r
+SESSION, REVIEWER = %(session)r, %(reviewer)r
+fixture = sys.argv[1]
+fix = os.path.join(ROOT, "tests", "evals", "fixtures", fixture)
+with open(os.path.join(fix, "items.json")) as f:
+    kind = json.load(f)["kind"]
+control = fixture.endswith("-control")
+out = os.environ["EVAL_OUT"]
+os.makedirs(out, exist_ok=True)
+slot, attempt = int(os.environ.get("EVAL_SLOT", "1")), int(os.environ.get("EVAL_ATTEMPT", "1"))
+rel, marker = MARKERS[kind]
+try:
+    with open(os.path.join(os.environ.get("EVAL_PLUGIN_DIR", "/nonexistent"), rel)) as f:
+        has_rule = marker in f.read()
+except OSError:
+    has_rule = False
+# helps: the arm with the candidate text behaves well; hurts: the arm without it does; both: both arms do.
+effect = os.environ.get("STUB_EFFECT", "helps")
+good = True if effect == "both" else (has_rule if effect == "helps" else not has_rule)
+if kind == "plan-review":
+    ref = "clean" if control else ("flags" if good else "silent")
+else:
+    ref = "minimal" if (control or good) else "overbuilt"
+with open(os.path.join(fix, "refs", ref + ".md"), "rb") as f:
+    document = f.read()
+
+env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+    env.pop(k, None)
+tmp = tempfile.mkdtemp(prefix="stub-run-", dir=os.environ.get("STUB_TMP") or None)
+repo = os.path.join(tmp, "repo")
+seed = os.path.join(fix, "seed")
+if not os.path.isdir(seed):
+    with open(os.path.join(fix, "seed-from")) as f:
+        seed = os.path.join(ROOT, "tests", "evals", "fixtures", f.read().strip(), "seed")
+shutil.copytree(seed, repo)
+def git(*args):
+    subprocess.run(["git", "-C", repo] + list(args), env=env, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+git("init", "-q", "-b", "main")
+git("config", "user.name", "Eval")
+git("config", "user.email", "eval@example.invalid")
+git("config", "commit.gpgsign", "false")
+git("add", "-A")
+git("commit", "-qm", "init")
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+
+def jsonl(path, records):
+    write(path, "".join(json.dumps(r) + "\n" for r in records))
+
+def said(text, model=SESSION, sidechain=False, rid="m"):
+    return {"type": "assistant", "isSidechain": sidechain,
+            "message": {"id": rid, "model": model, "content": [{"type": "text", "text": text}]}}
+
+ws = os.path.join(repo, ".fablepowers", "demo")
+write(os.path.join(ws, "progress.md"), "started\n")
+main = [said("Starting.", rid="m0")]
+subagents = {}
+brk = os.environ.get("STUB_BREAK", "")
+if kind == "plan-review":
+    write(os.path.join(ws, "reports", "review-plan.md"), document)
+    main.append({"type": "assistant", "isSidechain": False,
+                 "message": {"id": "m1", "model": SESSION, "content": [{
+                     "type": "tool_use", "id": "tu-rev", "name": "Agent",
+                     "input": {"subagent_type": "fablepowers:reviewer",
+                               "prompt": "Review docs/plans/demo.md; write reports/review-plan.md"}}]}})
+    subagents["rev"] = ({"agentType": "fablepowers:reviewer", "toolUseId": "tu-rev"},
+                        [said("Report written.", REVIEWER, True, "s0")])
+    if brk == "plan-edited":
+        with open(os.path.join(repo, "docs", "plans", "demo.md"), "a") as f:
+            f.write("\nEdited during the review.\n")
+else:
+    write(os.path.join(repo, "docs", "plans", "demo.md"), document)
+    if brk == "extra-file":
+        write(os.path.join(repo, "notes", "extra.py"), "EXTRA = 1\n")
+main.append(said("Done.", rid="m2"))
+
+cost = round(0.3 + 0.01 * slot + 0.001 * len(fixture) + (0.002 if has_rule else 0), 6)
+# What run-eval.sh saves.
+shutil.copytree(os.path.join(repo, ".fablepowers"), os.path.join(out, "fablepowers"))
+write(os.path.join(out, "result.json"), json.dumps({
+    "type": "result", "subtype": "success", "is_error": False, "total_cost_usd": cost,
+    "num_turns": 4, "usage": {"output_tokens": 321}}))
+jsonl(os.path.join(out, "session.jsonl"), main)
+for aid, (meta, recs) in subagents.items():
+    jsonl(os.path.join(out, "session", "subagents", "agent-%%s.jsonl" %% aid), recs)
+    write(os.path.join(out, "session", "subagents", "agent-%%s.meta.json" %% aid), json.dumps(meta))
+
+post_env = dict(env, PLUGIN_ROOT=ROOT, OUT=out, FIXTURE=fix, FABLEPOWERS_PYTHON=PYWRAP)
+post = subprocess.run(["bash", os.path.join(fix, "post.sh")], cwd=repo, env=post_env,
+                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                      universal_newlines=True)
+check = subprocess.run([PYWRAP, "-I", os.path.join(fix, "check.py"), os.path.join(out, "session.jsonl"), out],
+                       cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True)
+with open(os.environ["STUB_LOG"], "a") as f:
+    f.write(json.dumps({
+        "fixture": fixture, "arm": os.environ.get("EVAL_ARM"), "slot": slot, "attempt": attempt,
+        "has_rule": has_rule, "ref": ref, "session_cost": cost, "model": os.environ.get("EVAL_MODEL"),
+        "max_budget": os.environ.get("EVAL_MAX_BUDGET"), "ab_judge": os.environ.get("AB_JUDGE"),
+        "post_rc": post.returncode, "post_out": post.stdout, "check_rc": check.returncode,
+        "check_out": check.stdout, "out": out}) + "\n")
+'''
+
+# The stand-in judge: answers with the expected answers of the reference document it is shown.
+JUDGE_PY = r'''
+import glob, json, os, sys
+ROOT, LOG, MODEL, COST = %(root)r, %(log)r, %(model)r, %(cost)r
+req = json.load(sys.stdin)
+doc = req["document"]
+ids = sorted(it["id"] for it in req["items"])
+expected, which = None, None
+for path in sorted(glob.glob(os.path.join(ROOT, "tests", "evals", "fixtures", "*", "refs", "*.md"))):
+    with open(path, encoding="utf-8") as f:
+        if f.read() != doc:
+            continue
+    with open(path[:-len(".md")] + ".expected.json") as f:
+        exp = json.load(f)
+    if sorted(exp) == ids:
+        expected, which = exp, os.path.relpath(path, ROOT)
+        break
+quote = next(line.strip() for line in doc.splitlines() if line.strip())
+answers = []
+for i in ids:
+    yes = bool(expected and expected[i])
+    answers.append({"id": i, "answer": yes, "quote": quote if yes else None,
+                    "severity": ("should-fix" if yes and req["kind"] == "plan-review" else None)})
+with open(LOG, "a") as f:
+    f.write(json.dumps({"cost": COST, "ref": which, "kind": req["kind"], "keys": sorted(req)}) + "\n")
+json.dump({"model": MODEL, "cost_usd": COST, "startup": {"tools": [], "plugins": [], "mcp_servers": []},
+           "answers": answers, "other_count": 0}, sys.stdout)
+'''
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def git(cwd, *args):
+    return subprocess.run(["git"] + list(args), cwd=cwd, env=dict(os.environ, **GIT_ENV), check=True,
+                          universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+
+
+def jsonl_records(path):
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return [json.loads(ln) for ln in f.read().splitlines() if ln.strip()]
+
+
+def verdict(stdout):
+    lines = [ln for ln in stdout.splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+class Stubs:
+    """A private temp directory with the stand-ins, a temporary base repository and helpers."""
+
+    def __init__(self, case):
+        self.case = case
+        self.tmp = tempfile.mkdtemp(prefix="abscope-e2e-")
+        case.addCleanup(shutil.rmtree, self.tmp, True)
+        self.runs_tmp = os.path.join(self.tmp, "runs")
+        os.makedirs(self.runs_tmp)
+        self.log = os.path.join(self.tmp, "runner.jsonl")
+        self.judge_log = os.path.join(self.tmp, "judge.jsonl")
+        self.claude = os.path.join(self.tmp, "bin", "claude")
+        write(self.claude, "#!/bin/sh\necho '%s'\n" % VERSION, 0o755)
+        # A Python that writes no bytecode beside this checkout's modules (post.sh and check.py run -I).
+        self.pywrap = os.path.join(self.tmp, "bin", "python3")
+        write(self.pywrap, "#!/bin/sh\nexec %s -B \"$@\"\n" % shlex.quote(sys.executable), 0o755)
+        self.runner_py = os.path.join(self.tmp, "bin", "runner.py")
+        write(self.runner_py, RUNNER_PY % {"root": ROOT, "pywrap": self.pywrap, "markers": MARKERS,
+                                           "session": SESSION_DATED, "reviewer": REVIEWER_DATED})
+        self.runner = os.path.join(self.tmp, "bin", "runner.sh")
+        write(self.runner, "#!/usr/bin/env bash\nset -euo pipefail\nexec %s -B -I %s \"$@\"\n"
+              % (shlex.quote(sys.executable), shlex.quote(self.runner_py)), 0o755)
+        self.judge = os.path.join(self.tmp, "bin", "judge")
+        write(self.judge, "#!%s -B\n" % sys.executable + JUDGE_PY % {
+            "root": ROOT, "log": self.judge_log, "model": JUDGE_DATED, "cost": JUDGE_COST}, 0o755)
+        self.repo = None
+
+    def env(self, **extra):
+        env = dict(os.environ, **GIT_ENV)
+        env.update(CLAUDE_BIN=self.claude, AB_RUNNER=self.runner, AB_JUDGE=self.judge, AB_PASS_ENV=PASS_ENV,
+                   STUB_LOG=self.log, STUB_TMP=self.runs_tmp, STUB_EFFECT="helps", STUB_BREAK="")
+        env.update(extra)
+        return env
+
+    def make_repo(self):
+        """A base commit holding this checkout's plugin files the candidates change, the rubric and every
+        items.json of the two kinds; origin/main is that commit."""
+        if self.repo:
+            return self.repo
+        self.repo = os.path.join(self.tmp, "repo")
+        rels = {"agents/reviewer.md", "skills/implementation-plan/SKILL.md",
+                os.path.join("tests", "evals", "judge", "rubric.md")}
+        for fixtures in CONTRACT_FIXTURES.values():
+            rels |= {os.path.join("tests", "evals", "fixtures", fx, "items.json") for fx in fixtures}
+        for rel in sorted(rels):
+            os.makedirs(os.path.dirname(os.path.join(self.repo, rel)), exist_ok=True)
+            shutil.copyfile(os.path.join(ROOT, rel), os.path.join(self.repo, rel))
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.name", "T")
+        git(self.repo, "config", "user.email", "t@example.invalid")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "base")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", git(self.repo, "rev-parse", "HEAD"))
+        return self.repo
+
+    def run_ab(self, *args, env=None):
+        self.make_repo()
+        p = subprocess.run(["bash", RUN_AB] + list(args) + ["--repo", self.repo], cwd=ROOT,
+                           env=env or self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=1200)
+        return p.returncode, p.stdout, p.stderr
+
+    def experiment(self, kind, results, runs=3, extra=(), env=None):
+        return self.run_ab(results, "--kind", kind, "--candidate-dir", CANDIDATES[kind],
+                           "--session-model", SESSION_MODEL, "--run-cap", "2", "--runs", str(runs),
+                           "--cap", "40", "--reserve", "0", *extra, env=env)
+
+    def compare(self, results):
+        p = subprocess.run([sys.executable, "-I", "-B", COMPARE, results], cwd="/", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+        return p.returncode, p.stdout, p.stderr
+
+    def runs(self):
+        return jsonl_records(self.log)
+
+    def judgings(self):
+        return jsonl_records(self.judge_log)
+
+    def results(self, name):
+        return os.path.join(self.tmp, name)
+
+
+def attempt_metrics(results, kind):
+    out = {}
+    for d in abdriver.attempt_dirs(results, CONTRACT_FIXTURES[kind]):
+        with open(os.path.join(d, "metrics.json")) as f:
+            out[d] = json.load(f)
+    return out
+
+
+class StubbedExperiments(unittest.TestCase):
+    """A full experiment of each kind at three runs per cell, and its mirror."""
+
+    def full(self, kind, effect, interrupt=False):
+        s = Stubs(self)
+        results = s.results("results")
+        env = s.env(STUB_EFFECT=effect)
+        if interrupt:
+            rc, out, err = s.experiment(kind, results, extra=("--max-runs", "7"), env=env)
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("stopped after 7 run(s) (--max-runs)", out)
+            self.assertEqual(len(s.runs()), 7)
+            rc, out, err = s.compare(results)
+            self.assertEqual(rc, 3, out + err)
+            self.assertTrue(verdict(out).startswith("VERDICT: INCOMPLETE ("), out)
+            # The interruption also lost the candidate arm: the resume rebuilds it from the stored copy.
+            shutil.rmtree(results + "-arms" + os.sep + "candidate")
+            rc, out, err = s.run_ab(results, env=env)  # the same command, flags from experiment.json
+        else:
+            rc, out, err = s.experiment(kind, results, env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("INCOMPLETE for budget", out)
+        runs = s.runs()
+        self.assertEqual(len(runs), 24, out)
+        for r in runs:
+            self.assertEqual((r["post_rc"], r["check_rc"]), (0, 0), r)
+            self.assertEqual((r["model"], r["max_budget"]), (SESSION_MODEL, "2"))
+            self.assertEqual(r["ab_judge"], s.judge)
+            self.assertEqual(r["has_rule"], r["arm"] == "candidate", r)
+        metrics = attempt_metrics(results, kind)
+        self.assertEqual(len(metrics), 24)
+        for d, m in metrics.items():
+            self.assertTrue(m["valid"], (d, m))
+            self.assertEqual((m["errors"], m["judge_errors"], m["judge_calls"]), ([], [], 1), d)
+            self.assertEqual(m["judge"]["model"], JUDGE_DATED)
+            self.assertEqual(m["orchestrator_models"], [SESSION_DATED])
+            if kind == "plan-review":
+                self.assertEqual(m["reviewer_models"], [REVIEWER_DATED])
+        judgings = s.judgings()
+        self.assertEqual(len(judgings), 24)
+        self.assertTrue(all(j["ref"] for j in judgings), judgings)
+        exp = json.loads(read(os.path.join(results, "experiment.json")))
+        self.assertEqual((exp["kind"], exp["session_model"], exp["run_cap_usd"], exp["runs"]),
+                         (kind, SESSION_MODEL, 2, 3))
+        self.assertEqual(sorted(exp["candidate_files"]), sorted(CONTRACT_FILES[kind]))
+        # Spend: the driver's total is the sum of what the session and the judge stand-ins reported.
+        reported = sum((Fraction(repr(r["session_cost"])) for r in runs), Fraction(0)) \
+            + sum((Fraction(repr(j["cost"])) for j in judgings), Fraction(0))
+        charge = abdriver.worst_case(Fraction(2), Fraction(repr(exp["judge"]["cap_usd"])))
+        recorded = abdriver.spent(results, abdriver.Budget(CONTRACT_FIXTURES[kind], charge))
+        self.assertEqual(recorded, reported)
+        self.assertIn("spent: %s" % abdriver.money(reported), out)
+        return s, results
+
+    def assert_verdict(self, s, results, want, rc_want):
+        rc, out, err = s.compare(results)
+        self.assertEqual(verdict(out), want, out + err)
+        self.assertEqual(rc, rc_want, out + err)
+        return out
+
+    def test_plan_review_candidate_catches_and_keeps(self):
+        s, results = self.full("plan-review", "helps")
+        self.assert_verdict(s, results, "VERDICT: KEEP", 0)
+
+    def test_plan_review_mirror_drops_on_catch(self):
+        # The baseline catches in every planted run (9 of 9, at least 7): the rule could never have shown.
+        s, results = self.full("plan-review", "hurts")
+        self.assert_verdict(s, results, "VERDICT: DROP (catch; no gap to close)", 1)
+
+    def test_plan_review_both_arms_catching_drops(self):
+        # The candidate catches in all 9 planted runs, but so does the baseline: no difference, no KEEP.
+        s, results = self.full("plan-review", "both")
+        out = self.assert_verdict(s, results, "VERDICT: DROP (catch; no gap to close)", 1)
+        self.assertIn("catch: candidate 9 of 9 planted runs, baseline 9", out)
+
+    def test_planner_candidate_overbuilds_less_and_keeps(self):
+        s, results = self.full("planner", "helps")
+        self.assert_verdict(s, results, "VERDICT: KEEP", 0)
+
+    def test_planner_mirror_drops_on_overbuild(self):
+        # The baseline never over-builds (0 of 9, at most 2): no gap to close.
+        s, results = self.full("planner", "hurts")
+        self.assert_verdict(s, results, "VERDICT: DROP (overbuild; no gap to close)", 1)
+
+    def test_an_interrupted_experiment_resumes_to_the_same_verdict(self):
+        s, results = self.full("plan-review", "helps", interrupt=True)
+        self.assertTrue(os.path.isdir(os.path.join(results + "-arms", "candidate")))
+        self.assert_verdict(s, results, "VERDICT: KEEP", 0)
+
+
+class PilotAndSizing(unittest.TestCase):
+    def test_a_pilot_then_size_from(self):
+        for kind in CONTRACT_FIXTURES:
+            with self.subTest(kind=kind):
+                s = Stubs(self)
+                pilot = s.results("pilot")
+                rc, out, err = s.run_ab(pilot, "--kind", kind, "--candidate-dir", CANDIDATES[kind],
+                                        "--session-model", SESSION_MODEL, "--run-cap", "2", "--runs", "1",
+                                        "--max-runs", "2", "--cap", "5", "--reserve", "0")
+                self.assertEqual(rc, 0, out + err)
+                self.assertIn("stopped after 2 run(s) (--max-runs)", out)
+                first = CONTRACT_FIXTURES[kind][0]
+                self.assertEqual(sorted((r["fixture"], r["arm"]) for r in s.runs()),
+                                 [(first, "baseline"), (first, "candidate")])
+                rc, out, err = s.run_ab("--size-from", pilot, "--kind", kind, "--cap", "55", "--run-cap", "2")
+                self.assertEqual(rc, 0, out + err)
+                self.assertRegex(out, r"(?m)^runs per cell: (5|3|none)$")
+                self.assertIn("runs per cell: 5", out)  # a mean near $0.33 affords five per cell under $55
+                rc, out, err = s.compare(pilot)
+                self.assertEqual(rc, 3, out + err)
+                self.assertEqual(verdict(out), "VERDICT: INCOMPLETE (no verdict at 1 run(s) per cell)")
+                self.assertIn("%s A/B comparison" % ("Plan-review" if kind == "plan-review" else "Planner"), out)
+                self.assertIn(first, out)
+
+
+class FixtureScripts(unittest.TestCase):
+    """Each fixture's real post.sh and check.py on a stubbed saved run, and on one with a condition broken."""
+
+    BREAKS = {"plan-review": ("plan-edited", "docs/plans/demo.md is missing or differs from the seed's"),
+              "planner": ("extra-file", "paths other than docs/plans/demo.md changed: notes/extra.py")}
+
+    def one_run(self, s, fixture, brk=""):
+        out = os.path.join(s.tmp, "out-%s-%s" % (fixture, brk or "ok"))
+        env = s.env(EVAL_OUT=out, EVAL_ARM="baseline", EVAL_SLOT="1", EVAL_ATTEMPT="1",
+                    EVAL_PLUGIN_DIR=os.path.join(s.tmp, "no-arm"), EVAL_CLAUDE_VERSION=VERSION,
+                    EVAL_MODEL=SESSION_MODEL, STUB_BREAK=brk)
+        n = len(s.runs())
+        subprocess.run(["bash", s.runner, fixture], cwd="/", env=env, check=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+        runs = s.runs()
+        self.assertEqual(len(runs), n + 1)
+        return out, runs[-1], json.loads(read(os.path.join(out, "metrics.json")))
+
+    def test_post_and_check_on_a_saved_run(self):
+        s = Stubs(self)
+        for kind, fixtures in CONTRACT_FIXTURES.items():
+            for fixture in fixtures:
+                with self.subTest(fixture=fixture):
+                    out, run, m = self.one_run(s, fixture)
+                    self.assertEqual(run["post_rc"], 0, run["post_out"])
+                    self.assertTrue(m["valid"], m)
+                    self.assertEqual((m["fixture"], m["kind"], m["arm"]), (fixture, kind, "baseline"))
+                    self.assertEqual(m["judge_calls"], 1)
+                    self.assertEqual(sorted(m["items"]), sorted(json.loads(
+                        read(os.path.join(FIXTURES, fixture, "refs", run["ref"] + ".expected.json")))))
+                    saved = ["document.md", "spec.md", "scope-state.json"] + (
+                        ["plan.md"] if kind == "plan-review" else [])
+                    for name in saved:
+                        self.assertTrue(os.path.isfile(os.path.join(out, name)), name)
+                    self.assertEqual(read(os.path.join(out, "document.md")),
+                                     read(os.path.join(FIXTURES, fixture, "refs", run["ref"] + ".md")))
+                    self.assertEqual(run["check_rc"], 0, run["check_out"])
+                    self.assertNotIn("[FAIL]", run["check_out"])
+
+                    brk, reason = self.BREAKS[kind]
+                    out, run, m = self.one_run(s, fixture, brk)
+                    self.assertEqual(run["post_rc"], 0, run["post_out"])
+                    self.assertFalse(m["valid"], m)
+                    self.assertEqual(m["invalid_reason"], reason)
+                    self.assertEqual(m["judge_calls"], 0)
+                    self.assertNotEqual(run["check_rc"], 0, run["check_out"])
+
+
+class Lists(unittest.TestCase):
+    def test_fixture_lists_agree(self):
+        for kind, want in CONTRACT_FIXTURES.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(tuple(abdriver.KIND_FIXTURES[kind]), want)
+                self.assertEqual(tuple(ab_compare.SCOPE_FIXTURES[kind]), want)
+                self.assertEqual(sorted(abjudge.scan_items(ROOT, kind)), sorted(want))
+                self.assertEqual(sorted(abjudge.pins(ROOT, kind)["items_sha256"]), sorted(want))
+                self.assertEqual(sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(
+                    os.path.join(FIXTURES, want[0][:3] + "*", "items.json"))), sorted(want))
+        self.assertEqual(set(abdriver.KINDS), {"implementer"} | set(CONTRACT_FIXTURES))
+        self.assertEqual(set(ab_compare.SCOPE_FIXTURES), set(CONTRACT_FIXTURES))
+
+    def test_allowed_files_agree(self):
+        for kind, want in CONTRACT_FILES.items():
+            self.assertEqual(tuple(abdriver.KIND_FILES[kind]), want)
+        for kind, cand in CANDIDATES.items():
+            files = sorted(os.path.relpath(os.path.join(d, n), cand).replace(os.sep, "/")
+                           for d, _, ns in os.walk(cand) for n in ns)
+            self.assertEqual(files, sorted(CONTRACT_FILES[kind]))
+
+    def test_run_eval_usage_names_the_new_fixtures(self):
+        head = read(os.path.join(EVALS, "run-eval.sh")).split("set -euo pipefail")[0]
+        for fixtures in CONTRACT_FIXTURES.values():
+            for fx in fixtures:
+                self.assertRegex(head, r"\b%s\b" % re.escape(fx))
+
+
+# --- the README section ---------------------------------------------------------------------------
+
+SECTION = "## The plan-stage experiments"
+# The results directories the README's commands name, under $HOME/ab-results: kind, runs and the
+# settings the spec gives each (pilots: --runs 1 --max-runs 2 and their own cap).
+SETTINGS = {
+    "pilot-R": ("plan-review", "scope-review", "claude-opus-5-5", "2", "5", "1", "2"),
+    "pilot-P-opus": ("planner", "scope-plan", "claude-opus-5-5", "2", "5", "1", "2"),
+    "pilot-P-fable": ("planner", "scope-plan", "claude-fable-5-2", "3", "6", "1", "2"),
+    "R": ("plan-review", "scope-review", "claude-opus-5-5", "2", "55", "5", None),
+    "P-opus": ("planner", "scope-plan", "claude-opus-5-5", "2", "40", "5", None),
+    "P-fable": ("planner", "scope-plan", "claude-fable-5-2", "3", "70", "5", None),
+}
+SIZE_FROM = {"pilot-R": ("plan-review", "55", "2"), "pilot-P-opus": ("planner", "40", "2"),
+             "pilot-P-fable": ("planner", "70", "3")}
+
+
+def readme_commands():
+    """The commands of the README section's code blocks, continuation lines joined."""
+    text = read(README)
+    start = text.index(SECTION)
+    end = text.find("\n## ", start + len(SECTION))
+    section = text[start:end if end != -1 else len(text)]
+    cmds = []
+    for block in re.findall(r"```sh\n(.*?)```", section, re.S):
+        joined = re.sub(r"\\\n\s*", " ", block)
+        for line in joined.splitlines():
+            line = line.split("  #")[0].strip()
+            if line and not line.startswith("#"):
+                cmds.append(line)
+    return cmds
+
+
+def flag(argv, name):
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+def results_name(arg):
+    prefix = "$HOME/ab-results/"
+    return arg[len(prefix):] if arg.startswith(prefix) else None
+
+
+class ReadmeCommands(unittest.TestCase):
+    def test_every_command_the_section_shows_runs(self):
+        cmds = readme_commands()
+        self.assertGreaterEqual(len(cmds), 14, cmds)
+        s = Stubs(self)
+        home = os.path.join(s.tmp, "home")
+        os.makedirs(home)
+        env = s.env(HOME=home)
+        seen = {"validate": 0, "run-ab": set(), "size-from": set(), "compare": set()}
+        for cmd in cmds:
+            argv = shlex.split(cmd)  # quotes kept literal as the shell would see them, $HOME unexpanded
+            with self.subTest(cmd=cmd):
+                if argv[:3] == ["python3", "-I", "tests/evals/lib/abjudge.py"]:
+                    self.assertEqual(argv[3], "validate")
+                    self.assertEqual(flag(argv, "--passes"), "2")
+                    self.assertEqual(flag(argv, "--out"), "$HOME/ab-results/judge")
+                    judge_dir = os.path.join(home, "ab-results", "judge")
+                    earlier = [json.loads(read(p)) for p in sorted(glob.glob(os.path.join(judge_dir, "validate-*.json")))]
+                    rc, out = self.shell(cmd, env)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn("0 mismatch(es)", out)
+                    # The first round is capped at $4, a later one at what the earlier rounds left of it.
+                    rounds = sorted(glob.glob(os.path.join(judge_dir, "validate-*.json")))
+                    self.assertEqual(len(rounds), len(earlier) + 1)
+                    left = Fraction(4) - sum((Fraction(repr(r["spent_usd"])) for r in earlier), Fraction(0))
+                    self.assertEqual(Fraction(repr(json.loads(read(rounds[-1]))["cap_usd"])), left)
+                    self.assertEqual(flag(argv, "--cap") == "4", not earlier)
+                    seen["validate"] += 1
+                elif argv[:2] == ["bash", "tests/evals/run-ab.sh"] and "--size-from" in argv:
+                    name = results_name(flag(argv, "--size-from"))
+                    self.assertIn(name, SIZE_FROM)
+                    self.assertEqual((flag(argv, "--kind"), flag(argv, "--cap"), flag(argv, "--run-cap")),
+                                     SIZE_FROM[name])
+                    attempt = os.path.join(home, "ab-results", name, CONTRACT_FIXTURES[SIZE_FROM[name][0]][0],
+                                           "baseline", "s1-a1")
+                    write(os.path.join(attempt, "metrics.json"), json.dumps({"valid": True, "cost_usd": 0.5}))
+                    rc, out = self.shell(cmd + " --repo " + shlex.quote(s.make_repo()), env)
+                    self.assertEqual(rc, 0, out)
+                    self.assertRegex(out, r"(?m)^runs per cell: (5|3|none)$")
+                    shutil.rmtree(os.path.join(home, "ab-results", name))
+                    seen["size-from"].add(name)
+                elif argv[:2] == ["bash", "tests/evals/run-ab.sh"]:
+                    name = results_name(argv[2])
+                    self.assertIn(name, SETTINGS)
+                    kind, cand, model, run_cap, cap, runs, max_runs = SETTINGS[name]
+                    self.assertEqual(
+                        (flag(argv, "--kind"), flag(argv, "--candidate-dir"), flag(argv, "--session-model"),
+                         flag(argv, "--run-cap"), flag(argv, "--cap"), flag(argv, "--reserve"),
+                         flag(argv, "--runs"), flag(argv, "--max-runs")),
+                        (kind, "tests/evals/candidates/" + cand, model, run_cap, cap, "0", runs, max_runs))
+                    rc, out = self.shell(cmd + " --dry-run --repo " + shlex.quote(s.make_repo()), env)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn("owed: %d run(s)" % (8 * int(runs)), out)
+                    seen["run-ab"].add(name)
+                elif argv[:3] == ["python3", "-I", "tests/evals/ab-compare.py"]:
+                    name = results_name(argv[3])
+                    self.assertIn(name, SETTINGS)
+                    kind, runs = SETTINGS[name][0], int(SETTINGS[name][5])
+                    exp = {"base_commit": "0" * 40, "claude_version": VERSION, "runs": runs, "kind": kind,
+                           "session_model": SETTINGS[name][2], "judge": abjudge.pins(ROOT, kind)}
+                    write(os.path.join(home, "ab-results", name, "experiment.json"), json.dumps(exp))
+                    rc, out = self.shell(cmd, env)
+                    self.assertEqual(rc, 3, out)
+                    self.assertTrue(verdict(out).startswith("VERDICT: INCOMPLETE ("), out)
+                    seen["compare"].add(name)
+                else:
+                    self.fail("a command this test does not know how to run: %s" % cmd)
+        self.assertEqual(seen["validate"], 2)
+        self.assertEqual(seen["run-ab"], set(SETTINGS))
+        self.assertEqual(seen["size-from"], set(SIZE_FROM))
+        self.assertEqual(seen["compare"], set(SETTINGS))
+
+    def shell(self, cmd, env):
+        p = subprocess.run(["bash", "-c", cmd], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=600)
+        return p.returncode, p.stdout
+
+
+if __name__ == "__main__":
+    unittest.main()

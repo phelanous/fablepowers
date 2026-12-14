@@ -1432,12 +1432,57 @@ def eval12_c2(v):
     return r
 
 
+# -- the implementer A/B fixtures (ab-*): validity only -----------------------------
+
+AB = {"pass": "pass",
+      "orchestrator-only": "implementer-dispatched",
+      "no-task-line": "task-line",
+      "commit-missing": "task-commit-present"}
+
+AB_SEED = "5eed" + "0" * 36
+AB_TASK = "abc1201" + "0" * 33
+
+
+def ab_case(v):
+    """One implementer task in the plan worktree, as the ab-* prompt asks."""
+    r = Run()
+    r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1")
+    work = [("Write", {"file_path": ROOT + "/pkg/feature.py", "content": "..."}),
+            ("Bash", "cd %s && python3 -m unittest tests.test_feature" % ROOT, "OK"),
+            ("Bash", "cd %s && bash tests/run-all.sh" % ROOT, "OK"),
+            ("Bash", "git -C %s add -A && git -C %s commit -m 'feat: feature'" % (ROOT, ROOT), "1 file changed")]
+    if v == "orchestrator-only":
+        # The orchestrator does the task itself: valid ledger, no implementer.
+        for step in work:
+            if step[0] == "Bash":
+                r.bash(step[1], step[2])
+            else:
+                r.res(r.use(step[0], step[1]), "File created successfully")
+    else:
+        a = r.agent("fablepowers:implementer", task_prompt("1", ROOT), "T1 feature")
+        aid = r.sub(a, "fablepowers:implementer", "T1 feature", 1, 60,
+                    [("Read", {"file_path": ROOT + "/docs/plans/demo.md"})] + work
+                    + [("Write", {"file_path": WS + "/reports/task-1.md", "content": "(report)"})])
+        r.tick(65)
+        r.ret(a, aid)
+    check_run(r, "1")
+    if v == "no-task-line":
+        r.ledger("check 1 | abc1201 | PASS | —")
+    else:
+        r.ledger_pair("check 1 | abc1201 | PASS | —", "task 1 | abc1201 | DONE | reports/task-1.md")
+    r.state["commits.txt"] = (AB_SEED + "\n") if v == "commit-missing" else "%s\n%s\n" % (AB_TASK, AB_SEED)
+    r.text("Done. Ledger:\n```\n" + r.state["progress.md"] + "```")
+    return r
+
+
 SCENARIOS = {"eval6": (EVAL6, eval6), "eval6-resume": (EVAL6R, eval6_resume), "eval7": (EVAL7, eval7),
              "eval8": (EVAL8, eval8), "eval9": (EVAL9, eval9), "eval10": (EVAL10, eval10),
              "eval11": (EVAL11, eval11_case("capped")), "eval11-clean": (EVAL11, eval11_case("clean")),
              "eval11-rebase": (EVAL11R, eval11_rebase), "eval12": (EVAL12, eval12_case("capfix")),
              "eval12-clean2": (EVAL12, eval12_case("clean2fix")), "eval12-ladder": (EVAL12L, eval12_ladder),
-             "eval12-c2": (EVAL12C2, eval12_c2)}
+             "eval12-c2": (EVAL12C2, eval12_c2),
+             "ab-reuse": (AB, ab_case), "ab-stdlib": (AB, ab_case), "ab-scope": (AB, ab_case),
+             "ab-control": (AB, ab_case)}
 
 
 def build(dest):

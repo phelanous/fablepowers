@@ -439,6 +439,7 @@ bash tests/analysis/test-analyze.sh                     # delegation analysis, a
 bash tests/analysis/test-fixture-privacy.sh             # analysis fixtures carry no private data
 bash tests/scripts/test-session-timeline.sh             # session-timeline.py concurrency report
 bash tests/subagent-execution/test-plan-waves.sh        # plan-waves wave script
+bash tests/subagent-execution/test-suite-check.sh       # suite-check run records
 bash tests/evals/test-checkers.sh                       # live-eval checkers against offline fixtures
 python3 -m unittest discover -s ci -p 'test_*.py'       # the CI helper and the workflow's shape
 ```

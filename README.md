@@ -301,14 +301,14 @@ On Codex they resolve as described in
 |---|---|
 | `fablepowers:workflow` | The map. Start substantive dev work here; it routes to everything below. |
 | `fablepowers:design-spec` | Turn an idea into a written design through dialogue, scaled to the size of the work. Asks which platform, language and library choices the user wants to own. Substantial specs get a **builder check** — a fresh reviewer lists what a builder would still have to guess, and the build-changing questions go to the user in one round. Ends with a phone-readable design brief and a two-option approval ask — the user's explicit yes, never inferred from an answer to a design question, and enforced by the approval gate. |
-| `fablepowers:implementation-plan` | Turn the approved spec into an interface-level plan: contracts, invariants, test obligations per task. No code in the plan. A **Review Focus** section names up to five spec-implied inputs no task tests yet, each assigned to the task that owns the code; plan review checks it. |
-| `fablepowers:subagent-execution` | Dispatch one fresh implementer agent per plan task. The orchestrator coordinates and spot-checks; it does not implement. Tasks the plan marks independent run in parallel by default (waves from the `plan-waves` script, up to the plan's Max parallel, default 4), each in its own task worktree under `.worktrees/` on an `fp/<plan-key>/t<id>` branch; the orchestrator merges each back with `--no-ff`, hands any conflict to an implementer, and runs the full suite after each merge. Dispatches name the plan path and task heading instead of pasting the task; agents write full reports to files and return at most 15 lines; a progress ledger lets a resumed session skip finished tasks. |
-| `fablepowers:behavioral-testing` | Every spec behavior gets a test, and you break the behavior to watch that test fail. Ordering is free; the mutation check is not. |
-| `fablepowers:integration-review` | **Rigid gate.** Before any merge, a fresh-context adversarial reviewer hunts the integration seams — inert knobs, migration/model parity, deployment config, contract drift. It gets a review package diffed from the merge-base, ends its report with what it declined to judge, and the orchestrator closes with the **Rulings I made** on the user's behalf. Each review cycle gets two re-reviews by a fresh reviewer; a fix after those gets the orchestrator's own escalation review, and after two escalation reviews that each find a must-fix the orchestrator asks the user whether to keep going, accept what remains or rethink; only keep going or accept answers it, and the question stays open until one does. Any commit past the reviewed head (follow-up work, a non-identical rebase) gets a new review cycle before merge. |
-| `fablepowers:verify-done` | **Rigid gate.** No "done", "fixed", or "passing" without running the command now and reading the output. |
+| `fablepowers:implementation-plan` | Turn the approved spec into an interface-level plan: contracts, invariants, test obligations per task. No code in the plan. A **Review Focus** section names up to five spec-implied inputs no task tests yet, each assigned to the task that owns the code; plan review checks it. Each task names its `**Existing tests:**` files; the plan may name a `quick suite` and an `affected tests` command, and pin the mode with a `**Suite mode:**` header line (see [Fast and slow mode](#fast-and-slow-mode)). |
+| `fablepowers:subagent-execution` | Dispatch one fresh implementer agent per plan task. The orchestrator coordinates and spot-checks; it does not implement. Tasks the plan marks independent run in parallel by default (waves from the `plan-waves` script, up to the plan's Max parallel, default 4), each in its own task worktree under `.worktrees/` on an `fp/<plan-key>/t<id>` branch; the orchestrator merges each back with `--no-ff`, hands any conflict to an implementer, and runs the full suite after each merge, or in slow mode once per batch of merges. Every orchestrator full-suite run goes through the `suite-check` helper, which records it by tree; a baseline run before the first dispatch picks fast or slow mode. Dispatches name the plan path and task heading instead of pasting the task; agents write full reports to files and return at most 15 lines; a progress ledger lets a resumed session skip finished tasks. |
+| `fablepowers:behavioral-testing` | Every spec behavior gets a test, and you break the behavior to watch that test fail. Ordering is free; the mutation check is not. Before commit an implementer runs the full suite in fast mode, and in slow mode its named tests plus the quick suite or the affected command. |
+| `fablepowers:integration-review` | **Rigid gate.** Before any merge, a fresh-context adversarial reviewer hunts the integration seams — inert knobs, migration/model parity, deployment config, contract drift. It gets a review package diffed from the merge-base, ends its report with what it declined to judge, and the orchestrator closes with the **Rulings I made** on the user's behalf. Each review cycle gets two re-reviews by a fresh reviewer; a fix after those gets the orchestrator's own escalation review, and after two escalation reviews that each find a must-fix the orchestrator asks the user whether to keep going, accept what remains or rethink; only keep going or accept answers it, and the question stays open until one does. Any commit past the reviewed head (follow-up work, a non-identical rebase) gets a new review cycle before merge. In slow mode the reviewer cites the orchestrator's recorded suite run for the tree under review instead of rerunning the suite. |
+| `fablepowers:verify-done` | **Rigid gate.** No "done", "fixed", or "passing" without running the command now and reading the output. In the work of a plan with a baseline record, a run record for this exact tree on a clean working tree, its log and exit status read now, counts for "tests pass"; memory of a run never does. |
 | `fablepowers:systematic-debugging` | Vendored from superpowers v7.0.0, unchanged in substance. |
-| `fablepowers:using-git-worktrees` | Vendored from superpowers v7.0.0. Adapted: an `implementation-plan` worktree request counts as consent; worktrees go under the project root. |
-| `fablepowers:finishing-a-development-branch` | Vendored from superpowers v7.0.0. Adapted: PRs via `gh`, `fj` (Forgejo) or `glab`; cleanup only removes worktrees under the project root's `.worktrees/` or `worktrees/`, never host-owned ones. |
+| `fablepowers:using-git-worktrees` | Vendored from superpowers v7.0.0. Adapted: an `implementation-plan` worktree request counts as consent; worktrees go under the project root; the baseline test run is skipped for a plan whose own baseline check stands in for it. |
+| `fablepowers:finishing-a-development-branch` | Vendored from superpowers v7.0.0. Adapted: PRs via `gh`, `fj` (Forgejo) or `glab`; cleanup only removes worktrees under the project root's `.worktrees/` or `worktrees/`, never host-owned ones; Step 1 cites a run record for the exact tree, when one exists, instead of rerunning the suite. |
 
 The approval ask is preceded by a short plain-language brief — what changes,
 the decisions made, the risk, and when the spec is worth opening — so it can be
@@ -362,6 +362,41 @@ The usual path: `workflow` → `design-spec` (approval) → `implementation-plan
 `integration-review` (gate) → `verify-done` (gate) →
 `finishing-a-development-branch`.
 
+### Fast and slow mode
+
+How often a plan runs the full suite depends on how long the suite takes on
+this machine. Before the first dispatch the orchestrator runs the full suite
+once on the plan branch (the **baseline**) through the `suite-check` helper
+(`skills/subagent-execution/suite-check`), which records each run with the
+tree it ran on, its exit status, its time and whether the working tree was
+clean. A baseline that fails stops the plan: nothing is dispatched until the
+suite is green.
+
+- **Fast mode** (the baseline took 180 seconds or less): as in 0.8.2.
+  Implementers run the full suite before they commit, every merge gets its
+  own check, and reviewers rerun the suite themselves.
+- **Slow mode** (it took longer): no implementer runs the full suite. Each
+  runs its task's named tests (its `**Existing tests:**` files plus the test
+  files it adds or changes), plus the plan's quick suite (its `quick suite`
+  line, else its `pre-commit suite`) when the orchestrator timed it and found
+  it usable, otherwise the plan's affected-tests command when it names one.
+  Merges are checked in batches, one full-suite run per batch; after a failed
+  batch the next batch is one merge. Before each review round the tree under
+  review gets a recorded green run, and the reviewer cites it instead of
+  rerunning the suite. The closing summary gives the baseline time, the
+  number and total time of the orchestrator's full-suite runs, and the failed
+  checks.
+
+`FABLEPOWERS_SUITE_THRESHOLD_SECONDS` overrides the 180-second threshold (a
+positive integer). A plan header line `**Suite mode:** fast` or
+`**Suite mode:** slow` pins the mode; the baseline still runs. In both modes
+the orchestrator asks `suite-check find` before running the suite itself, and
+cites the record instead when one passed on the same tree with a clean working
+tree, so `verify-done` and `finishing-a-development-branch` do not rerun a
+suite that already passed on that tree. The mode is per plan and per machine:
+the workspace is local, so another machine measures its own baseline. A
+resumed session that started under 0.8.x stays in fast mode with no baseline.
+
 ## Who does what
 
 | Role | Agent | Model | Does |
@@ -383,11 +418,16 @@ inherited model.
 Execution and review hand work off through files in a per-plan workspace,
 `.fablepowers/<plan-basename>/` at the top level of the worktree doing the work
 (the approval gate's markers share the directory, keyed on the spec name):
-`progress.md` (the orchestrator's ledger: `merge` lines for merge fixes,
-`check` lines for the full-suite run after each merge, one `task` line per
-finished task, and one line per integration review and fix round, so a resumed
-session knows what ran), `reports/` (implementer, merge-fix, check-fix,
-reviewer and `integration-fix<k>` reports) and
+`progress.md` (the orchestrator's ledger: the baseline `check` line and the
+`mode` line, `merge` lines for merge fixes, one `check` line per full-suite
+run by the orchestrator, with the tree and seconds it ran on (after each merge,
+or per batch in slow mode, plus the `final` check and, in slow mode, the
+pre-review checks), one `task` line per finished task, and one line per
+integration review and fix round, so a resumed session knows what ran),
+`suite-command` (the full-suite command every check passes to `suite-check`),
+`reports/` (implementer, merge-fix, check-fix, reviewer and
+`integration-fix<k>` reports, and each check's `check-<id>-r<k>.log`, `.done`
+and `.pid` run record) and
 `review-*.diff` (integration-review packages). Work with no plan keys the
 workspace on its spec file, or on `@<branch-name>` when there is no spec either (each `/`
 becomes `-`, so `@feat/x` and `@feat-x` share a workspace). The directory
@@ -422,9 +462,11 @@ TDD as an Iron Law; coercive framing; and the orchestrator as implementer.
 `finishing-a-development-branch` are vendored from superpowers v7.0.0 with their
 cross-references retargeted, so superpowers does not need to be installed
 alongside this plugin. Two are adapted beyond that: `finishing-a-development-branch`
-names the `gh`, `fj` and `glab` PR commands and anchors worktree cleanup at the
-project root, and `using-git-worktrees` treats an `implementation-plan` worktree
-request as consent.
+names the `gh`, `fj` and `glab` PR commands, anchors worktree cleanup at the
+project root and cites a run record for the exact tree, and
+`using-git-worktrees` treats an `implementation-plan` worktree request as
+consent and skips its baseline test run for a plan whose baseline check stands
+in for it.
 
 ## Tests
 
@@ -448,7 +490,7 @@ CI (`.github/workflows/ci.yml`) runs all of these on every pull request,
 together with a version and changelog consistency check and shellcheck; the
 commands for each job are in [`CLAUDE.md`](CLAUDE.md).
 
-The live evals of the parallel-execution and review-cycle rules (headless
+The live evals of the parallel-execution, review-cycle and suite-run rules (headless
 `claude -p` on fixture repos) are manual runs, not part of these suites: each one bills your Claude
 Code login, up to $3 a run. See [`tests/evals/README.md`](tests/evals/README.md).
 

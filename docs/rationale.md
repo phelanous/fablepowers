@@ -912,9 +912,14 @@ cost $1.26) changed four things before release:
    merge fixes mean plans are missing shared files in Parallel safety.
 3. **Check FAIL frequency**: FAIL `check` lines per merge, and how often a
    check fix was needed. A clean merge that fails the suite is the seam the
-   post-merge check exists for.
+   post-merge check exists for. From 0.9.0, in slow mode, count FAIL `check`
+   lines per batch instead: one check covers every merge in its batch
+   (Decisions 2026-12-13, below).
 4. **Full-suite runs per task** in implementer transcripts, against
-   Project A's 117. The rule is one, plus one after a fix to that run.
+   Project A's 117. From 0.9.0 the rule depends on the plan's mode
+   (Decisions 2026-12-13, below): in fast mode it is one, plus one after a fix
+   to that run; in slow mode it is none, and the implementer runs its named
+   tests plus the quick suite or the affected command instead.
 
 ## Decisions (2026-11-20): the re-review cap per review cycle
 
@@ -1344,3 +1349,131 @@ Escalation review of this change: done by the orchestrator, 0 must-fix. It ran t
 3. **The rethink, carried, `keep going` and `accept` states have no live run.**
    No eval's seeded ledger has a `user ladder-` answer or a `review carried`
    line in the middle of a cycle.
+
+## Decisions (2026-12-13): suite runs by measured time
+
+**Reported symptom.** The rule that the full suite is green for each commit
+is slow on projects whose suite is long. The user also tests at work on a
+laptop that is slower and gets carried around, so they cannot say what a
+project's suite time is: it depends on the machine.
+
+**The count before 0.9.0.** A plan paid about two full-suite runs per task:
+the implementer's before commit, and the orchestrator's check after the
+merge. On top of that came one run each for the integration review, every
+re-review, the escalation review, `fablepowers:verify-done` and
+`fablepowers:finishing-a-development-branch`. An 8-task plan cost about 20
+full-suite runs, whatever the suite took. The 0.8.0 audit's Project A ran 117
+unscoped full-suite runs in one session (Decisions 2026-10-31, finding 5);
+0.8.0 cut that to the rule above, and this release cuts the rule itself.
+
+**The rule (0.9.0).** Before the first dispatch the orchestrator runs the
+full suite once on the plan branch, the baseline, through a new helper,
+`suite-check`. It records every run by command and `HEAD^{tree}`, with its
+exit status, its seconds from the monotonic clock and whether the working
+tree was clean at start and end. A baseline over 180 seconds puts the plan in
+slow mode; `FABLEPOWERS_SUITE_THRESHOLD_SECONDS` moves the threshold, and a
+`**Suite mode:**` plan header pins the mode. In slow mode:
+
+- no implementer runs the full suite. It runs its named tests (the task's
+  `**Existing tests:**` files plus the test files it adds or changes), plus a
+  quick suite the orchestrator timed and found usable, or otherwise the plan's
+  affected-tests command, and widens to the tests of any file it touches that
+  the task did not list;
+- merges are checked in batches, one full-suite run per batch. A FAIL gets one
+  check fix for the whole batch, nothing merges until the rerun passes, and
+  the next batch is one merge;
+- before each review round the tree under review gets a recorded green run,
+  and the reviewer cites it instead of rerunning the suite.
+
+Fast mode is 0.8.2 plus the baseline. In both modes the orchestrator asks
+`suite-check find` before any full-suite run of its own and cites a passing
+record for the same tree, so `verify-done` and finishing no longer rerun a
+suite that already passed on the tree they are about to vouch for.
+
+By the rules' arithmetic, not by measurement: an 8-task plan run one task at
+a time in slow mode, with a clean integration review, costs the baseline and
+eight checks. The pre-review check, `verify-done` and finishing cite the last
+check, since the tree has not changed: 9 runs instead of about 20. Tasks
+that run in parallel share batches and cost fewer. Each integration fix
+adds one check before its re-review. In fast mode the same plan costs about
+18: the baseline is one run more, and `verify-done` and finishing each cite
+a record instead of running.
+
+**Why a measured switch, not one rule for everyone.** Keeping 0.8.2's rule
+everywhere leaves slow suites paying about 20 runs a plan. Slow mode for
+everyone gives up, on projects whose suite takes seconds, a green full suite
+at every commit and a suite run by every reviewer, and saves them almost
+nothing. Asking the user for the suite's time does not work either, for the
+reason in the symptom: the answer depends on the machine. So the plan
+measures its own suite, once per plan per machine. The workspace under
+`.fablepowers/` is local, so another machine has no ledger and measures its
+own baseline. The clock does not count time the machine was suspended, so a
+shut lid should not push a plan into slow mode. The header line exists for a
+user who does know.
+
+**Why reviewers cite in slow mode and rerun in fast mode.** A reviewer's own
+suite run on a slow project costs as much as a check, and the tree it would
+test is the tree the orchestrator's pre-review check just ran on. The
+citation is checked, not trusted: the reviewer confirms that `HEAD^{tree}`
+matches the record and the working tree is clean, reads the exit status and
+the count itself, and runs the suite and reports a finding on any mismatch.
+In fast mode a rerun is cheap, and an independent run is worth more than the
+seconds it saves, so the reviewer reruns as before. A dispatch that names no
+record still means "run the full suite", so older prompts keep that.
+
+**What is given up, agreed in the design conversation.** In slow mode,
+commits on task branches, and the intermediate merge commits inside one
+batch on the plan branch, are no longer each full-suite green. What stays:
+the plan branch is full-suite green before each `task` line goes in, and
+every review round's tree has a green full-suite run. `main` only ever
+receives the squash.
+
+**Rejected or deferred:**
+
+- **One rule for everyone**, in either direction (above).
+- **Reviewers always rerun the suite.** It would keep one full run per review
+  round on a slow suite, for a run the reviewer can check against the record.
+- **An automated bisect of a failed batch.** Deferred to
+  phelanous/fablepowers#15. The one check fix is told every task in the batch
+  with its report, and finds the cause itself; after a FAIL the next batch is
+  one merge, so a second failure is not ambiguous.
+- **A quick suite the orchestrator derives from per-test timings.** Out of
+  scope. The quick suite is a command the plan names (or its `pre-commit
+  suite`); the orchestrator only times it, and implementers skip one that is
+  over the threshold. Installing a test tool, or making the project's suite
+  faster, is the project's business, and the final report names the likely
+  fixes when implementers had neither a usable quick suite nor an affected
+  command.
+- **A "known failures" baseline.** A red baseline stops the plan, and nothing
+  is dispatched until the suite is green.
+
+**Accepted gaps.** Ignored files (`.env`, installed dependencies, a local
+database) are not part of the record's key, so a record can be cited after
+one changed. The quick-suite timing is taken alone in the plan worktree and
+is optimistic under parallel load. A suite that writes tracked or unignored
+files leaves its records uncitable; the final report says so.
+
+**What was verified.** `suite-check` has an offline suite
+(`tests/subagent-execution/test-suite-check.sh`), and the eval checkers have
+offline cases for every new assertion. The live evals `eval13` to `eval19`
+and the rerun of the existing ones are recorded in the CHANGELOG entry for
+0.9.0. Not verified automatically: the dead-run rule as the orchestrator
+applies it (only the helper's `dead` state is tested), a real suspend during
+a check, and the claim that the clock excludes suspended time on macOS. The
+offline suite shows only that a run paused with SIGSTOP and resumed
+completes. Codex, OpenCode and Pi have no live run.
+
+### What to watch next audit
+
+1. **Mode per plan**, from the `mode` lines: how many plans measure slow, and
+   whether a project flips between machines.
+2. **The orchestrator's full-suite runs per plan**: the `check` lines other
+   than `check quick` and `cited` ones, against the 20 above, and how many
+   lines are `cited`.
+3. **Check FAILs per batch**, and batch sizes: how often a batch fails, and
+   how often its one check fix needed more than one rerun. Frequent FAILs
+   mean the named tests or the quick suite miss what the full suite catches.
+4. **Quick suites**: how many plans name one, how many time as usable, and
+   how many slow plans had neither a quick suite nor an affected command.
+5. **Cited-run mismatches** in review reports: a reviewer that reran the
+   suite on a slow plan means the record did not match its tree.

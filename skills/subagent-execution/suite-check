@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Run, record, find and time full-suite checks (fablepowers:subagent-execution).
+#
+# Usage: bash <dir>/suite-check prepare <workspace> <id>
+#        bash <dir>/suite-check run <workspace> <run name> (-- '<command>' | --command-file <path>)
+#        bash <dir>/suite-check wait <workspace> <run name> --timeout <seconds>
+#        bash <dir>/suite-check status <workspace> <run name>
+#        bash <dir>/suite-check find <workspace> [-- '<command>' | --command-file <path>]
+#        bash <dir>/suite-check mode <workspace> <run name>
+#
+# prepare prints the next run name for the check id, `check-<id>-r<k>`, and
+# refuses (exit 2) while a run for that id is starting or running. run (started
+# as a background command) runs the command with `bash -c` in the current
+# directory, output to <workspace>/reports/<run name>.log; it writes .pid
+# first and, whatever the command's exit status, .done last. status prints
+# starting, running, done or dead. wait exits 0 done, 3 dead, 124 timeout.
+# find exits 0 and prints the record (run, log, done, tree, seconds) when the
+# newest record for the command and the current HEAD^{tree} passed and was
+# clean at start and end, and the working tree is clean now; else exit 1.
+# Without a command it uses the newest baseline record's command. mode prints
+# slow when the record's seconds exceed the threshold (180, or
+# $FABLEPOWERS_SUITE_THRESHOLD_SECONDS, a positive integer), else fast.
+# Every error exits 2 with one stderr line `suite-check: <kind>: ...`. The
+# file formats and the full contract are in suite_check.py.
+#
+# Liveness of a run is its process id plus that process's start time (from
+# /proc, else `ps -o lstart`). Where the platform offers neither, the start
+# time is recorded as `-` and the process id alone is used.
+#
+# Python: $FABLEPOWERS_PYTHON if set (a user override and the test seam; when
+# set it is the only candidate), else python3 on PATH, then /usr/bin/python3,
+# /usr/local/bin/python3, /opt/homebrew/bin/python3. A candidate must be
+# Python 3.8+. The helper runs with -I. It never writes outside
+# <workspace>/reports/.
+
+case "$0" in
+    */*) SCRIPT_DIR="${0%/*}"; SCRIPT_DIR="${SCRIPT_DIR:-/}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+
+usable() {
+    [[ -n "$1" && -f "$1" && -x "$1" ]] \
+        && "$1" -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' </dev/null >/dev/null 2>&1
+}
+
+if [[ -n "${FABLEPOWERS_PYTHON:-}" ]]; then
+    candidates=("$FABLEPOWERS_PYTHON")
+else
+    candidates=()
+    p="$(command -v python3 2>/dev/null)" && candidates+=("$p")
+    candidates+=(/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3)
+fi
+
+for py in "${candidates[@]}"; do
+    if usable "$py"; then
+        exec "$py" -I "$SCRIPT_DIR/suite_check.py" "$@"
+    fi
+done
+
+if [[ -n "${FABLEPOWERS_PYTHON:-}" ]]; then
+    echo "suite-check: python: FABLEPOWERS_PYTHON=$FABLEPOWERS_PYTHON is not a Python 3.8+ interpreter" >&2
+else
+    echo "suite-check: python: no Python 3.8+ found (python3 on PATH, /usr/bin, /usr/local/bin, /opt/homebrew/bin); set FABLEPOWERS_PYTHON" >&2
+fi
+exit 2

@@ -19,4 +19,5 @@ offline-rest tests/analysis/test-analyze.sh
 offline-rest tests/analysis/test-fixture-privacy.sh
 offline-rest tests/scripts/test-session-timeline.sh
 offline-rest tests/subagent-execution/test-plan-waves.sh
+offline-rest tests/subagent-execution/test-suite-check.sh
 offline-rest tests/evals/test-checkers.sh

@@ -467,7 +467,13 @@ judging is one `claude -p` call on `claude-sonnet-5-5` with a spending limit
 of $0.25, in a fresh empty directory removed afterwards, with no tools, no
 plugins, no MCP servers and no slash commands, user and project instruction
 files not loaded, and the rubric and request on standard input; the
-argument list is `abjudge.JUDGE_ARGV`, recorded as `judge.argv`. Every answer
+argument list is `abjudge.JUDGE_ARGV`, recorded as `judge.argv`. Two of its
+arguments keep plugins out of the start-up record: `--setting-sources ""`
+loads no user, project or local settings, which is where the installed
+plugins come from, and `--settings` disables by name the built-in plugins
+of Claude Code 2.1.341 (`abjudge.BUILTIN_PLUGINS`), which no setting source
+holds. A CLI with another built-in plugin lists it at start-up, so every
+answer is rejected until that list is updated. Every answer
 is checked mechanically: it parses with every field; each item is answered
 exactly once and no other id appears; its model id starts with
 `claude-sonnet-5-5`; its start-up record lists no tool, plugin or MCP

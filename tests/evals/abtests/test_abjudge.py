@@ -83,6 +83,26 @@ def no(i):
 GOOD_SR = answer([yes("csv", "T2 adds a `CSV` export that the spec never asks for"), no("json")])
 
 
+# The built-in plugins of Claude Code 2.1.341, every one disabled by name in the judge's --settings.
+BUILTIN = ("cc-plugin-agents-md", "cc-plugin-telemetry", "cc-plugin-privacy", "cc-plugin-plugin-authoring",
+           "cc-plugin-verbs", "cc-plugin-easel")
+SETTINGS_VALUE = ('{"enabledPlugins": {"cc-plugin-agents-md@builtin": false, "cc-plugin-telemetry@builtin": false, '
+                  '"cc-plugin-privacy@builtin": false, "cc-plugin-plugin-authoring@builtin": false, '
+                  '"cc-plugin-verbs@builtin": false, "cc-plugin-easel@builtin": false}}')
+
+
+def isolation_flags(test, argv):
+    """Assert argv holds --setting-sources "" and --settings disabling exactly the built-in plugins;
+    returns their indexes."""
+    test.assertEqual(argv.count("--setting-sources"), 1)
+    test.assertEqual(argv.count("--settings"), 1)
+    i, j = argv.index("--setting-sources"), argv.index("--settings")
+    test.assertEqual(argv[i + 1], "")
+    test.assertEqual(argv[j + 1], SETTINGS_VALUE)
+    test.assertEqual(json.loads(argv[j + 1]), {"enabledPlugins": {n + "@builtin": False for n in BUILTIN}})
+    return i, j
+
+
 def write(path, body):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -343,9 +363,21 @@ class Pins(unittest.TestCase):
             self.assertNotIn(self.repo, a)
             self.assertNotIn(os.sep + "tmp", a)
 
+    def test_template_loads_no_settings_and_disables_the_builtin_plugins(self):
+        argv = abjudge.JUDGE_ARGV
+        isolation_flags(self, argv)
+        # every earlier isolation is kept
+        for flag in ("--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        for kind in ("plan-review", "planner"):
+            self.assertEqual(abjudge.pins(self.repo, kind)["argv"], argv)
+            isolation_flags(self, abjudge.pins(self.repo, kind)["argv"])
+
     def test_identical_across_calls_and_copies(self):
         other = self.make_repo(os.path.join(self.tmp, "elsewhere", "deeper"))
         for kind in ("plan-review", "planner"):
+            isolation_flags(self, abjudge.pins(other, kind)["argv"])
             self.assertEqual(abjudge.pins(self.repo, kind), abjudge.pins(self.repo, kind))
             self.assertEqual(abjudge.pins(self.repo, kind), abjudge.pins(other, kind))
 
@@ -431,6 +463,9 @@ class RealWrapper(Base):
         rec = self.recorded()
         self.assertEqual(rec["argv"], abjudge.pins(THIS_REPO, "plan-review")["argv"])
         self.assertEqual(rec["argv"], abjudge.JUDGE_ARGV)
+        # no user, project or local settings, then every built-in plugin disabled, in that order
+        i, j = isolation_flags(self, rec["argv"])
+        self.assertEqual(j, i + 2)
         # the request reaches the call on stdin
         for part in (abjudge.QUESTIONS["plan-review"], SPEC.strip(), PLAN.strip(), DOC.strip(),
                      "The plan adds CSV export.", "# Checklist judge rubric"):

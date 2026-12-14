@@ -69,6 +69,24 @@ QUESTIONS = {
 SYSTEM_PROMPT = ("You are a checklist judge. The user message holds a rubric and a request. Follow the "
                  "rubric exactly and reply with the single JSON object it asks for, nothing else.")
 
+# The built-in plugins of Claude Code 2.1.341, which --safe-mode leaves enabled and the start-up
+# record lists. An experiment pins the CLI version; a CLI with another built-in plugin makes the
+# start-up check reject every answer until this list is updated, which is the intended failure.
+BUILTIN_PLUGINS = (
+    "cc-plugin-agents-md",
+    "cc-plugin-telemetry",
+    "cc-plugin-privacy",
+    "cc-plugin-plugin-authoring",
+    "cc-plugin-verbs",
+    "cc-plugin-easel",
+)
+
+# The --settings value that disables every built-in plugin by name: fixed key order and
+# separators, so the template is the same on every call and every machine.
+DISABLE_BUILTIN_PLUGINS = json.dumps(
+    {"enabledPlugins": {name + "@builtin": False for name in BUILTIN_PLUGINS}},
+    separators=(", ", ": "))
+
 # The real call's arguments after the program name. Every isolation the spec asks for is a flag
 # here except the fresh empty working directory, which call_real makes. The rubric and the
 # request go on stdin, so the template holds no per-call text and no path.
@@ -77,9 +95,11 @@ JUDGE_ARGV = [
     "--model", MODEL,
     "--max-budget-usd", "0.25",
     "--tools", "",                 # "" for none
-    "--safe-mode",                 # CLAUDE.md, skills, installed plugins, hooks, MCP servers, ... disabled
+    "--safe-mode",                 # CLAUDE.md, skills, hooks, MCP servers, ... disabled; plugins still listed
     "--strict-mcp-config",         # only --mcp-config servers, and none is given
     "--disable-slash-commands",    # all skills and commands
+    "--setting-sources", "",       # "" for no user, project or local settings: no installed plugin
+    "--settings", DISABLE_BUILTIN_PLUGINS,  # the built-in plugins, disabled by name
     "--no-session-persistence",
     "--system-prompt", SYSTEM_PROMPT,
     "--output-format", "stream-json",

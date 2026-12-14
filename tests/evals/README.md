@@ -219,10 +219,15 @@ paragraph: that text is `candidate-seat.md` in each experiment's results
 directory, and `git show f56363c:tests/evals/candidates/smallest-complete-solution/implementer.md`
 in this repository. To reproduce one, pass `--base b4dbd63` and that text
 as `--candidate-seat`; the committed file against that base is refused (the
-candidate is not the base seat plus added lines, and the refusal says where
-the older text is), and the committed file without `--base` runs the
-paragraph on the current seat, a different experiment. The guard below
-copies the same file, so a guard for an older base copies that older text.
+candidate is not the base seat plus added lines). That refusal, for a named
+file inside this repository, searches the file's history for a version the
+base takes and names the command that prints it (here `git -C <checkout> show
+f56363c:<file>`, since the file did not exist at b4dbd63); with no such
+version, or a file outside the repository, it names the experiment's stored
+`candidate-seat.md`. The committed file without `--base` runs the paragraph
+on the current seat, a different experiment. The guard below copies the
+experiment's stored `candidate-seat.md`, the text that experiment ran, so it
+is right for any base.
 One experiment per model, each in its own results directory, with $38 of
 recorded cost and no reserve (the guard is paid separately):
 
@@ -277,13 +282,14 @@ guard="$(mktemp -d)/candidate"
 mkdir "$guard"
 git -C <checkout> archive <base-commit> | tar -x -C "$guard"
 rm -rf "$guard/tests" "$guard/docs"
-cp <checkout>/tests/evals/candidates/smallest-complete-solution/implementer.md "$guard/agents/implementer.md"
+cp <results>/candidate-seat.md "$guard/agents/implementer.md"
 cd /
 env -i HOME="$HOME" PATH="$PATH" EVAL_PLUGIN_DIR="$guard" bash <checkout>/tests/evals/run-eval.sh eval9
 ```
 
-The candidate file keeps the seat's `model: opus` line, so no model line is
-changed here. Add `CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR"` to the `env -i`
+The stored copy is the file as given, before the seat model's line was
+set, so it keeps the seat's `model: opus` line and no model line is changed
+here. Add `CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR"` to the `env -i`
 line if you use one. The run is capped at $3, like any `run-eval.sh` run.
 
 - `<results>` must be outside every git work tree (the driver refuses

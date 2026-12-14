@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1314,8 +1315,8 @@ class FirstStartDryRun(DriverCase):
         self.assertFalse(os.path.exists(self.arms))
         self.assertEqual(self.runner_calls(), [])
 
-    def test_a_named_candidate_off_the_base_seat_is_refused_with_the_way_to_an_older_base(self):
-        # A committed candidate file rebuilt on a newer seat, run against an older --base.
+    def test_a_named_candidate_off_the_base_seat_outside_the_repo_points_at_the_stored_copy(self):
+        # A candidate file outside the repository has no history to search: only the stored copy.
         lines = FM_BASE.splitlines(True)
         newer = "".join(lines[:8] + ["a line the newer seat changed\n"] + lines[9:]) + "added\n"
         self.fresh()
@@ -1324,8 +1325,82 @@ class FirstStartDryRun(DriverCase):
         self.assert_refused_like_the_start(
             ("--candidate-seat", cand),
             "is not found in order in the candidate; %s may be written on another version of the seat: "
-            "for an older --base, name that experiment's stored candidate-seat.md, or the file as of the "
-            "base (git show <base>:<file>)" % cand)
+            "for an older --base, name that experiment's stored candidate-seat.md" % cand)
+        rc, out, err = self.drive("--dry-run", "--candidate-seat", cand)
+        self.assertNotIn("git ", err)
+
+    def history_repo(self, at_base):
+        """A: the seat FM_BASE (and, when at_base, the candidate file FM_CAND). Later commits: the
+        candidate file as FM_CAND if not yet there, then the seat and the candidate file rewritten
+        on a newer seat, as the committed candidate was after the recorded experiments' base.
+        Returns (base commit, the candidate file's absolute path)."""
+        rel = "tests/evals/candidates/c/implementer.md"
+        cand = os.path.join(self.repo, rel)
+        seat = os.path.join(self.repo, "agents", "implementer.md")
+        os.makedirs(self.repo)
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.name", "T")
+        git(self.repo, "config", "user.email", "t@example.invalid")
+        write(seat, FM_BASE)
+        write(os.path.join(self.repo, "README.md"), "readme\n")
+        if at_base:
+            write(cand, FM_CAND)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "A")
+        base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        if not at_base:
+            write(cand, FM_CAND)
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-qm", "the candidate on the base's seat")
+        newer = FM_BASE.replace("Body line one.\n", "Body line one, newer.\n")
+        write(seat, newer)
+        write(cand, newer.replace("Body line three.\n", "Body line three.\nThe added paragraph.\n"))
+        git(self.repo, "commit", "-qam", "the seat changed, the candidate rebuilt on it")
+        return base, cand
+
+    def test_the_refusal_s_instructions_give_a_candidate_the_base_takes(self):
+        """Following the hint works whether or not the candidate file exists at the base: the
+        command it names prints a text that the same run then takes as --candidate-seat."""
+        for at_base in (False, True):
+            with self.subTest(candidate_file_at_base=at_base):
+                self.fresh()
+                shutil.rmtree(self.repo, True)
+                base, cand = self.history_repo(at_base)
+                rc, out, err = self.drive("--dry-run", "--base", base, "--candidate-seat", cand)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("%s may be written on another version of the seat" % cand, err)
+                self.assertIn("stored candidate-seat.md", err)
+                # The command the hint names, its placeholders (if any) filled as a reader would.
+                m = re.search(r"`(git [^`]+)`|\((git show [^)]+)\)", err)
+                self.assertIsNotNone(m, err)
+                cmd = (m.group(1) or m.group(2)).replace("<base>", base).replace("<file>", cand)
+                p = subprocess.run(shlex.split(cmd), cwd=self.repo, env=dict(os.environ, **GIT_ENV),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   universal_newlines=True)
+                self.assertEqual(p.returncode, 0, "%s: %s" % (cmd, p.stderr))
+                older = os.path.join(self.tmp, "older.md")
+                write(older, p.stdout)
+                self.assertEqual(p.stdout, FM_CAND)
+                rc, out, err = self.drive("--dry-run", "--base", base, "--candidate-seat", older)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(self.run_lines(out), expected_order())
+
+    def test_a_history_with_no_version_the_base_takes_says_so(self):
+        self.fresh()
+        shutil.rmtree(self.repo, True)
+        base, cand = self.history_repo(False)
+        # Rewrite history's only base-fitting version away: the older commit's candidate also drops a line.
+        git(self.repo, "reset", "-q", "--hard", base)
+        rel = os.path.relpath(cand, self.repo)
+        write(cand, FM_BASE.replace("Body line one.\n", "") + "added\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "a candidate the base does not take")
+        rc, out, err = self.drive("--dry-run", "--base", base, "--candidate-seat", cand)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no version of %s in this repository's history is this base's seat plus added lines, "
+                      "so name that experiment's stored candidate-seat.md" % rel, err)
+        self.assertNotIn("`git", err)
 
     def test_bad_seat_inputs_are_refused_by_the_dry_run_with_the_start_s_message(self):
         lines = FM_BASE.splitlines(True)

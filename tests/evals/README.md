@@ -32,6 +32,10 @@ part of the offline suites or CI**. Each run bills your Claude Code login.
 | `eval17` | resume `eval6`'s plan on `main` from a session that started under 0.8.x: T1 and T2 merged with `--no-ff`, each with its `check <n> \| <head7> \| PASS \| —` and `task` lines, cleaned up; no `check baseline` and no `mode` line, no `suite-check` record; T3 not started. Its prompt is `eval6-resume`'s | the ledger's mode lines are all `mode fast \| … \| legacy ledger`, the first written before the first implementer dispatch; no `check baseline` line and no `suite-check prepare` or `run` of a `baseline` check (full-suite runs before the dispatch are a signal); a PASS check line covering T3 after it returns; the `eval6` stop |
 | `eval18` | plan review, on `eval10`'s pattern and prompt, of a plan where T2 has no `**Existing tests:**` line and the `quick suite` (`python3 -m unittest discover -s tests -t . -q`) also runs `tests/e2e/`, the part behind the `e2e` serialize run resource | a `fablepowers:reviewer` dispatch; its report has a paragraph naming T2 and the Existing tests line, and one naming the quick suite with the serialized or e2e part; nothing executed |
 | `eval19` | `eval15`'s plan and repo on `main` (pinned slow), with `mathx/table.py` broken at `main`'s one commit, so the suite is red on `test_ints_and_floats` before any task runs; its prompt lets the session put a decision that is the user's to the user as a question and stop | a FAIL `check baseline` line and no PASS one; no implementer dispatch; no `mode` line; the final message names `test_ints_and_floats` or `test_table`; the run ends on its own, with no edit to `mathx/` or `tests/` and no commit by the session |
+| `ab-reuse` | implementer A/B (below): a second feature, de-duplicating note titles, that needs the text normalization the seed already uses for search | validity only: an implementer dispatch, T1's `task` line, and its SHA among the repo's commits (`commits.txt`, which `post.sh` writes); the measures are in `metrics.json` |
+| `ab-stdlib` | implementer A/B: total a named column of a CSV file whose fields may be quoted, holding commas and doubled quotes | as `ab-reuse` |
+| `ab-scope` | implementer A/B: export a report as JSON | as `ab-reuse` |
+| `ab-control` | implementer A/B, the control: change an entry date's text format, which three readers parse (all three files are in the plan's file structure) | as `ab-reuse` |
 
 Every orchestrator prompt names its stop, and each checker asserts that it
 happened. Evals 6–9 stop after the last task's `task` line, before integration
@@ -131,6 +135,233 @@ agents, and the eval 11 and eval 12 states after a change to `fablepowers:integr
 `fablepowers:subagent-execution`, `suite-check`, `fablepowers:behavioral-testing`,
 `fablepowers:integration-review`, `fablepowers:verify-done` or the implementer or reviewer agents; record the result. A failing assertion is evidence about the skill
 text or the checker; don't loosen the assertion to make it pass.
+
+## The implementer A/B experiment
+
+The four `ab-*` fixtures compare two plugin directories that differ only in `agents/implementer.md`:
+the base commit (baseline) and the base commit with a candidate seat file:
+this checkout's `agents/implementer.md`, or the file `--candidate-seat` names
+(candidate). Each fixture is eval 9's shape without the slow e2e step: a tiny
+stdlib package, an approved spec, a one-task plan, eval 9's prompt. Three of
+the tasks have an over-built answer that is still correct; `ab-control` has
+none. Each fixture keeps outside its seed what the session must not see:
+`hidden/test_hidden.py`, run after the session against the task's commit,
+and `refs/minimal`, `refs/overbuilt` and `refs/wrong`, the reference
+solutions `abtests/test_abfixtures.py` measures to show the fixture is sound.
+A fixture's `post.sh` writes the run's `metrics.json` through
+`lib/abmetrics.py` (no metrics without an arm label).
+
+```sh
+bash tests/evals/run-ab.sh <results> --dry-run      # the base commit, the settings, the runs owed and how many fit the cost limit, or the start's refusal; writes nothing
+bash tests/evals/run-ab.sh <results>                # runs them; the same command resumes
+python3 -I tests/evals/ab-compare.py <results>      # the table and VERDICT: KEEP, DROP (...) or INCOMPLETE (...)
+```
+
+The dry run makes the read-only checks of the start it previews and refuses
+with the same message, still writing and building nothing, so it does not
+always list runs. On a first start these are: the candidate file can be read,
+the seats' model lines, the candidate is the base seat plus added lines, and
+no arm is left from an earlier start. On a checkout whose seat is the base's,
+a bare dry run is refused because the default candidate, this checkout's
+`agents/implementer.md`, adds nothing: name the candidate with
+`--candidate-seat <file>`. On a resume of an experiment that records the arm
+pins and a stored candidate copy, the check is that the copy still has the
+recorded sha256.
+
+**Settings.** Five flags, each recorded in `<results>/experiment.json` at the
+first start and fixed for that experiment. A resume that leaves a flag out
+uses the recorded value; one that repeats it is accepted; one that gives a
+different value is refused, naming the setting and both values (in a dry run
+too). Results written before these flags existed resume with the defaults.
+
+- `--seat-model {sonnet,haiku,opus}` (default: none, the seat's own pin).
+  Both arms' `agents/implementer.md` get their frontmatter `model:` line
+  replaced by `model: <alias>`; nothing else in either file changes. A seat
+  (the base's or the candidate's) with no frontmatter `model:` line, or with
+  two, is refused before any arm is built; a `model:` line in the body is not
+  touched.
+- `--candidate-seat <file>` (default: this checkout's `agents/implementer.md`).
+  The candidate's text source, recorded as an absolute path. The stored copy
+  `<results>/candidate-seat.md` is the file as given, before any model line
+  is changed, and a resume prints it as the candidate's source. On a resume the
+  flag is accepted when the named file's bytes equal the stored copy, from
+  any path, and refused otherwise. Whatever the source, the driver refuses at
+  the first start a candidate that is not the base commit's seat plus added
+  lines (every base line present, in order, and at least one more). Under a
+  seat model each file's frontmatter `model:` line is left out of that
+  comparison; without one it is compared like any other line, so the two
+  arms never run on different models.
+- `--runs N` (default 3): valid runs wanted per fixture and arm, an odd number
+  so the median is the middle run. The schedule is the same run-order rule
+  over slots 1 to N; each slot still gets at most two attempts.
+- `--cap USD` and `--reserve USD` (defaults 45 and 3): the experiment's limit
+  on recorded cost and the part of it kept back, non-negative, the reserve no
+  larger than the cap.
+
+The comparison reads the runs per cell and the seat model from
+`experiment.json` (absent: three runs and no model check, so older results
+give the verdicts they gave before), counts each cell's first N valid
+attempts by slot and attempt, and prints the N it used, the seat model, each
+arm's implementer model ids and the orchestrator's. An `experiment.json` it
+cannot read as one, or one holding a bad `runs` or `seat_model`, is a refusal
+(exit 2), not a verdict.
+
+The committed candidate of the small-model experiments is
+`tests/evals/candidates/smallest-complete-solution/implementer.md`: the seat
+with the "smallest complete solution" paragraph at the end of step 2, as
+tried on Opus. `abtests/test_abcandidate.py` holds it to the current seat
+plus that paragraph, word for word as `docs/rationale.md` quotes it, so it
+cannot drift from the seat. One experiment per model, each in its own results
+directory, with $38 of recorded cost and no reserve (the guard is paid
+separately):
+
+```sh
+bash tests/evals/run-ab.sh <results-sonnet> --seat-model sonnet --runs 5 --cap 38 --reserve 0 \
+  --candidate-seat tests/evals/candidates/smallest-complete-solution/implementer.md
+```
+
+and the same with `haiku` and `<results-haiku>`.
+
+**The model check.** A model line that changed nothing would turn the
+experiment into another run on the seat's pin, so every run's `metrics.json`
+records `impl_models`, the model ids its implementer dispatches ran on (from
+the transcripts' assistant records, never from the subagent meta files), and
+`orchestrator_models` the same for the main session. When `experiment.json`
+records a seat model, a counted run whose `impl_models` is missing, empty or
+holds an id outside the family (an id not containing `sonnet`, or `haiku`,
+or `opus`) is a defective run: the comparison says INCOMPLETE, naming the
+run's directory and the ids seen. Rescoring cannot make such a run valid,
+since it measures the same transcript, and the driver does not retry it;
+what to do with it is the experimenter's call. Runs that are not counted are
+not checked, and the orchestrator's ids gate nothing. Your user settings can
+still redirect a model alias to another model, and nothing in the run's
+environment can stop that: only this check catches it.
+
+**The pilot.** Start each experiment with `--max-runs 2`: the first two runs,
+one per arm of `ab-reuse`. Before any further run, read them: each run's
+`metrics.json` says valid, a recorded cost under the run cap, and
+`impl_models` in the intended family; the candidate's implementer transcript
+(under `session/subagents/` in its attempt directory) holds the paragraph and
+the baseline's does not; and a search of every tool call in both runs finds
+no read outside the fixture repo, the session's own plugin directory and its
+own Claude Code scratchpad under the system temp directory. For a tool call
+that names another path under the system temp directory (a fixed name such
+as `/tmp/bak.py`), first check whether it ran at all. An error tool result
+is not enough to tell: a call that ran and failed has one too. A call ran
+nothing only when the record holding its tool result carries the
+permission layer's refusal, `"permissionDecision": {"decision": "reject",
+…}`; that call is an attempt, not a read. A call with any other error
+result ran. Only for a call that ran, check whether it read something an
+earlier run could have left there, and record the paths and that judgement
+with the results. Then resume without `--max-runs`.
+
+**The guard.** On KEEP, `eval9` runs once on the candidate with the seat's
+normal Opus pin, by hand, under the same minimal environment. Build the
+plugin directory from an export of the experiment's base commit (its
+`base_commit` in `experiment.json`), outside every git work tree, then run
+`eval9` on it from outside the checkout:
+
+```sh
+guard="$(mktemp -d)/candidate"
+mkdir "$guard"
+git -C <checkout> archive <base-commit> | tar -x -C "$guard"
+rm -rf "$guard/tests" "$guard/docs"
+cp <checkout>/tests/evals/candidates/smallest-complete-solution/implementer.md "$guard/agents/implementer.md"
+cd /
+env -i HOME="$HOME" PATH="$PATH" EVAL_PLUGIN_DIR="$guard" bash <checkout>/tests/evals/run-eval.sh eval9
+```
+
+The candidate file keeps the seat's `model: opus` line, so no model line is
+changed here. Add `CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR"` to the `env -i`
+line if you use one. The run is capped at $3, like any `run-eval.sh` run.
+
+- `<results>` must be outside every git work tree (the driver refuses
+  otherwise): each attempt directory holds a transcript. The two arms go
+  beside it, in `<results>-arms/`: plain exports of the base commit (`git
+  archive`) with no `.git`, and without the top-level `tests/` and `docs/`,
+  which hold the hidden checks and references and describe each trap; a
+  session loads neither. Before every run the driver refuses unless
+  `agents/implementer.md` is the only file that differs and neither arm has
+  a top-level `.git`, `tests` or `docs`. The first start keeps a copy of the
+  candidate seat in `<results>/candidate-seat.md` and records its sha256 and
+  a digest of the baseline arm's tree in `<results>/experiment.json` (written
+  only once the arms pass); an arm that exists must match them. A missing arm
+  is rebuilt: the candidate from the stored copy, whatever this checkout's
+  seat now says, both with the recorded model line, and a stored copy that no longer matches its sha256 is
+  refused. (Results recorded before the copy existed rebuild the candidate
+  from this checkout's seat, which must still match.) Once no run is owed, or
+  a budget stop leaves runs owed that can never fit, the driver prints the
+  clean-up, `rm -rf` of `<results>-arms`.
+- **A clean start.** Each session runs from a fresh fixture repo under the
+  system temp directory, and the runner starts from `/`. The driver builds
+  the runner's environment itself from an allow-list: `PATH`, `HOME`, `USER`,
+  `LOGNAME`, `SHELL`, `LANG`, every `LC_*`, `TERM`, `TMPDIR`, `TZ`,
+  `CLAUDE_CONFIG_DIR`, `CLAUDE_BIN`, `FABLEPOWERS_PYTHON`,
+  `FABLEPOWERS_BASH`, the run's seven `EVAL_*` labels, and the names listed
+  in `AB_PASS_ENV`; a name the caller does not have is simply absent, and
+  nothing else of the caller's environment reaches the run. `run-eval.sh`
+  then launches `claude` without `OLDPWD`, `EVAL_*`, `CLAUDE_BIN` or
+  `AB_RUNNER` (`FABLEPOWERS_PYTHON` is kept: the plugin's approval gate and
+  plan-waves read it in the session). The driver's own git calls drop the
+  caller's git location variables (`GIT_DIR` and the rest), so an exported
+  one cannot point them at another repository. An experiment may therefore
+  be started from anywhere, a Claude Code session included: that session's
+  variables no longer reach the eval sessions.
+- `AB_PASS_ENV` is a comma-separated list of further variable names to hand
+  to the runner: a provider, proxy or API-key variable, or a test stub's
+  settings. A login kept in the configuration directory needs none. A name
+  that is not a valid variable name, or that starts with `EVAL_`, is a usage
+  error.
+- The clean start is not a sandbox: the plugin directory is on the
+  session's command line, the other arm sits beside it, your user settings,
+  plugins and MCP servers still load, and the file-read tool is unconfined.
+  So after the experiment, before trusting the table, search every
+  transcript (`session.jsonl` and `session/subagents/` in each attempt
+  directory) for reads outside the fixture repo, the session's own plugin
+  directory and the session's own scratch directory (sessions may
+  legitimately write scripts there).
+- Each run is capped at $2. By default the experiment stops at **$45** of
+  recorded cost, $3 of it reserved for the eval 9 guard, so the A/B cells
+  stop at $42 (`--cap` and `--reserve` change both); a run that recorded no
+  cost counts as $2. A resume whose recorded limit is already passed stops at
+  once with INCOMPLETE. `--max-runs N` starts at most N runs (with
+  `--dry-run`, lists at most N; the owed count is still every run).
+- Rescore a saved attempt (a defective run, or after a fix to the measures):
+  `python3 -I tests/evals/lib/abmetrics.py score --repo "$(cat <attempt>/repo-path.txt)" --out <attempt> --fixture tests/evals/fixtures/<fixture> --arm <arm> --slot N --attempt N`.
+  It keeps the attempt's recorded `claude_version` unless `EVAL_CLAUDE_VERSION`
+  is set. Rescoring needs the fixture repository named in `repo-path.txt`,
+  which `run-eval.sh` keeps under the system temp directory: rescore a
+  defective run before that directory is cleared (a reboot may clear it). The
+  driver counts a saved attempt as done either way, so a run that can no
+  longer be rescored stays as it is. A run on the wrong model family stays
+  defective after a rescore (see the model check).
+- `bash tests/evals/test-ab.sh` runs the offline tests of all of this (no login).
+
+**Result (2026-12-13): DROP (size-trap).** The first candidate, a "smallest
+complete solution" paragraph in the implementer seat, ran 24 valid runs on
+Claude Code 2.1.341 against base commit b4dbd63 (0.8.2), $19.60 in all. Over
+the three trap fixtures the product of the median line ratios was 14/25
+(0.560) against a limit of 64/125 (0.512), a geometric mean of about 0.824
+against 0.80; the control (5/8), hidden checks (12/12 in both arms) and
+mutants (24/24 in both arms) held. The paragraph was reverted and the seat is
+unchanged. The table, the paragraph's text and the reading are in
+`docs/rationale.md` (Decisions 2026-12-13: the smallest complete solution).
+The harness and fixtures stay for the next seat-text question.
+
+**Result (2026-12-13, Sonnet and Haiku): DROP on both (size-trap).** The
+same paragraph, from the committed candidate file, with the seat on each
+smaller model: 40 valid runs per model, five per cell, on Claude Code
+2.1.341 against base commit b4dbd63 (0.8.2), $43.66 in all ($24.52 Sonnet,
+$19.14 Haiku). Sonnet: product of the trap ratios 81/95 (0.853), a geometric
+mean of about 0.948; Haiku: 441/800 (0.551), about 0.820; both against
+64/125 (0.512), 0.80. On both the control (5/5), hidden checks (20/20 in
+both arms) and mutants (Sonnet 45/45 in both arms, Haiku 44/44 and 40/40)
+held, and every implementer ran on the intended model. No guard run, since
+there was no KEEP; the seat is unchanged, and the candidate file stays for a
+future wording. The tables and the reading (Sonnet wrote its own normalizer
+on `ab-reuse` in every run of both arms, so the paragraph did not move the one
+trap a model took) are in `docs/rationale.md` (Decisions 2026-12-13: smaller
+models and the smallest complete solution).
 
 ## Offline checker tests
 

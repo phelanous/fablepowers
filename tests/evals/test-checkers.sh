@@ -162,6 +162,9 @@ if [[ $rc == 0 ]]; then
 else
   fail "eval18: the quick suite ($quick18) does not run tests/e2e/: $listed"
 fi
+for ev in ab-reuse ab-stdlib ab-scope ab-control; do
+  expect_waves "$ev" 'wave 1: T1'
+done
 rc=0
 got="$(bash "$WAVES" "$SCRIPT_DIR/fixtures/eval10/seed/docs/plans/demo.md" 2>&1)" || rc=$?
 if [[ $rc -eq 2 && "$got" == *"plan-waves: no-depends: T3"* ]]; then

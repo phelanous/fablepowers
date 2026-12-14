@@ -484,6 +484,7 @@ bash tests/scripts/test-session-timeline.sh             # session-timeline.py co
 bash tests/subagent-execution/test-plan-waves.sh        # plan-waves wave script
 bash tests/subagent-execution/test-suite-check.sh       # suite-check run records
 bash tests/evals/test-checkers.sh                       # live-eval checkers against offline fixtures
+bash tests/evals/test-ab.sh                             # implementer A/B eval: per-run metrics, offline
 python3 -m unittest discover -s ci -p 'test_*.py'       # the CI helper and the workflow's shape
 ```
 

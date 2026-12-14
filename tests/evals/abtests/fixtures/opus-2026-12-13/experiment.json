@@ -1,0 +1,7 @@
+{
+  "base_commit": "b4dbd637828e51a8a8640959bf9fc04e2657fcec",
+  "claude_version": "2.1.341 (Claude Code)",
+  "cap_usd": 45,
+  "reserve_usd": 3,
+  "run_cap_usd": 2
+}

@@ -3,7 +3,7 @@ name: using-git-worktrees
 description: Use when starting feature work that needs isolation from current workspace or before executing implementation plans - ensures an isolated workspace exists via native tools or git worktree fallback
 ---
 
-> Vendored from [superpowers](https://github.com/obra/superpowers) v7.0.0 by Jesse Vincent, MIT licensed; see NOTICE. Cross-references retargeted to fablepowers skills. Adapted: plan-requested worktree counts as consent; submodule guard dropped; worktree location anchored at the project root.
+> Vendored from [superpowers](https://github.com/obra/superpowers) v7.0.0 by Jesse Vincent, MIT licensed; see NOTICE. Cross-references retargeted to fablepowers skills. Adapted: plan-requested worktree counts as consent; submodule guard dropped; worktree location anchored at the project root; Step 3 skipped for a plan whose baseline check stands in for it.
 
 # Using Git Worktrees
 
@@ -138,7 +138,9 @@ if [ -f go.mod ]; then go mod download; fi
 
 ## Step 3: Verify Clean Baseline
 
-Run tests to ensure workspace starts clean:
+**Skip this step when the worktree is for a plan that `fablepowers:subagent-execution` will run.** The plan's baseline check stands in for it (`fablepowers:subagent-execution`): it runs the full suite on the same tree before the first dispatch, so a slow suite is not run twice. In the report, say `Baseline: the plan's baseline check` in place of the test count.
+
+Otherwise, run tests to ensure workspace starts clean:
 
 ```bash
 # Use project-appropriate command
@@ -174,6 +176,7 @@ Ready to implement <feature-name>
 | Directory not ignored | Add to .gitignore + commit |
 | Permission error on create | Sandbox fallback, work in place |
 | Tests fail during baseline | Report failures + ask |
+| Worktree for a plan `fablepowers:subagent-execution` will run | Skip Step 3; the plan's baseline check stands in for it |
 | No package.json/Cargo.toml | Skip dependency install |
 
 ## Common Rationalizations
@@ -186,7 +189,7 @@ Ready to implement <feature-name>
 | "`.worktrees` relative to where I am is fine" | Resolve it under `MAIN_ROOT`. From a subdirectory or another worktree, a relative `.worktrees` lands somewhere finishing will never clean up. |
 | "The worktree directory is surely ignored already" | Run `git check-ignore`. An unignored worktree directory commits the whole tree into the repo. |
 | "Any directory name works" | Explicit instructions beat an existing project-local directory, which beats the `.worktrees/` default. |
-| "The workspace is fresh — baseline tests can wait" | A dirty baseline makes every later failure ambiguous. Run the tests now; proceeding past failures is your human partner's call. |
+| "The workspace is fresh — baseline tests can wait" | A dirty baseline makes every later failure ambiguous. Run the tests now; proceeding past failures is your human partner's call. For a plan that `fablepowers:subagent-execution` will run, its baseline check is that run, before any dispatch. |
 
 ## Integration
 

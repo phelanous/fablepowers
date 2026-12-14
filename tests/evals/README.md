@@ -176,13 +176,21 @@ legacy form only for resume fixtures). Test 15 pins the ledger helpers in
 `written_check_lines`, `parse_mode_line`, `mode_lines`, and the exact
 full-suite matcher `runs_full_suite_text` / `full_suite_calls` /
 `ran_full_suite` (a whole command; when the command runs a script, an
-equivalent invocation of that script with the same arguments: `sh` or `bash`
-with options, `-o pipefail` included, `./tests/run-all.sh`, an absolute or
-task-worktree path, or a path relative to a `cd` still in force, such as
-`cd tests;bash run-all.sh` but not a `cd` inside a subshell that has closed;
-a `bash -c` argument; a script the agent wrote and ran; or `suite-check run`
-inline or by a command file whose content is the command or runs it by those
-rules. A run of one test file under the same runner does not count).
+equivalent invocation of that script with the same arguments: `sh`, `bash`,
+`zsh` or `dash` with single-letter options, where each word holding one `o`
+or `O` takes an option name (`-o pipefail`, `-euo pipefail`, `+O extglob`;
+a word with two, such as `-oO`, is not read, and long options such as
+`--norc` are not either), `./tests/run-all.sh`, an absolute or task-worktree
+path, or a path relative to a `cd <dir>` or `pushd <dir>` still in force,
+such as `cd tests;bash run-all.sh`, `cd -- tests; …` or `if cd tests; then
+…`. Not in force: a `cd` inside a subshell that has closed, in a pipeline
+or in the background (`cd tests | …`, `cd tests & …`), and a `pushd` undone
+by `popd`; a `cd` to a directory not written out (`~`, `-`, `$d`) is
+skipped, leaving the one before it in force. Also a `bash -c` argument; a
+script the agent wrote and ran; or `suite-check run` inline or by a command
+file whose content is the command or runs it by those rules. Shell comments
+are removed first, so a command after a `#` does not count, and neither does
+a run of one test file under the same runner).
 
 The run-eval tests also drive a copy of `run-eval.sh` on synthetic fixtures
 with a stand-in `claude` that records its environment: an `env` file's lines

@@ -1457,15 +1457,23 @@ files leaves its records uncitable; the final report says so.
 (`tests/subagent-execution/test-suite-check.sh`), and the eval checkers have
 offline cases for every new assertion. The nine new live evals, `eval13` to
 `eval19`, each ran once on Claude Code 2.1.341 and passed every assertion
-($9.68; per run in the CHANGELOG entry for 0.9.0). They ran against the
-release before its last fix round, which made `wait` and `find` print their
-outcome after the runs' permission denials of `$?` and shell variables, so
-no live run has read those words. The 13 earlier evals were not rerun: that
-fast mode is unchanged rests on `eval13-fast`, `eval17` and the offline
-checker tests. Not verified automatically: the dead-run and refused-run rules
-as the orchestrator applies them (only the helper's states are tested), a
-real suspend during a check, and the claim that the clock excludes suspended
-time on macOS. The offline suite shows only that a run paused with SIGSTOP
+($9.69; per run in the CHANGELOG entry for 0.9.0). They ran against
+454446e, before the fix round of 848f183 that made `wait` and `find` print
+their outcome. Of their 25 permission denials, 12 were the orchestrator's:
+6 calls of `plan-waves` or `review-package` through a shell variable, 5
+`suite-check` calls holding a variable or `$?`, and a file-reading loop.
+The other 13 were subagents' mutation checks, reads and probes, and 4 of
+the 25 held no variable at all. After that round `eval14` and `eval15`
+were rerun on 848f183 and passed again ($2.34; $12.03 for all eleven runs).
+They read the printed words, and none of their 3 denials was a
+`suite-check` call; the other seven results come from before it. The rule
+of literal paths now covers every bundled script, and that extension has
+no live run. The 13 earlier evals (listed in the CHANGELOG entry) were not
+rerun: that fast mode is unchanged rests on `eval13-fast`, `eval17` and the
+offline checker tests. Not verified automatically: the dead-run and
+refused-run rules as the orchestrator applies them (only the helper's
+states are tested), a real suspend during a check, and the claim that the
+clock excludes suspended time on macOS. The offline suite shows only that a run paused with SIGSTOP
 and resumed completes. Codex, OpenCode and Pi have no live run.
 
 ### What to watch next audit

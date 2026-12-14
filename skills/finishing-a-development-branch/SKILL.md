@@ -32,9 +32,10 @@ bash "<subagent-execution base dir>/suite-check" find "<workspace>" --command-fi
 ```
 
 It prints `hit <run name>` and then the record's lines, or `miss`: read
-that word, not the exit status. Call it as written, with literal paths, one
-helper call per command, and no shell variables or `$?`
-(`fablepowers:subagent-execution`, Running a check: Calling the helper).
+that word, not the exit status. Call it as written: literal paths, one
+script call per command, no shell variables and no `$?`
+(`fablepowers:subagent-execution`, Workspace and ledger: Calling the
+bundled scripts).
 On a hit, do not rerun: read the log and the `.done` it names now, cite
 them (run name, count from the log, tree hash), and append the `check final`
 line with `cited <run name>`. On a miss, run a check with id `final` through
@@ -430,7 +431,7 @@ usable for this worktree, leave everything and say so.
 
 | Excuse | Reality |
 |--------|---------|
-| "Tests passed earlier this session" | Run the suite on the tree you are about to integrate, or cite a run record for that exact tree that `find` returns now, its log and exit status read now. A green run only proves the tree it ran on, and memory of a run is not a record. |
+| "Tests passed earlier this session" | Run the suite on the tree you are about to integrate, or cite a run record for that exact tree that `find` returns now, its log and its `.done`'s `exit` line read now. A green run only proves the tree it ran on, and memory of a run is not a record. |
 | "They obviously want it merged" | Integration is your human partner's decision. Present the menu and wait. |
 | "They seem done with this feature — I'll offer to discard it" | The menu is complete as written. Discard happens only when your human partner asks for it in so many words. |
 | "'Yeah, get rid of it' counts as confirmation" | Only the typed word `discard` authorizes deletion. |

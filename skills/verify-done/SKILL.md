@@ -20,7 +20,7 @@ Before saying "done", "fixed", "passing", "working", or committing/PRing with th
 
 | Claim | Required evidence |
 |---|---|
-| "Tests pass" | Full suite run just now, or a run record for this exact tree with a clean working tree, its log and exit status read now; count read from the log. A slow-mode implementer's claim is its slow-mode ladder (`fablepowers:behavioral-testing`), not the full suite, which its dispatch forbids |
+| "Tests pass" | Full suite run just now, or a run record for this exact tree with a clean working tree, its log and its `.done`'s `exit` line read now; count read from the log. A slow-mode implementer's claim is its slow-mode ladder (`fablepowers:behavioral-testing`), not the full suite, which its dispatch forbids |
 | "Fixed the bug" | Reproduction case run just now, observed passing |
 | "Feature works" | Feature exercised end-to-end just now |
 | "Builds / typechecks / lints clean" | The command, run just now, output read |
@@ -36,11 +36,11 @@ Where reuse applies, before claiming "tests pass", ask `find` in the plan worktr
 bash "<subagent-execution base dir>/suite-check" find "<workspace>" --command-file "<workspace>/suite-command"
 ```
 
-It prints `hit <run name>` and then the record's lines, or `miss`: read that word, not the exit status. Call it as written, with literal paths, one helper call per command, and no shell variables or `$?` (`fablepowers:subagent-execution`, Running a check: Calling the helper).
+It prints `hit <run name>` and then the record's lines, or `miss`: read that word, not the exit status. Call it as written: literal paths, one script call per command, no shell variables and no `$?` (`fablepowers:subagent-execution`, Workspace and ledger: Calling the bundled scripts).
 
 - **Hit:** do not rerun. Read the log and the `.done` it names now, and cite them: run name, count from the log, tree hash. Append `check final | <head7> | PASS | tree <tree12> <seconds>s cited <run name>`.
-- **Miss** (another tree, a dirty working tree, or a newest record that failed): run a check with id `final` through `suite-check` as `fablepowers:subagent-execution` says (Checks, baseline and mode: Running a check), append its `check final | <head7> | PASS|FAIL | tree <tree12> <seconds>s` line, and read its log and exit status.
+- **Miss** (another tree, a dirty working tree, or a newest record that failed): run a check with id `final` through `suite-check` as `fablepowers:subagent-execution` says (Checks, baseline and mode: Running a check), append its `check final | <head7> | PASS|FAIL | tree <tree12> <seconds>s` line, and read its log and the `.done`'s `exit` line.
 
 ## Red flags in your own drafting
 
-Catch yourself writing: "should work", "should now pass", "this fixes", "I've verified" (past run), "tests are passing" (stale run). Each one means: stop, run the command, then finish the sentence with what actually happened. Memory of an earlier run, a check included, is still not evidence: a run record counts only when `find` returns it for this tree now and you read its log and exit status now.
+Catch yourself writing: "should work", "should now pass", "this fixes", "I've verified" (past run), "tests are passing" (stale run). Each one means: stop, run the command, then finish the sentence with what actually happened. Memory of an earlier run, a check included, is still not evidence: a run record counts only when `find` returns it for this tree now and you read its log and its `.done`'s `exit` line now.

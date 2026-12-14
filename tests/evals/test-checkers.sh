@@ -1328,6 +1328,28 @@ for text, cmd, files, want in [
         ("cd /r && bash -o pipefail -x ./tests/run-all.sh 2>&1 | tail -3", FULL, None, True),
         ("(cd /r/tests; bash run-all.sh) > /s/x.log 2>&1", FULL, None, True),
         ("{ cd /r/tests; bash run-all.sh; }", FULL, None, True),
+        # Bundled options whose `o` takes the next word, `cd --`, a cd as an
+        # `if` condition, and pushd (re-review 2, L1).
+        ("bash -eo pipefail tests/run-all.sh", FULL, None, True),
+        ("bash -euo pipefail tests/run-all.sh", FULL, None, True),
+        ("cd /r && bash -eo pipefail ./tests/run-all.sh 2>&1 | tail", FULL, None, True),
+        ("bash -eo pipefail -c \"bash tests/run-all.sh\"", FULL, None, True),
+        ("bash -eo pipefail tests/run-all.sh", "bash -o pipefail tests/run-all.sh", None, True),
+        ("sh /r/tests/run-all.sh", "bash -euo pipefail tests/run-all.sh", None, True),
+        ("cd -- /r/tests; bash run-all.sh", FULL, None, True),
+        ("if cd /r/tests; then bash run-all.sh; fi", FULL, None, True),
+        ("pushd /r/tests; bash run-all.sh", FULL, None, True),
+        # Not in force, not run: a cd in a pipeline or in the background, a
+        # cd undone by popd, a command inside a comment, and `-o` given a
+        # path instead of an option name.
+        ("cd /r/tests | bash run-all.sh", FULL, None, False),
+        ("cd /r/tests & bash run-all.sh", FULL, None, False),
+        ("ls | cd /r/tests; bash run-all.sh", FULL, None, False),
+        ("pushd /r/tests; popd; bash run-all.sh", FULL, None, False),
+        ("cd /r/tests # comment; bash run-all.sh", FULL, None, False),
+        ("ls # bash tests/run-all.sh", FULL, None, False),
+        ("bash -o tests/run-all.sh", FULL, None, False),
+        ("echo '# x'; bash tests/run-all.sh", FULL, None, True),
         # Not the full suite: one test file under the same runner, a quick
         # suite's command file, substrings, other commands.
         ("bash tests/run-all.sh tests/test_mul.py", FULL, None, False),

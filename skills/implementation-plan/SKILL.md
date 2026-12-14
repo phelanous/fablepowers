@@ -75,7 +75,7 @@ Before executing, dispatch **one `fablepowers:reviewer`** (fresh context) to rev
 1. Every task has exactly one Depends on line and one Touches line.
 2. No dependency that a shared contract could replace: a task that needs only another task's type, schema, enum or API shape should depend on a pinned contract, not on that task.
 3. The Parallel safety section covers the resources the tasks touch, including the `worktree env` line, and every Touches entry names a resource listed there.
-4. The plan passes `plan-waves`: the reviewer runs `bash "<subagent-execution base dir>/plan-waves" <plan>` itself (from this skill's directory, `../subagent-execution/plan-waves`) and reports a non-zero exit as a finding, quoting its `plan-waves: <kind>: …` stderr lines.
+4. The plan passes `plan-waves`: the reviewer runs `bash "<subagent-execution base dir>/plan-waves" <plan>` itself (from this skill's directory, `../subagent-execution/plan-waves`) and reports a non-zero exit as a finding, quoting its `plan-waves: <kind>: …` stderr lines. The dispatch tells it to call `plan-waves` as written: literal paths, one script call per command, no shell variables and no `$?` (`fablepowers:subagent-execution`, Workspace and ledger: Calling the bundled scripts).
 5. A plan with a `serialize` run resource that the full suite uses names a `pre-commit suite` command that leaves every serialized part out, and each such resource's line names its part's `run:` command; together they make up the full suite. With more than one, no part's command also runs another resource's part. Every `isolate` run resource is assigned to every task worktree.
 6. The full-suite command, and the pre-commit suite when there is one, don't descend into `.worktrees/` (see the `worktree env` paragraph).
 7. Every task has an `**Existing tests:**` line.
@@ -83,7 +83,7 @@ Before executing, dispatch **one `fablepowers:reviewer`** (fresh context) to rev
 9. A quick suite contains no serialized part and does not descend into `.worktrees/`.
 10. An affected command uses only a tool the project already has.
 
-Name the report path `<workspace>/reports/review-plan.md` in the dispatch (workspace: `<toplevel>/.fablepowers/<plan-basename-without-.md>/`, created by `bash "<implementation-plan base dir>/../integration-review/review-package" --init <plan>`). Fix findings, then proceed to `fablepowers:subagent-execution`. This replaces per-task spec review — do it once, up front, where it's cheap.
+Name the report path `<workspace>/reports/review-plan.md` in the dispatch (workspace: `<toplevel>/.fablepowers/<plan-basename-without-.md>/`, created by `bash "<implementation-plan base dir>/../integration-review/review-package" --init <plan>`, called the same way). Fix findings, then proceed to `fablepowers:subagent-execution`. This replaces per-task spec review — do it once, up front, where it's cheap.
 
 ## Header
 

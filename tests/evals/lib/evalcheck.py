@@ -474,9 +474,11 @@ _CMD_BEFORE = re.compile(r"(?:^|[;&|({\n]|\b(?:then|do|else|elif|if|while|until)
                          r"(?:(?:\w+=\S*|exec|time|nohup|env|timeout\s+\S+)\s+)*$")
 # After it: the end, a separator, a closing group or a redirection.
 _CMD_AFTER = re.compile(r"^\s*(?:$|[;&|)}\n]|\d*[<>])")
-# A shell's options before its script or `-c`: flags (`-x`, `-eu`), and the
-# options that take an argument (`-o pipefail`, `+O extglob`).
-_SH_OPTS = r"(?:(?:[-+][oO]\s+\w+|-\w+)\s+)*"
+# A shell's options before its script or `-c`: flags (`-x`, `-eu`, `+x`), and
+# a flag word with one `o` or `O`, which takes the next word as an option
+# name (`-o pipefail`, `-euo pipefail`, `+O extglob`). A word with two (`-oO
+# a b`) is not read, so a command after it is not matched.
+_SH_OPTS = r"(?:(?:[-+][A-NP-Za-np-z]*[oO][A-NP-Za-np-z]*\s+\w+|[-+][A-NP-Za-np-z]+)\s+)*"
 _SH_C = re.compile(r"(?:\S*/)?(?:ba|z|da)?sh\s+" + _SH_OPTS + r"-c\s+(?=['\"])")
 _SCRIPT_RUNNER = re.compile(r"(?:(?:\S*/)?(?:ba|z|da)?sh\s+" + _SH_OPTS + r"|source\s+|\.\s+)?$")
 
@@ -520,31 +522,48 @@ _SHELL_WORD = re.compile(r"^(?:\S*/)?(?:ba|z|da)?sh$")
 
 def _script_form(command):
     """(script path, its arguments) when `command` runs a script file:
-    `<sh|bash|zsh|dash> [-opts] <path> [args]` (an `-o`/`-O` option takes
-    the next word), or `<path> [args]` with a slash in the path; else
-    None."""
+    `<sh|bash|zsh|dash> [-opts] <path> [args]` (each `o` or `O` in an option
+    word, `-o` or `-euo`, takes one more word), or `<path> [args]` with a
+    slash in the path; else None."""
     words = command.split()
     i = 0
     if words and _SHELL_WORD.match(words[0]):
         i = 1
         while i < len(words) and words[i][:1] in ("-", "+"):
-            i += 2 if words[i] in ("-o", "+o", "-O", "+O") else 1
+            w = words[i]
+            i += 1 if w.startswith("--") else 1 + sum(ch in "oO" for ch in w[1:])
     if i >= len(words) or (i == 0 and "/" not in words[0]):
         return None
     return words[i], words[i + 1:]
 
 
-def _cd_word(text):
-    """The first shell word of `text`, ended by whitespace or by a separator
-    glued to it (`/r/tests;bash ...`), quotes removed; or None."""
+_REDIRECTS = {">", ">>", "<", "<<", ">&", "<&", "&>", "&>>", ">|", "<>"}
+
+
+def _dir_change(text):
+    """The words of the cd, pushd or popd command that `text` starts with
+    (after the command name), and the separator token that ends it (None at
+    the end); quotes removed, redirections skipped. None when it does not
+    parse. A newline ends it like `;`."""
     import shlex
+    text = text.split("\n", 1)[0]
     try:
         lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
         lex.whitespace_split, lex.commenters = True, ""
-        word = lex.get_token()
+        tokens = list(lex)
     except ValueError:
         return None
-    return None if not word or word[0] in ";&|()<>" else word
+    words, i = [], 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in _REDIRECTS:
+            i += 2
+            continue
+        if t and t[0] in ";&|()<>":
+            return words, t
+        words.append(t)
+        i += 1
+    return words, None
 
 
 def _subshell_closed(text):
@@ -566,16 +585,78 @@ def _subshell_closed(text):
     return False
 
 
+_DIR_CMD = re.compile(r"(?P<pre>^|\|\||&&|[;&|(\n{]|\b(?:then|do|else|elif|if|while|until)\b)"
+                      r"\s*(?P<cmd>cd|pushd|popd)(?=\s|$|[;&|)])")
+
+
 def _last_cd(before):
-    """The directory of the last `cd <dir>` in command position in `before`
-    that is still in force at its end, or None. A cd inside a subshell
-    (`( ... )` or `$( ... )`) that has closed by then is not in force."""
-    found = None
-    for m in re.finditer(r"(?:^|[;&|(\n{]|\b(?:then|do)\b)\s*cd\s+", before):
-        word = _cd_word(before[m.end():])
-        if word and not word.startswith(("-", "~", "$")) and not _subshell_closed(before[m.end():]):
-            found = word
-    return found
+    """The directory a preceding `cd <dir>` or `pushd <dir>` in command
+    position leaves in force at the end of `before`, or None. `cd -- <dir>`
+    and cd's `-L`/`-P` options are read; a cd as an `if`/`while` condition
+    counts. Not in force: a cd inside a subshell (`( ... )` or `$( ... )`)
+    that has closed, one in a pipeline (`cd x | ...`, `... | cd x`) or in
+    the background (`cd x & ...`), and a pushd undone by a popd. A cd to a
+    directory not written out (`~`, `-`, `$d`) is skipped."""
+    stack = [None]
+    for m in _DIR_CMD.finditer(before):
+        if m.group("pre") == "|":
+            continue
+        rest = before[m.end():]
+        parsed = _dir_change(rest)
+        if parsed is None or _subshell_closed(rest):
+            continue
+        words, sep = parsed
+        if sep in ("|", "&", "|&"):
+            continue
+        cmd = m.group("cmd")
+        if cmd == "popd":
+            if "-n" not in words:
+                if len(stack) > 1:
+                    stack.pop()
+                else:
+                    stack[-1] = None
+            continue
+        if cmd == "pushd" and "-n" in words:
+            continue
+        while words and words[0] in (("-L", "-P", "-e", "-@") if cmd == "cd" else ()):
+            words = words[1:]
+        if words and words[0] == "--":
+            words = words[1:]
+        if not words or words[0].startswith(("-", "+", "~", "$")):
+            continue
+        if cmd == "pushd":
+            stack.append(words[0])
+        else:
+            stack[-1] = words[0]
+    return stack[-1]
+
+
+def _strip_comments(text):
+    """`text` without its shell comments: a `#` that starts a word, outside
+    quotes, to the end of its line."""
+    out, quote, i = [], None, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch == "\\" and i + 1 < len(text):
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
+            j = text.find("\n", i)
+            i = len(text) if j < 0 else j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _same_script(path, script, before):
@@ -595,10 +676,11 @@ def _same_script(path, script, before):
 def _script_invocation(text, command):
     """`text` runs the script of the script-form `command` (`bash
     tests/run-all.sh`) in an equivalent way: by any of sh, bash, zsh, dash
-    (with options, `-o pipefail` included), `source` or `.`, or directly by
-    a path with a slash; its path written `./tests/run-all.sh`, absolute,
-    under a task worktree, or relative to a preceding `cd` still in force
-    (`cd /r/tests;bash run-all.sh` too, not a cd in a closed subshell); with
+    (with the options `_SH_OPTS` reads: `-x`, `-o pipefail`, `-euo
+    pipefail`), `source` or `.`, or directly by a path with a slash; its
+    path written `./tests/run-all.sh`, absolute, under a task worktree, or
+    relative to a preceding `cd` or `pushd` still in force (see `_last_cd`);
+    with
     exactly the command's arguments, in command position, and followed by
     the end, a separator or a redirection."""
     form = _script_form(command)
@@ -657,11 +739,12 @@ def runs_full_suite_text(text, command, file_text=None, depth=0):
     -c`, read by the same rules; (3) through `suite-check run` with the
     command after `--`, or with `--command-file <path>` whose content
     (`file_text(path)`, None when unknown) is the command or runs it, both
-    trimmed. A run of one test file under the same runner (`<command>
+    trimmed. Shell comments are removed first. A run of one test file under
+    the same runner (`<command>
     tests/test_x.py`), an `echo` or `cat` of the command, and a command file
     holding another command (the quick suite's) do not count. Script files
     are the caller's: see `full_suite_calls`."""
-    text, file_text = text or "", file_text or (lambda p: None)
+    text, file_text = _strip_comments(text or ""), file_text or (lambda p: None)
     if _whole_command(text, command) or _script_invocation(text, command) \
             or _suite_check_runs(text, command, file_text, depth):
         return True

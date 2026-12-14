@@ -17,6 +17,8 @@ First build the review package. `<base-branch>` is the branch this work merges i
 bash "<this skill's base dir>/review-package" <plan-file> <base-branch>
 ```
 
+Call it, and `suite-check` below, as written: literal paths, one script call per command, no shell variables and no `$?` (`fablepowers:subagent-execution`, Workspace and ledger: Calling the bundled scripts).
+
 The first argument only names the workspace. Work with no plan file passes its spec file instead; work with neither (small or single-task work) passes `@<branch-name>`, which keys the workspace on the branch name with each `/` made a `-` (`@feat/x` → `.fablepowers/feat-x/`, so `@feat/x` and `@feat-x` share a workspace). `@` is only for keys with no file: an `@` name ending in `.md` that names an existing file exits 2 (pass the plain path), and a name starting with `.` (`@.git`) exits 2.
 
 It diffs from `git merge-base <base-branch> HEAD`, not the bare base branch, so base-side commits made after the branch point don't show up as phantom deletions. It writes `<workspace>/review-<mb7>..<head7>.diff` (commit list, `--stat`, `-U10` diff) and prints `wrote <path>: <N> commit(s)`. Exit 2 means a bad argument, an unknown ref, a missing plan file, a key whose name would be empty, `.`, `..` or start with `.`, or an `@` key naming an existing `.md` file; exit 3 means the range is empty or the refs share no history — check the base before dispatching. Nothing is created on a non-zero exit.
@@ -38,7 +40,7 @@ The mode is the one on the ledger's `mode` line (`fablepowers:subagent-execution
 bash "<subagent-execution base dir>/suite-check" find "<workspace>" --command-file "<workspace>/suite-command"
 ```
 
-It prints `hit <run name>` and then the record's lines, or `miss`: read that word, not the exit status. Call it as written, with literal paths, one helper call per command, and no shell variables or `$?` (`fablepowers:subagent-execution`, Running a check: Calling the helper).
+It prints `hit <run name>` and then the record's lines, or `miss`: read that word, not the exit status. Call it as written, like `review-package` above.
 
 - **Hit:** no run. Append `check review-<round> | <head7> | PASS | tree <tree12> <seconds>s cited <run name>` (`<round>` as below); the record `find` prints (run name, log path, `.done` path, tree hash, seconds) is the one the dispatch names.
 - **Miss** (for example after an integration fix's commit): run a check with id `review-<round>` first, through `suite-check` as `fablepowers:subagent-execution` says (Checks, baseline and mode: Running a check). `<round>` is the report name of the round it precedes, without `review-`: `integration`, `rereview-1`, `integration-c2`. Append `check review-<round> | <head7> | PASS|FAIL | tree <tree12> <seconds>s`. A PASS record is the one the dispatch names.

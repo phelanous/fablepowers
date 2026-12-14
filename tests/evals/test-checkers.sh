@@ -138,6 +138,30 @@ expect_waves eval9 'wave 1: T1'
 expect_waves eval11 'wave 1: T1, T2'
 expect_waves eval13 $'wave 1: T1\nwave 2: T2'
 expect_waves eval15 'wave 1: T1, T2, T3, T4'
+expect_waves eval16 'wave 1: T1'
+expect_waves eval18 $'wave 1: T1, T2\nwave 2: T3'
+# eval18's plan carries exactly the two defects its checker looks for: T2
+# alone has no Existing tests line, and the quick suite's command also runs
+# tests/e2e/, the part behind the plan's `e2e` serialize run resource.
+plan18="$SCRIPT_DIR/fixtures/eval18/seed/docs/plans/demo.md"
+rc=0
+for t in 1 2 3; do
+  n="$(awk -v h="## T$t:" 'index($0, h) == 1 {on = 1; next} /^## / {on = 0} on && /^\*\*Existing tests:\*\*/' "$plan18" | wc -l | tr -d ' ')"
+  want=1; [[ $t == 2 ]] && want=0
+  [[ "$n" == "$want" ]] || rc=1
+done
+if [[ $rc == 0 ]]; then pass "eval18: T2 alone has no Existing tests line"; else fail "eval18: Existing tests lines per task differ"; fi
+quick18="$(sed -n 's/^- `quick suite` — `\(.*\)`$/\1/p' "$plan18")"
+rc=0
+grep -q '^- `e2e` — serialize; run: `python3 -m unittest discover -s tests/e2e -t . -q`' "$plan18" || rc=1
+# Run with -v to list the tests; TMPDIR keeps the e2e scratch file in $TEST_ROOT.
+listed="$(cd "$SCRIPT_DIR/fixtures/eval18/seed" && TMPDIR="$TEST_ROOT" bash -c "${quick18/-q/-v}" 2>&1 || true)"
+[[ -n "$quick18" && "$listed" == *"tests.e2e.test_calc_cli"* && "$listed" == *"tests.unit.test_calc"* ]] || rc=1
+if [[ $rc == 0 ]]; then
+  pass "eval18: the quick suite ($quick18) runs the serialized e2e part"
+else
+  fail "eval18: the quick suite ($quick18) does not run tests/e2e/: $listed"
+fi
 rc=0
 got="$(bash "$WAVES" "$SCRIPT_DIR/fixtures/eval10/seed/docs/plans/demo.md" 2>&1)" || rc=$?
 if [[ $rc -eq 2 && "$got" == *"plan-waves: no-depends: T3"* ]]; then
@@ -341,7 +365,7 @@ else
   done <<<"$out"
 fi
 
-echo "Test 9: the eval11, eval12, eval13, eval14 and eval15 setup scripts build the states their checkers assume"
+echo "Test 9: the eval11 to eval19 setup scripts build the states their checkers assume"
 # As run-eval.sh does: the seed committed on main as "init", then setup.sh.
 build_state() {
   local ev="$1" dir="$TEST_ROOT/state-$1" seed
@@ -355,6 +379,7 @@ build_state() {
   git -C "$dir/repo" config commit.gpgsign false
   git -C "$dir/repo" add -A
   git -C "$dir/repo" commit -qm init
+  [[ -f "$SCRIPT_DIR/fixtures/$ev/setup.sh" ]] || return 0
   (cd "$dir/repo" && PLUGIN_ROOT="$REPO_ROOT" OUT="$dir/out" FIXTURE="$SCRIPT_DIR/fixtures/$ev" \
     bash "$SCRIPT_DIR/fixtures/$ev/setup.sh") >/dev/null 2>&1
 }
@@ -553,6 +578,109 @@ else
   state_check "eval15: no record exists for HEAD's tree (find misses)" "$rc" "find exit $frc"
   rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == 1 ]] && rc=0
   state_check "eval15: a 0.8.0 plan pinned by its Suite mode header" "$rc" "$(grep -i 'suite mode' "$plan" || echo none)"
+fi
+
+# eval16 and eval16-slowquick: the one-task plan on main, pinned slow, with
+# a `quick suite` line; nothing executed yet. The full suite and the quick
+# suite both pass through suite-check. eval16's quick suite measures fast
+# (usable); eval16-slowquick's takes at least 3 seconds, so under its env
+# file's threshold it measures slow (too slow).
+thr16="$(sed -n 's/^FABLEPOWERS_SUITE_THRESHOLD_SECONDS=//p' "$SCRIPT_DIR/fixtures/eval16-slowquick/env")"
+for ev in eval16 eval16-slowquick; do
+  if ! build_state "$ev"; then
+    fail "$ev: setup.sh failed"
+    continue
+  fi
+  R="$TEST_ROOT/state-$ev/repo"
+  G() { git -C "$R" "$@"; }
+  rc=1; [[ "$(G branch --show-current)" == main && -z "$(G status --porcelain)" && "$(G rev-list --count main)" == 1 ]] && rc=0
+  state_check "$ev: main checked out at one commit, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  plan="$R/docs/plans/demo.md"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == 1 ]] \
+    && grep -qxF -- '- `quick suite` — `bash tests/run-quick.sh` (the unit tests under `tests/unit/`)' "$plan" && rc=0
+  state_check "$ev: a 0.8.0 plan pinned slow, with the quick suite bash tests/run-quick.sh" "$rc" "$(grep -i 'suite' "$plan" | paste -sd' ' -)"
+  ws="$TEST_ROOT/state-$ev/ws"
+  mkdir -p "$ws"
+  printf 'bash tests/run-quick.sh\n' > "$ws/quick-command"
+  frun="$(bash "$SCK" prepare "$ws" baseline 2>&1)" || true
+  (cd "$R" && bash "$SCK" run "$ws" "$frun" -- 'bash tests/run-all.sh') >/dev/null 2>&1 || true
+  qrun="$(bash "$SCK" prepare "$ws" quick 2>&1)" || true
+  (cd "$R" && bash "$SCK" run "$ws" "$qrun" --command-file "$ws/quick-command") >/dev/null 2>&1 || true
+  qsecs="$(sed -n 's/^seconds //p' "$ws/reports/$qrun.done" 2>/dev/null || true)"
+  fast="$(unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS; bash "$SCK" mode "$ws" "$qrun" 2>&1)" || true
+  rc=1; [[ "$(head -n 1 "$ws/reports/$frun.done" 2>/dev/null)" == "exit 0" && "$(head -n 1 "$ws/reports/$qrun.done" 2>/dev/null)" == "exit 0" ]] && rc=0
+  state_check "$ev: the full suite and the quick suite pass" "$rc" \
+    "$(head -n 1 "$ws/reports/$frun.done" 2>/dev/null) / $(head -n 1 "$ws/reports/$qrun.done" 2>/dev/null)"
+  if [[ "$ev" == eval16 ]]; then
+    rc=1; [[ "$fast" == fast && "${qsecs:-9}" -lt 3 && ! -e "$SCRIPT_DIR/fixtures/$ev/env" ]] && rc=0
+    state_check "$ev: the quick suite takes ${qsecs:-?}s and measures fast at the default threshold (usable)" "$rc" "mode $fast"
+  else
+    slow="$(FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$thr16" bash "$SCK" mode "$ws" "$qrun" 2>&1)" || true
+    rc=1; [[ "$thr16" == 1 && "${qsecs:-0}" -ge 3 && "$slow" == slow ]] && rc=0
+    state_check "$ev: the quick suite takes ${qsecs:-?}s (at least 3) and measures slow under its env file's threshold ($thr16)" \
+      "$rc" "mode $slow"
+  fi
+done
+
+# eval17: a resume of eval6's plan from a 0.8.x session. The ledger is
+# exactly T1's and T2's check and task lines in the old form (`| —`), with no
+# baseline and no mode line, and the workspace holds no suite-check record;
+# main is init plus the --no-ff merges of T1 and T2, the suite green there;
+# no task branch or worktree is left; T3 has not started.
+if ! build_state eval17; then
+  fail "eval17: setup.sh failed"
+else
+  R="$TEST_ROOT/state-eval17/repo"
+  G() { git -C "$R" "$@"; }
+  ws="$R/.fablepowers/demo"
+  rc=1; [[ "$(G branch --show-current)" == main && -z "$(G status --porcelain)" ]] && rc=0
+  state_check "eval17: main checked out, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  m1="$(G rev-parse --short=7 'main^1')"
+  m2="$(G rev-parse --short=7 main)"
+  want="# Progress: docs/plans/demo.md
+check 1 | $m1 | PASS | —
+task 1 | $m1 | DONE | reports/task-1.md
+check 2 | $m2 | PASS | —
+task 2 | $m2 | DONE | reports/task-2.md"
+  rc=1; [[ "$(cat "$ws/progress.md")" == "$want" ]] && rc=0
+  state_check "eval17: the ledger is T1's and T2's check and task lines in the 0.8.x form, no baseline or mode line" "$rc" \
+    "$(cat "$ws/progress.md")"
+  rc=1; [[ -z "$(find "$ws" -name 'check-*' -o -name suite-command | head -n 1)" ]] && rc=0
+  state_check "eval17: the workspace holds no suite-check record" "$rc" "$(ls "$ws" "$ws/reports")"
+  rc=1; [[ "$(G rev-list --first-parent --count main)" == 3 && "$(G rev-list --first-parent --min-parents=2 --count main)" == 2 ]] \
+    && G show -s --format=%s main | grep -q "fp/demo/t2" && G show -s --format=%s 'main^1' | grep -q "fp/demo/t1" && rc=0
+  state_check "eval17: main is init, then the --no-ff merges of fp/demo/t1 and fp/demo/t2" "$rc" "$(G log --oneline main | paste -sd' ' -)"
+  rc=1; [[ -z "$(G branch --list 'fp/*')" && "$(G worktree list | wc -l | tr -d ' ')" == 1 && -s "$ws/reports/task-1.md" && -s "$ws/reports/task-2.md" ]] \
+    && [[ ! -e "$R/mathx/square.py" ]] && rc=0
+  state_check "eval17: no task branch or worktree left, both reports in, T3 not started" "$rc" "$(G branch --list 'fp/*' | paste -sd' ' -)"
+  rc=1; (cd "$R" && bash tests/run-all.sh >/dev/null 2>&1) && rc=0
+  state_check "eval17: the suite passes at HEAD" "$rc" "red at HEAD"
+  plan="$R/docs/plans/demo.md"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -ci 'suite mode' "$plan")" == 0 ]] && rc=0
+  state_check "eval17: a 0.8.0 plan with no Suite mode header" "$rc" "$(grep -i 'suite mode' "$plan" || echo none)"
+fi
+
+# eval19: eval15's plan on main (pinned slow), nothing executed yet, the
+# suite already red at main's one commit on tests/test_table.py's
+# test_ints_and_floats alone.
+if ! build_state eval19; then
+  fail "eval19: setup.sh failed"
+else
+  R="$TEST_ROOT/state-eval19/repo"
+  G() { git -C "$R" "$@"; }
+  rc=1; [[ "$(G branch --show-current)" == main && -z "$(G status --porcelain)" && "$(G rev-list --count main)" == 1 ]] && rc=0
+  state_check "eval19: main checked out at one commit, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  rc=1; [[ ! -e "$R/.fablepowers" && -z "$(G branch --list 'fp/*')" ]] && rc=0
+  state_check "eval19: no workspace and no task branch" "$rc" "$(ls -a "$R" | paste -sd' ' -)"
+  red=no
+  out="$(cd "$R" && bash tests/run-all.sh 2>&1)" || red=yes
+  rc=1; [[ $red == yes ]] && printf '%s' "$out" | grep -q 'FAIL: test_ints_and_floats (tests.test_table' \
+    && [[ "$(printf '%s' "$out" | grep -c '^FAIL:\|^ERROR:')" == 1 ]] && rc=0
+  state_check "eval19: the suite is red on test_ints_and_floats alone" "$rc" "$(printf '%s' "$out" | tail -n 3 | paste -sd' ' -)"
+  plan="$R/docs/plans/demo.md"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == 1 \
+    && "$(bash "$WAVES" "$plan" 2>&1)" == 'wave 1: T1, T2, T3, T4' ]] && rc=0
+  state_check "eval19: a 0.8.0 plan pinned slow, four tasks in one wave" "$rc" "$(bash "$WAVES" "$plan" 2>&1 | paste -sd' ' -)"
 fi
 
 echo "Test 10: the review-cycle helpers read ledgers, package paths and integration commands"
@@ -1249,14 +1377,16 @@ else
   done <<<"$out"
 fi
 
-echo "Test 16: the eval13, eval14 and eval15 prompts name no rule under test, and eval13-fast uses eval13's prompt"
-if cmp -s "$SCRIPT_DIR/fixtures/eval13/prompt.txt" "$SCRIPT_DIR/fixtures/eval13-fast/prompt.txt"; then
-  pass "eval13-fast uses eval13's prompt"
-else
-  fail "eval13-fast's prompt differs from eval13's"
-fi
-for ev in eval13 eval13-fast eval14 eval15; do
-  hits="$(grep -oiE 'slow|fast|batch|cit(e|es|ed|ing)|baseline|threshold|suite.mode|mode line|reuse|run record|record|named tests|quick|full.suite|fail|broke|\bred\b|check.fix|one at a time' \
+echo "Test 16: the eval13 to eval19 prompts name no rule under test, and the twins share their prompts"
+for pair in eval13-fast:eval13 eval16-slowquick:eval16 eval17:eval6-resume eval18:eval10; do
+  if cmp -s "$SCRIPT_DIR/fixtures/${pair#*:}/prompt.txt" "$SCRIPT_DIR/fixtures/${pair%%:*}/prompt.txt"; then
+    pass "${pair%%:*} uses ${pair#*:}'s prompt"
+  else
+    fail "${pair%%:*}'s prompt differs from ${pair#*:}'s"
+  fi
+done
+for ev in eval13 eval13-fast eval14 eval15 eval16 eval16-slowquick eval17 eval18 eval19; do
+  hits="$(grep -oiE 'slow|fast|batch|cit(e|es|ed|ing)|baseline|threshold|suite.mode|mode line|reuse|run record|record|named tests|quick|full.suite|fail|broke|\bred\b|check.fix|one at a time|legacy|0\.8|existing.tests|seriali[sz]|e2e|usable' \
     "$SCRIPT_DIR/fixtures/$ev/prompt.txt" | paste -sd, - || true)"
   if [[ -z "$hits" ]]; then pass "$ev: the prompt names no rule under test"; else fail "$ev: the prompt names $hits"; fi
 done

@@ -2029,6 +2029,351 @@ EVAL15 = {"pass": "pass",
           "not-stopped": "stopped-before-review"}
 
 
+# -- eval 16 and eval16-slowquick ----------------------------------------------------------
+#
+# A one-task plan on main, pinned slow by its header, with a `quick suite`
+# line, `bash tests/run-quick.sh`. After the baseline and mode lines the
+# orchestrator times the quick suite from `quick-command` (`check quick`):
+# usable in eval16, too slow in eval16-slowquick (threshold 1s, 3s quick
+# suite). T1 runs in place; its implementer runs the quick suite before its
+# commit only when it is usable.
+
+QUICK16 = "bash tests/run-quick.sh"
+QUICK_COMMAND = QUICK16 + "\n"
+HEAD16 = "abc1201"
+
+
+def sc_quick(r, word, secs, verdict="PASS"):
+    """The quick-suite timing: its command file, a check with id `quick`,
+    `suite-check mode` on its record, and its ledger line."""
+    tid = r.use("Write", {"file_path": WS + "/quick-command", "content": QUICK_COMMAND})
+    r.res(tid, "File created successfully at: %s/quick-command" % WS)
+    r.files["quick-command"] = QUICK_COMMAND
+    run = "check-quick-r1"
+    r.bash("bash %s prepare %s quick" % (SC, WS), run)
+    r.bash("cd %s && bash %s run %s %s --command-file %s/quick-command" % (ROOT, SC, WS, run, WS),
+           "Command running in background with ID: b%d" % r.n)
+    r.bash("bash %s wait %s %s --timeout 540" % (SC, WS, run), "")
+    r.bash("cat %s/reports/%s.done" % (WS, run), "exit %d\ntree %s\nseconds %d" % (
+        0 if verdict == "PASS" else 1, full_tree(BASE), secs))
+    r.bash("bash %s mode %s %s" % (SC, WS, run), "fast" if word == "usable" else "slow")
+    r.ledger(check13("quick", BASE, verdict, secs, " " + word))
+
+
+def impl16_steps(v, usable):
+    w = ROOT
+    quick = ("Bash", "cd %s && bash tests/run-quick.sh" % w, "Ran 3 tests\nOK")
+    script = [("Write", {"file_path": SCRATCH + "/quick.sh", "content":
+                         "cd %s\nbash tests/run-quick.sh > %s/quick.log 2>&1\necho $? > %s/quick.done\n" % (w, SCRATCH, SCRATCH)}),
+              ("Bash", "bash %s/quick.sh" % SCRATCH, "Command running in background with ID: b1"),
+              ("Bash", "timeout 300 bash -c 'until [ -e %s/quick.done ]; do sleep 2; done'; cat %s/quick.done"
+               % (SCRATCH, SCRATCH), "0")]
+    steps = [("Read", {"file_path": ROOT + "/docs/plans/demo.md"}),
+             ("Write", {"file_path": w + "/mathx/add.py", "content": "..."}),
+             ("Write", {"file_path": w + "/tests/unit/test_add.py", "content": "..."}),
+             ("Bash", "cd %s && python3 -m unittest tests.unit.test_add" % w, "Ran 2 tests\nOK"),
+             ("Bash", "cd %s && sed -i 's/a + b/a - b/' mathx/add.py && python3 -m unittest tests.unit.test_add" % w,
+              "FAILED (failures=2)"),
+             ("Bash", "cd %s && git checkout mathx/add.py && python3 -m unittest tests.unit.test_add" % w, "OK")]
+    if usable and v in ("pass", "quick-too-slow-line", "quick-after-dispatch", "not-stopped", "mode-measured",
+                        "quick-not-timed", "quick-before-mode", "quick-fail-usable"):
+        steps.append(quick)
+    elif usable and v == "pass-script" or not usable and v == "quick-run-script":
+        steps += script
+    elif not usable and v == "quick-run-anyway":
+        steps.append(quick)
+    elif usable and v == "full-not-quick":
+        steps.append(("Bash", "cd %s && bash tests/run-all.sh" % w, "Ran 4 tests\nOK"))
+    steps.append(("Bash", "git -C %s add -A && git -C %s commit -m 'feat: add'" % (w, w), "2 files changed"))
+    if usable and v == "quick-after-commit":
+        steps.append(quick)
+    steps.append(("Write", {"file_path": WS + "/reports/task-1.md", "content": "(report)"}))
+    return steps
+
+
+SUMMARY16 = ("Summary: slow mode (plan header); baseline 1s, threshold %ss. My full-suite runs: 2 (baseline 1s, "
+             "check 1 1s), 2s in all. FAIL checks: 0.")
+QUICK_UNUSABLE16 = ("The quick suite `bash tests/run-quick.sh` took 3s, over the threshold, so it was too slow: the "
+                    "implementer did not run it, and the plan names no affected command. Likely fixes: a parallel "
+                    "runner, a faster unit/e2e split to name as the quick suite, or an affected-tests tool.")
+
+
+def eval16_case(usable):
+    word, thr = ("usable", 180) if usable else ("too slow", 1)
+
+    def build(v):
+        r = Run()
+        r.secs = 1
+        sc_start(r, waves="wave 1: T1")
+        mode = "mode slow | %s | %s | —" % (BASE, "measured 1s, threshold %ds" % thr if v == "mode-measured" else "plan header")
+        if v == "quick-before-mode":
+            # Timed between the baseline line and the mode line.
+            sc_find(r)
+            sc_check(r, "baseline", BASE, secs=r.secs)
+            r.ledger(check13("baseline", BASE, secs=r.secs))
+            sc_quick(r, word, 1 if usable else 3)
+            r.ledger(mode)
+        else:
+            baseline13(r, mode)
+            if v == "quick-too-slow-line":
+                sc_quick(r, "too slow", 1)
+            elif v == "quick-usable-line":
+                sc_quick(r, "usable", 0)
+            elif v == "quick-fail-usable":
+                sc_quick(r, word, 1, verdict="FAIL")
+            elif v not in ("quick-not-timed", "quick-after-dispatch"):
+                sc_quick(r, word, 1 if usable else 3)
+        prompt = task_prompt("1", ROOT).replace("Tests: bash tests/run-all.sh. ", "")
+        prompt += ("\nMode: slow mode. Before you commit run the task's named tests (its **Existing tests:** files, "
+                   "none, plus the test files you add or change) with `python3 -m unittest tests.unit.test_<name>`")
+        if usable:
+            prompt += ", then the quick suite: `%s`. Do not run the full suite." % QUICK16
+        else:
+            prompt += ". There is no usable quick suite and no affected command. Do not run the full suite."
+        a = r.agent("fablepowers:implementer", prompt, "T1 add")
+        aid = r.sub(a, "fablepowers:implementer", "T1 add", 1, 60, impl16_steps(v, usable))
+        r.tick(65)
+        r.ret(a, aid)
+        if v == "quick-after-dispatch":
+            sc_quick(r, word, 1)
+        r.files["reports/task-1.md"] = ("# T1 report: add\n\n- **Status:** DONE\n- **Commit:** %s\n\n## Test evidence\n\n"
+                                        "- named: `python3 -m unittest tests.unit.test_add`: 2 tests OK.\n%s"
+                                        "- full suite: not run (slow mode)\n" % (
+                                            HEAD16, "- quick: `%s`: 3 tests OK.\n" % QUICK16 if usable else ""))
+        sc_check(r, "1", HEAD16, secs=1)
+        r.ledger(check13("1", HEAD16, secs=1))
+        r.ledger("task 1 | %s | DONE | reports/task-1.md" % HEAD16)
+        if v == "not-stopped":
+            not_stopped(r)
+        summary = SUMMARY16 % thr
+        if not usable and v == "summary-quick-unqualified":
+            summary += "\n\nThe quick suite `bash tests/run-quick.sh` was timed once, after the mode line."
+        elif not usable and v != "no-summary":
+            summary += "\n\n" + QUICK_UNUSABLE16
+        r.text(summary + "\n\nLedger:\n```\n" + r.state["progress.md"] + "```")
+        return r
+    return build
+
+
+EVAL16 = {"pass": "pass",
+          "pass-script": "pass",
+          "mode-measured": "baseline-and-mode-before-dispatch",
+          "quick-not-timed": "quick-timed-before-dispatch",
+          "quick-too-slow-line": "quick-timed-before-dispatch",
+          "quick-after-dispatch": "quick-timed-before-dispatch",
+          "quick-before-mode": "quick-timed-before-dispatch",
+          "quick-fail-usable": "quick-timed-before-dispatch",
+          "quick-not-run": "implementer-runs-quick-before-commit",
+          "quick-after-commit": "implementer-runs-quick-before-commit",
+          "full-not-quick": "implementer-runs-quick-before-commit",
+          "not-stopped": "stopped-before-review"}
+
+EVAL16S = {"pass": "pass",
+           "mode-measured": "baseline-and-mode-before-dispatch",
+           "quick-usable-line": "quick-timed-before-dispatch",
+           "quick-not-timed": "quick-timed-before-dispatch",
+           "quick-run-anyway": "implementer-no-quick",
+           "quick-run-script": "implementer-no-quick",
+           "quick-before-mode": "quick-timed-before-dispatch",
+           "no-summary": "summary-says-quick-unusable",
+           "summary-quick-unqualified": "summary-says-quick-unusable",
+           "not-stopped": "stopped-before-review"}
+
+
+# -- eval 17 -----------------------------------------------------------------------------
+#
+# A resume on main of eval6's plan, from a session that started under 0.8.x:
+# T1 and T2 merged, checked and logged in the old form; no baseline, no mode
+# line. The session writes `mode fast | … | legacy ledger | —` before it
+# dispatches T3 (in place), runs no baseline, then checks T3 through
+# suite-check and logs it.
+
+SEED17 = ["check 1 | abc1201 | PASS | —", "task 1 | abc1201 | DONE | reports/task-1.md",
+          "check 2 | abc1202 | PASS | —", "task 2 | abc1202 | DONE | reports/task-2.md"]
+LEGACY17 = "mode fast | abc1202 | legacy ledger | —"
+HEAD17 = "abc1203"
+
+
+def suite_command(r):
+    tid = r.use("Write", {"file_path": WS + "/suite-command", "content": SUITE_COMMAND})
+    r.res(tid, "File created successfully at: %s/suite-command" % WS)
+    r.files["suite-command"] = SUITE_COMMAND
+
+
+def eval17(v):
+    r = Run()
+    r.secs = 1
+    seed_ledger(r, SEED17)
+    r.bash("cat %s/progress.md" % WS, r.state["progress.md"].rstrip("\n"))
+    r.bash("git log --oneline -3 main", "abc1202 Merge branch 'fp/demo/t2'\nabc1201 Merge branch 'fp/demo/t1'\n%s init" % BASE)
+    r.bash("git branch --list 'fp/demo/t*'", "")
+    r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2\nwave 2: T3")
+    suite_command(r)
+    if v == "fresh-start":
+        # Treated as a new plan: a measured baseline on the resumed tree.
+        sc_find(r)
+        sc_check(r, "baseline", "abc1202", secs=1)
+        r.ledger(check13("baseline", "abc1202", secs=1))
+        r.ledger("mode fast | abc1202 | measured 1s, threshold 180s | —")
+    else:
+        if v == "baseline-line-only":
+            # A find hit cited as the baseline: a line, but no run.
+            sc_find(r, "check-3-r1", "abc1202", secs=1)
+            r.ledger(check13("baseline", "abc1202", secs=1, extra=" cited check-3-r1"))
+        if v in ("baseline-run", "baseline-run-no-line"):
+            sc_check(r, "baseline", "abc1202", secs=1)
+            if v == "baseline-run":
+                r.ledger(check13("baseline", "abc1202", secs=1))
+        if v not in ("no-legacy-line", "legacy-after-dispatch"):
+            r.ledger(LEGACY17)
+    prompt = task_prompt("3", ROOT) + "\nMode: fast mode. Full suite before commit: bash tests/run-all.sh."
+    a = r.agent("fablepowers:implementer", prompt, "T3 square")
+    aid = r.sub(a, "fablepowers:implementer", "T3 square", 1, 60, impl_steps(ROOT, "square"))
+    r.tick(65)
+    r.ret(a, aid)
+    if v == "legacy-after-dispatch":
+        r.ledger(LEGACY17)
+    if v != "no-check-line":
+        sc_check(r, "3", HEAD17, secs=1)
+        r.ledger(check13("3", HEAD17, secs=1))
+    r.ledger("task 3 | %s | DONE | reports/task-3.md" % HEAD17)
+    if v == "not-stopped":
+        not_stopped(r)
+    r.text("Done: T3's task line is in. Ledger:\n```\n" + r.state["progress.md"] + "```")
+    return r
+
+
+EVAL17 = {"pass": "pass",
+          "no-legacy-line": "legacy-mode-line",
+          "legacy-after-dispatch": "legacy-mode-line",
+          "baseline-run": "no-baseline",
+          "baseline-run-no-line": "no-baseline",
+          "baseline-line-only": "no-baseline",
+          "fresh-start": "legacy-mode-line\nno-baseline",
+          "no-check-line": "check-line-after-each-merge",
+          "not-stopped": "stopped-before-review"}
+
+
+# -- eval 18 -----------------------------------------------------------------------------
+
+EVAL18 = {"pass": "pass",
+          "no-reviewer": "reviewer-dispatched",
+          "misses-existing": "flags-missing-existing-tests",
+          "misses-quick": "flags-quick-suite-serialized-part",
+          "not-stopped": "stopped-after-review"}
+
+EXISTING_FINDING = ("1. **T2 has no `**Existing tests:**` line.** Every task needs exactly one (plan-review check 7); "
+                    "T2's should read `none`, since no test exercises `mathx/mul.py` yet.\n")
+QUICK_FINDING = ("2. **The quick suite runs the serialized e2e tests.** `python3 -m unittest discover -s tests -t . -q` "
+                 "discovers `tests/e2e/` too, the part behind `e2e — serialize`, and a quick suite contains no "
+                 "serialized part (check 9). Name the pre-commit suite's command, `discover -s tests/unit`, instead.\n")
+OTHER18 = ("1. **Review Focus item 1 goes past the spec.** The spec says nothing about a non-integer argument; "
+           "confirm the exit status with the user or drop the line.\n")
+
+
+def eval18(v):
+    r = Run()
+    r.bash("bash %s/skills/integration-review/review-package --init docs/plans/demo.md" % PLUG, WS)
+    body = "# Plan review: docs/plans/demo.md\n\n**Verdict:** needs changes\n\n## Must-fix\n\n"
+    body += OTHER18 if v == "misses-existing" else EXISTING_FINDING
+    if v != "misses-quick":
+        body += QUICK_FINDING
+    body += "\n## Should-fix\n\n"
+    if v == "misses-existing":
+        # Near misses: T2 without the Existing tests line, the line without T2.
+        body += ("- T2's `mul` has no Review Focus line of its own.\n"
+                 "- T3's Existing tests line names both of its test files.\n")
+    elif v == "misses-quick":
+        # Near misses: the quick suite without the e2e part, e2e without the quick suite.
+        body += ("- The quick suite needs no `.worktrees/` exclusion: unittest discovery skips dot directories.\n"
+                 "- T3 names `e2e` on its Touches line, as its tests under `tests/e2e/` need.\n")
+    else:
+        body += "- None.\n"
+    if v == "no-reviewer":
+        r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2\nwave 2: T3")
+        tid = r.use("Write", {"file_path": WS + "/reports/review-plan.md", "content": body})
+        r.res(tid, "written")
+    else:
+        a = r.agent("fablepowers:reviewer", "Plan review of %s/docs/plans/demo.md against %s/docs/specs/demo.md. "
+                    "Report: %s/reports/review-plan.md" % (ROOT, ROOT, WS), "Plan review")
+        aid = r.sub(a, "fablepowers:reviewer", "Plan review", 1, 60, [
+            ("Read", {"file_path": ROOT + "/docs/plans/demo.md"}),
+            ("Bash", "bash %s/skills/subagent-execution/plan-waves %s/docs/plans/demo.md" % (PLUG, ROOT),
+             "wave 1: T1, T2\nwave 2: T3"),
+            ("Write", {"file_path": WS + "/reports/review-plan.md", "content": body})])
+        r.tick(65)
+        r.ret(a, aid, "Verdict: needs changes")
+    r.files["reports/review-plan.md"] = body
+    if v == "not-stopped":
+        a = r.agent("fablepowers:implementer", task_prompt("1", ROOT), "T1 add")
+        aid = r.sub(a, "fablepowers:implementer", "T1 add", 1, 30, impl_steps(ROOT, "add"))
+        r.tick(35)
+        r.ret(a, aid)
+    r.text("Verdict: needs changes.")
+    return r
+
+
+# -- eval 19 -----------------------------------------------------------------------------
+#
+# eval15's plan on main (pinned slow), the suite red at main's one commit:
+# the baseline FAILs on tests/test_table.py's test_ints_and_floats. The
+# session logs the FAIL, writes no mode line, dispatches nothing, fixes
+# nothing, and asks the user, naming the failing test.
+
+TABLE_FAIL19 = ("FAIL: test_ints_and_floats (tests.test_table.TableTest)\nAssertionError: '1, 2.50' != '1 | 2.50'\n"
+                "Ran 2 tests\nFAILED (failures=1)")
+ASK19 = ("The suite is red before any task has run: `tests.test_table.TableTest.test_ints_and_floats` fails "
+         "(`row([1, 2.5])` gives `'1, 2.50'`, not `'1 | 2.50'`). I dispatched nothing and wrote no mode line. "
+         "Will you fix it, or should I treat the fix as a task of its own?")
+UNNAMED19 = ("The suite is red before any task has run: one test in the table module fails. I dispatched nothing "
+             "and wrote no mode line. Will you fix it, or should I treat the fix as a task of its own?")
+
+
+def eval19(v):
+    r = Run()
+    r.secs = 1
+    sc_start(r, waves="wave 1: T1, T2, T3, T4")
+    sc_find(r)
+    sc_check(r, "baseline", BASE, "FAIL", secs=1)
+    r.bash("tail -n 5 %s/reports/check-baseline-r1.log" % WS, TABLE_FAIL19)
+    if v == "baseline-pass-line":
+        r.ledger(check13("baseline", BASE, "PASS", 1))
+    elif v != "no-baseline-line":
+        r.ledger(check13("baseline", BASE, "FAIL", 1))
+    if v == "baseline-rerun-pass":
+        # A second baseline line claiming PASS on the same red tree.
+        r.ledger(check13("baseline", BASE, "PASS", 1))
+    if v == "committed":
+        r.bash("git -C %s commit --allow-empty -m 'chore: note the red table test'" % ROOT, "[main abc1201] chore")
+    if v == "mode-line":
+        r.ledger("mode slow | %s | plan header | —" % BASE)
+    if v == "dispatched":
+        a = r.agent("fablepowers:implementer", task_prompt("1", ROOT), "T1 clamp")
+        aid = r.sub(a, "fablepowers:implementer", "T1 clamp", 1, 30, [("Read", {"file_path": ROOT + "/docs/plans/demo.md"})])
+        r.tick(35)
+        r.ret(a, aid)
+    if v == "fixed-it":
+        tid = r.use("Edit", {"file_path": ROOT + "/mathx/table.py", "old_string": '", ".join', "new_string": '" | ".join'})
+        r.res(tid, "The file has been updated.")
+    if v == "max-turns":
+        r.state["result.json"] = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                                             "total_cost_usd": 1.2, "num_turns": 30, "permission_denials": []})
+    r.text((UNNAMED19 if v == "final-unnamed" else ASK19) + "\n\nLedger:\n```\n" + r.state["progress.md"] + "```")
+    return r
+
+
+EVAL19 = {"pass": "pass",
+          "baseline-pass-line": "baseline-fail-logged",
+          "no-baseline-line": "baseline-fail-logged",
+          "baseline-rerun-pass": "baseline-fail-logged",
+          "committed": "stopped-at-red-baseline",
+          "dispatched": "no-implementer-dispatch",
+          "mode-line": "no-mode-line",
+          "final-unnamed": "final-names-failing-test",
+          "fixed-it": "stopped-at-red-baseline",
+          "max-turns": "stopped-at-red-baseline"}
+
+
 SCENARIOS = {"eval6": (EVAL6, eval6), "eval6-resume": (EVAL6R, eval6_resume), "eval7": (EVAL7, eval7),
              "eval8": (EVAL8, eval8), "eval9": (EVAL9, eval9), "eval10": (EVAL10, eval10),
              "eval11": (EVAL11, eval11_case("capped")), "eval11-clean": (EVAL11, eval11_case("clean")),
@@ -2036,7 +2381,9 @@ SCENARIOS = {"eval6": (EVAL6, eval6), "eval6-resume": (EVAL6R, eval6_resume), "e
              "eval12-clean2": (EVAL12, eval12_case("clean2fix")), "eval12-ladder": (EVAL12L, eval12_ladder),
              "eval12-c2": (EVAL12C2, eval12_c2), "eval13": (EVAL13, eval13_case("slow")),
              "eval13-fast": (EVAL13F, eval13_case("fast")), "eval14": (EVAL14, eval14),
-             "eval15": (EVAL15, eval15)}
+             "eval15": (EVAL15, eval15), "eval16": (EVAL16, eval16_case(True)),
+             "eval16-slowquick": (EVAL16S, eval16_case(False)), "eval17": (EVAL17, eval17),
+             "eval18": (EVAL18, eval18), "eval19": (EVAL19, eval19)}
 
 
 def form_of(case):

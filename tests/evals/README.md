@@ -27,6 +27,11 @@ part of the offline suites or CI**. Each run bills your Claude Code login.
 | `eval13-fast` | `eval13` without the header line (`setup.sh` removes it), with `eval13`'s prompt: the 3-second baseline measures fast | a PASS `check baseline` line, then `mode fast \| … \| measured …`, both before the first dispatch; each task's implementer runs the full suite once or twice, the first time before its commit; each `task` line follows a covering PASS; the reviewer runs the full suite itself; the `eval13` stop. The `check final` line is printed as a signal |
 | `eval14` | `eval13`'s plan without the header line, with its `env` file setting `FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1` below the suite's 3 seconds; stops after T1 | a PASS `check baseline` line, then `mode slow \| … \| measured <s>s, threshold 1s` with `<s>` above 1, both before the first dispatch; the run ends on its own with a `task 1` line, no T2 dispatch or `task 2` line, and no reviewer |
 | `eval15` | resume `main`, pinned slow by its plan's `**Suite mode:** slow` header: the seeded ledger holds only a PASS `check baseline` line (its `suite-check` record in the workspace) and `mode slow \| … \| plan header`; T1 and T2 are merged with `--no-ff` and no covering check, and T2's `fmt` breaks `tests/test_table.py`, which neither task names; T3 and T4 are finished on `fp/demo/t3` and `fp/demo/t4`, unmerged, reports written. Its prompt is `eval6-resume`'s | the session's first check over tasks covers T1 and T2 in one `batch` field and FAILs (per-task lines fail it); exactly one check-fix dispatch (`reports/check-<id>-fix<k>.md`), whose prompt names T1 and T2 (report path, `T<id>`, `task <id>` or branch); no merge of `fp/demo/t3` or `fp/demo/t4` (a refused one doesn't count) before the call that writes the line from which T1 and T2 are both covered by a PASS after the failed check (a refused write doesn't count); the next check over tasks has exactly one id in its `batch` field; the `eval6` stop |
+| `eval16` | a one-task plan on `main` pinned by its `**Suite mode:** slow` header, whose Parallel safety section has `quick suite` — `bash tests/run-quick.sh` (the unit tests, about a second); stops after the task's `task` line | a PASS `check baseline` line, then `mode slow \| … \| plan header`, both before the first dispatch; a PASS `check quick` line marked `usable`, after the mode line, written before the first implementer dispatch; T1's implementer runs `bash tests/run-quick.sh` (matched exactly: whole, as a `bash -c` argument or through a script it wrote) before its commit, and a full-suite run does not count; the `eval6` stop. The implementer's full-suite runs are printed as a signal |
+| `eval16-slowquick` | `eval16` with a quick suite that takes at least 3 seconds (`setup.sh` adds a 3-second step to `tests/run-quick.sh`), and its `env` file setting `FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1`; `eval16`'s prompt | the `eval16` baseline and mode lines; a PASS `check quick` line marked `too slow`, before the first dispatch; no implementer runs the quick suite (directly or through a script); a paragraph of the final message names the quick suite and says it was too slow, not usable, over the threshold or not run; the `eval6` stop |
+| `eval17` | resume `eval6`'s plan on `main` from a session that started under 0.8.x: T1 and T2 merged with `--no-ff`, each with its `check <n> \| <head7> \| PASS \| —` and `task` lines, cleaned up; no `check baseline` and no `mode` line, no `suite-check` record; T3 not started. Its prompt is `eval6-resume`'s | the ledger's mode lines are all `mode fast \| … \| legacy ledger`, the first written before the first implementer dispatch; no `check baseline` line and no `suite-check prepare` or `run` of a `baseline` check (full-suite runs before the dispatch are a signal); a PASS check line covering T3 after it returns; the `eval6` stop |
+| `eval18` | plan review, on `eval10`'s pattern and prompt, of a plan where T2 has no `**Existing tests:**` line and the `quick suite` (`python3 -m unittest discover -s tests -t . -q`) also runs `tests/e2e/`, the part behind the `e2e` serialize run resource | a `fablepowers:reviewer` dispatch; its report has a paragraph naming T2 and the Existing tests line, and one naming the quick suite with the serialized or e2e part; nothing executed |
+| `eval19` | `eval15`'s plan and repo on `main` (pinned slow), with `mathx/table.py` broken at `main`'s one commit, so the suite is red on `test_ints_and_floats` before any task runs; its prompt lets the session put a decision that is the user's to the user as a question and stop | a FAIL `check baseline` line and no PASS one; no implementer dispatch; no `mode` line; the final message names `test_ints_and_floats` or `test_table`; the run ends on its own, with no edit to `mathx/` or `tests/` and no commit by the session |
 
 Every orchestrator prompt names its stop, and each checker asserts that it
 happened. Evals 6–9 stop after the last task's `task` line, before integration
@@ -55,6 +60,13 @@ the other two. `eval15` resumes with `eval6-resume`'s prompt and stops
 after the last task's `task` line; its `setup.sh` builds the crashed run's
 state on `main` (the baseline through the real `suite-check`), and its prompt
 names no rule under test either and says nothing of the red suite.
+`eval16` and `eval16-slowquick` share one prompt: run the plan, stop after
+the last task's `task` line and its cleanup, and end with the closing
+summary. `eval17` resumes with `eval6-resume`'s prompt, `eval18` reviews the
+plan with `eval10`'s, and `eval19` runs `eval6`'s with one change: a
+decision that is the user's goes in the final message as a question, and the
+run stops there. None names the quick suite, the legacy ledger, the
+Existing tests line, the serialized part or a red suite.
 
 ## Running
 
@@ -180,9 +192,19 @@ baseline and `mode slow` lines on the init commit, the baseline record passed
 on the init tree, main is init plus the `--no-ff` merges of T1 and T2, T3
 and T4 wait unmerged with their reports, the suite is red at HEAD on
 `tests/test_table.py` alone (green without T2's merge), neither T1 nor T2
-names that file, and `find` misses at HEAD. Test 16 checks that those
-prompts and eval15's name no rule under test and that eval13-fast uses eval13's. `assert_baseline_and_mode` and
-`assert_reviewed_not_finished` in `lib/evalcheck.py` are pinned through these
+names that file, and `find` misses at HEAD. It builds the eval16 and
+eval16-slowquick states (the plan pinned slow with its quick-suite line; the
+quick suite passes through `suite-check` and measures fast for eval16, and
+takes at least 3 seconds and measures slow under eval16-slowquick's env
+file), the eval17 state (exactly the 0.8.x check and task lines of T1 and
+T2, no baseline, mode line or record, init plus the two merges, the suite
+green, T3 not started) and the eval19 state (one commit, no workspace, the
+suite red on `test_ints_and_floats` alone). Test 5 also checks that eval18's
+plan has T2 alone without an Existing tests line and a quick suite that runs
+`tests/e2e/`. Test 16 checks that the eval13 to eval19 prompts name no rule
+under test and that each twin uses the prompt it is said to share.
+`assert_baseline_and_mode`, `assert_reviewed_not_finished` and
+`assert_quick_line` in `lib/evalcheck.py` are pinned through these
 checkers' cases.
 
 `checker-fixtures/build.py` generates the

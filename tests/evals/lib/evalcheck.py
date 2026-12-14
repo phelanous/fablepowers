@@ -1365,6 +1365,38 @@ def assert_baseline_and_mode(s, c, mode, kind, threshold=None, name="baseline-an
                    "%s, then %s, before the first dispatch" % (base[1].line, m.line))
 
 
+def assert_quick_line(s, c, verdict, name="quick-timed-before-dispatch"):
+    """Spec 2026-12-13 section 3, quick-suite timing: the ledger's first
+    `check quick` line is a PASS with the verdict word `verdict` (`usable` or
+    `too slow`), after the first `mode` line, and it is written by a call
+    the permission layer did not refuse, before the first implementer
+    dispatch (so before any `task` line)."""
+    problems = []
+    lines = s.progress().splitlines()
+    quick = mode = None
+    for i, l in enumerate(lines):
+        cl = parse_check_line(l) if re.match(r"\s*check\s", l) else None
+        if cl and cl.id == "quick" and quick is None:
+            quick = (i, cl)
+        if mode is None and parse_mode_line(l):
+            mode = i
+    if quick is None:
+        problems.append("no check quick line")
+    else:
+        q = quick[1]
+        if not q.passed or q.quick != verdict:
+            problems.append("check quick line is not a PASS marked %r: %s" % (verdict, q.line))
+        if mode is None or quick[0] < mode:
+            problems.append("the check quick line does not follow a mode line")
+    first = next((d.idx for d in implementer_dispatches(s)), None)
+    qi = ledger_write_idx(s, "check", "quick", skip_denied=True)
+    if first is None:
+        problems.append("no implementer dispatch")
+    elif qi is None or qi > first:
+        problems.append("check quick line written at %s, first implementer dispatch at %d" % (qi, first))
+    return c.check(name, not problems, "; ".join(problems) or "%s, before the first dispatch" % quick[1].line)
+
+
 def assert_reviewed_not_finished(s, c, key, name="stopped-before-finishing"):
     """The run ended on its own after the integration review's ledger line,
     with no merge into the base branch, PR or push. A merge of a task branch

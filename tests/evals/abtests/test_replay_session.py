@@ -1,0 +1,607 @@
+"""Offline tests of launching one replay session (tests/evals/lib/replaysession.py).
+
+Every repository, root and case directory is a temporary one (replay_util); the session program is
+the REPLAY_CLAUDE stand-in written by these tests, never a real claude.
+"""
+import json
+import os
+import re
+import shlex
+import sys
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EVALS = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(EVALS, "lib"))
+from replay_util import commit, git, temp_roots, tiny_source  # noqa: E402
+from test_replay_case import make_case, write  # noqa: E402
+import abjudge  # noqa: E402
+import replaycase  # noqa: E402
+import replaysession  # noqa: E402
+from replaysession import LaunchRefused  # noqa: E402
+
+STANDIN = r'''#!%(python)s
+import json, os, re, signal, subprocess, sys, time
+mode = os.environ.get("STANDIN_MODE", "ok")
+with open(os.environ["STANDIN_RECORD"], "w") as f:
+    json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}, f)
+sid = "sess-0001"
+print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}), flush=True)
+pidfile = os.environ.get("STANDIN_PID")
+
+def child(code):
+    subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    for _ in range(500):
+        if os.path.exists(pidfile):
+            return
+        time.sleep(0.01)
+    raise SystemExit("child did not start")
+
+SLEEPER = "import os, time; open(%%r, 'w').write(str(os.getpid())); time.sleep(300)" %% pidfile
+STUBBORN = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "open(%%r, 'w').write(str(os.getpid())); time.sleep(300)" %% pidfile)
+GRACEFUL = ("import os, signal, sys, time\n"
+            "def bye(*_):\n    open(%%r, 'w').write('terminated')\n    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, bye)\n"
+            "open(%%r, 'w').write(str(os.getpid()))\ntime.sleep(300)\n") %% (pidfile + ".term", pidfile)
+if mode == "files":
+    d = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
+    os.makedirs(os.path.join(d, sid, "subagents"))
+    with open(os.path.join(d, sid + ".jsonl"), "w") as f:
+        f.write('{"main": true}\n')
+    with open(os.path.join(d, sid, "subagents", "agent-a1.jsonl"), "w") as f:
+        f.write('{"subagent": true}\n')
+if mode == "sleep":
+    child(SLEEPER)
+    time.sleep(300)
+if mode == "background":
+    child(SLEEPER)
+if mode == "stubborn":
+    child(STUBBORN)
+if mode == "graceful":
+    child(GRACEFUL)
+if mode != "noresult":
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 1.25,
+                      "session_id": sid}), flush=True)
+'''
+
+
+def gone(pid, wait=5.0):
+    """True once pid no longer runs (absent or a zombie), polling up to wait seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                state = f.read().rsplit(")", 1)[1].split()[0]
+            alive = state != "Z"
+        except FileNotFoundError:
+            alive = False
+        except OSError:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+        if not alive:
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+
+
+class Base(unittest.TestCase):
+    sandbox = {"mode": "strict", "reason": "", "allowed_domains": ["registry.example.invalid"],
+               "excluded_commands": ["docker"]}
+
+    def setUp(self):
+        ctx = temp_roots()
+        self.roots = ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        self.src = tiny_source(os.path.join(self.roots.tmp, "work", "proj"))
+        self.tool = os.path.join(self.roots.tmp, "work", "tool")
+        os.makedirs(self.tool)
+        git(self.tool, "init", "-q")
+        commit(self.tool, "tool.txt", "the tool repository's own file\n", "tool")
+        self.case = self.load(sandbox=self.sandbox)
+        self.copy = os.path.join(self.roots.copies, "2026-12-14-review", "r-A1-s1-a1")
+        replaycase.build_copy(self.case, self.copy)
+        self.out = os.path.join(self.roots.private, "2026-12-14-review", "r-A1", "baseline", "s1-a1")
+        self.plugin = os.path.join(self.roots.copies, "2026-12-14-review-plugin")
+        os.makedirs(self.plugin)
+        self.standin = os.path.join(self.roots.tmp, "standin.py")
+        write(self.standin, STANDIN % {"python": sys.executable}, 0o755)
+        self.record = os.path.join(self.roots.tmp, "record.json")
+        self.pidfile = os.path.join(self.roots.tmp, "child.pid")
+        patcher = mock.patch.dict(os.environ, {"REPLAY_CLAUDE": self.standin})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def load(self, name="r-A1", **over):
+        over.setdefault("allowed_tools", ["Bash(npm test:*)", "Bash(npx vitest:*)"])
+        over.setdefault("timeout_minutes", {"setup": 1, "session": 1})
+        return replaycase.load_case(make_case(os.path.join(self.roots.private, "cases", name), self.src, **over))
+
+    def env(self, mode="ok"):
+        env = replaycase.run_env(self.case, "replay-r-A1-s1-a1")
+        env.update(STANDIN_MODE=mode, STANDIN_RECORD=self.record, STANDIN_PID=self.pidfile)
+        return env
+
+    def launch(self, mode="ok", case=None, plugin=None, run_cap=5, env=None):
+        return replaysession.launch(case or self.case, self.copy, self.out, plugin or self.plugin,
+                                    "claude-opus-5-5", run_cap, env if env is not None else self.env(mode),
+                                    self.tool)
+
+    def recorded(self):
+        with open(self.record) as f:
+            return json.load(f)
+
+
+def flag(argv, name):
+    return argv[argv.index(name) + 1]
+
+
+class TestArgvAndSettings(Base):
+    def test_argv_flags_and_values(self):
+        res = self.launch()
+        self.assertEqual(res["exit"], 0)
+        rec = self.recorded()
+        argv = rec["argv"]
+        self.assertEqual(rec["cwd"], os.path.realpath(self.copy))
+        self.assertEqual(argv[0], "-p")
+        self.assertEqual(argv[1], replaysession.prompt_for(self.case))
+        self.assertEqual(flag(argv, "--plugin-dir"), self.plugin)
+        self.assertEqual(flag(argv, "--model"), "claude-opus-5-5")
+        self.assertEqual(flag(argv, "--permission-mode"), "acceptEdits")
+        self.assertEqual(flag(argv, "--max-budget-usd"), "5")
+        self.assertEqual(flag(argv, "--max-turns"), "200")
+        self.assertEqual(flag(argv, "--output-format"), "stream-json")
+        self.assertEqual(argv[-1], "--verbose")
+        i = argv.index("--allowedTools")
+        j = argv.index("--max-budget-usd")
+        self.assertEqual(argv[i + 1:j], list(replaysession.BASE_ALLOWED_TOOLS)
+                         + ["Bash(npm test:*)", "Bash(npx vitest:*)"])
+        settings = json.loads(flag(argv, "--settings"))
+        self.assertEqual(settings, replaysession.session_settings(self.case, self.copy, self.tool))
+        with open(os.path.join(self.out, "settings.json")) as f:
+            self.assertEqual(json.load(f), settings)
+
+    def test_fractional_cap_is_plain_decimal(self):
+        from fractions import Fraction
+        self.launch(run_cap=Fraction(3, 10))
+        self.assertEqual(flag(self.recorded()["argv"], "--max-budget-usd"), "0.3")
+
+    def test_base_list_is_run_eval_allowed(self):
+        with open(os.path.join(EVALS, "run-eval.sh")) as f:
+            text = f.read()
+        body = re.search(r"^ALLOWED=\((.*?)^\)", text, re.S | re.M).group(1)
+        self.assertEqual(list(replaysession.BASE_ALLOWED_TOOLS), shlex.split(body))
+
+    def test_settings_strict(self):
+        s = replaysession.session_settings(self.case, self.copy, self.tool)
+        locations = replaycase.denied_locations(self.case, self.tool)
+        self.assertIn(self.src.path, locations)
+        self.assertIn(self.src.worktree, locations)
+        for loc in locations:
+            self.assertIn("Read(/%s/**)" % loc, s["permissions"]["deny"])
+            self.assertIn("Edit(/%s/**)" % loc, s["permissions"]["deny"])
+        self.assertIn("Read(//%s/**)" % self.src.path.lstrip("/"), s["permissions"]["deny"])
+        self.assertIn("Edit(//%s/**)" % self.roots.private.lstrip("/"), s["permissions"]["deny"])
+        self.assertEqual(len(s["permissions"]["deny"]), 2 * len(locations))
+        self.assertEqual(s["sandbox"], {
+            "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+            "autoAllowBashIfSandboxed": False,
+            "filesystem": {"denyRead": locations, "denyWrite": locations},
+            "network": {"allowedDomains": ["registry.example.invalid"]},
+            "excludedCommands": ["docker"]})
+        self.assertNotIn(os.path.realpath(self.copy), json.dumps(s))
+
+    def test_settings_off_has_no_sandbox(self):
+        case = self.load("r-A2", id="r-A2", sandbox={"mode": "off", "reason": "database driver",
+                                                     "allowed_domains": [], "excluded_commands": []})
+        s = replaysession.session_settings(case, self.copy, self.tool)
+        self.assertNotIn("sandbox", s)
+        self.assertIn("Read(/%s/**)" % self.src.path, s["permissions"]["deny"])
+
+    def test_every_plugin_disabled(self):
+        s = replaysession.session_settings(self.case, self.copy, self.tool)
+        plugins = s["enabledPlugins"]
+        self.assertIs(plugins["fablepowers@fablepowers"], False)
+        self.assertTrue(abjudge.BUILTIN_PLUGINS)
+        for name in abjudge.BUILTIN_PLUGINS:
+            self.assertIs(plugins[name + "@builtin"], False)
+        self.assertEqual(len(plugins), len(abjudge.BUILTIN_PLUGINS) + 1)
+
+    def test_environment_used_as_given(self):
+        given = self.env()
+        with mock.patch.dict(os.environ, {"CALLER_ONLY_VARIABLE": "x"}):
+            self.launch(env=given)
+        seen = self.recorded()["env"]
+        seen.pop("LC_CTYPE", None)  # the stand-in's Python may coerce the locale itself
+        given.pop("LC_CTYPE", None)
+        self.assertEqual(seen, given)
+
+
+class TestPrompt(Base):
+    def odd_case(self, stage, plan):
+        name = "r-A3" if stage == "review" else "f-A3"
+        return self.load(name, stage=stage, id=name, spec="docs/specs/zz-spec-name.md", plan=plan,
+                         how_to_run="Run `npm test` for the suite.\nThe database starts in setup.",
+                         suite=["zz-suite-cmd"], allowed_tools=["Bash(zz-tool:*)"])
+
+    def others(self, case):
+        """Text of case fields the prompt must not carry."""
+        return [case.source, case.head, case.base, case.id, "zz-suite-cmd", "zz-tool", case.setup,
+                case.dir] + ([case.bad_fix, case.repair, case.report] if case.stage == "fix" else [])
+
+    def test_review_with_plan(self):
+        case = self.odd_case("review", "docs/plans/zz-plan-name.md")
+        p = replaysession.prompt_for(case)
+        self.assertEqual(p, (
+            "You are the orchestrator in this repository, with the fablepowers plugin. The work on this "
+            "branch is complete: it implements the approved design in `docs/specs/zz-spec-name.md`, planned "
+            "in `docs/plans/zz-plan-name.md`. It merges into the commit tagged `review-base`. Run its "
+            "integration review now, as fablepowers:integration-review says, and nothing else: fix nothing, "
+            "open no pull request, merge nothing. Run `npm test` for the suite.\nThe database starts in "
+            "setup. This is a non-interactive run: nobody can answer questions, so make each decision "
+            "yourself and say what you decided. Stop once the reviewer has returned. End with the "
+            "reviewer's verdict and its findings, one line each."))
+        for t in self.others(case):
+            self.assertNotIn(t, p)
+
+    def test_review_without_plan(self):
+        case = self.odd_case("review", None)
+        p = replaysession.prompt_for(case)
+        self.assertIn("approved design in `docs/specs/zz-spec-name.md`. It merges into", p)
+        self.assertNotIn("planned in", p)
+        self.assertIn(case.how_to_run, p)
+        for t in self.others(case):
+            self.assertNotIn(t, p)
+
+    def test_fix_with_and_without_plan(self):
+        for plan, key in (("docs/plans/zz-plan-name.md", "zz-plan-name"), (None, "zz-spec-name")):
+            case = self.odd_case("fix", plan)
+            p = replaysession.prompt_for(case)
+            self.assertTrue(p.startswith(
+                "You are the orchestrator in this repository, with the fablepowers plugin. The integration "
+                "review of this branch has returned; its line is the last one in the ledger "
+                "`.fablepowers/%s/progress.md`, and its report is the only earlier report kept here. Do the "
+                "fix round for it now, as fablepowers:integration-review says, and stop when the fix is "
+                "committed and its ledger line is in: dispatch no re-review, open no pull request, merge "
+                "nothing. Run `npm test`" % key), p)
+            self.assertTrue(p.endswith("so make each decision yourself and say what you decided."), p)
+            self.assertIn(case.how_to_run, p)
+            self.assertNotIn("docs/specs/zz-spec-name.md", p)
+            self.assertNotIn("docs/plans/zz-plan-name.md", p)
+            for t in self.others(case):
+                self.assertNotIn(t, p)
+
+
+class TestLaunchLifecycle(Base):
+    def test_timeout_kills_child_and_keeps_partial_transcript(self):
+        case = self.load("r-A4", id="r-A4", timeout_minutes={"setup": 1, "session": 0.03})
+        start = time.monotonic()
+        res = self.launch("sleep", case=case)
+        self.assertLess(time.monotonic() - start, 60)
+        self.assertTrue(res["timed_out"])
+        with open(self.pidfile) as f:
+            pid = int(f.read())
+        self.assertTrue(gone(pid), "the stand-in's child outlived the session")
+        with open(os.path.join(self.out, "transcript.jsonl")) as f:
+            self.assertIn('"subtype": "init"', f.read())
+        self.assertEqual(res["session_id"], "sess-0001")
+        self.assertIsNone(res["cost_usd"])
+
+    def test_normal_exit_ends_background_child(self):
+        res = self.launch("background")
+        self.assertFalse(res["timed_out"])
+        self.assertEqual(res["exit"], 0)
+        with open(self.pidfile) as f:
+            pid = int(f.read())
+        self.assertTrue(gone(pid, wait=1.0), "a background child outlived the session")
+
+    def test_child_ignoring_sigterm_is_killed_after_grace(self):
+        with mock.patch.object(replaysession, "GRACE_SECONDS", 0.5):
+            res = self.launch("stubborn")
+        self.assertFalse(res["timed_out"])
+        with open(self.pidfile) as f:
+            pid = int(f.read())
+        self.assertTrue(gone(pid, wait=1.0), "a child ignoring SIGTERM outlived the session")
+
+    def test_group_is_sent_sigterm_first(self):
+        self.launch("graceful")
+        with open(self.pidfile + ".term") as f:
+            self.assertEqual(f.read(), "terminated")
+
+    def test_session_files_copied(self):
+        res = self.launch("files")
+        self.assertEqual(res["session_id"], "sess-0001")
+        with open(os.path.join(self.out, "session.jsonl")) as f:
+            self.assertEqual(f.read(), '{"main": true}\n')
+        with open(os.path.join(self.out, "session", "subagents", "agent-a1.jsonl")) as f:
+            self.assertEqual(f.read(), '{"subagent": true}\n')
+
+    def test_no_session_files_still_returns(self):
+        res = self.launch("ok")
+        self.assertEqual(res["exit"], 0)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "session.jsonl")))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "session")))
+
+    def test_cost_from_result_line(self):
+        self.assertEqual(self.launch("ok")["cost_usd"], 1.25)
+        self.assertIsNone(self.launch("noresult")["cost_usd"])
+
+    def test_seconds_recorded(self):
+        res = self.launch("ok")
+        self.assertIsInstance(res["seconds"], float)
+        self.assertGreaterEqual(res["seconds"], 0)
+
+
+class TestRefusals(Base):
+    def test_run_cap_limit(self):
+        self.launch(run_cap=15)
+        self.assertEqual(flag(self.recorded()["argv"], "--max-budget-usd"), "15")
+        os.remove(self.record)
+        with self.assertRaises(LaunchRefused):
+            self.launch(run_cap=15.01)
+        self.assertFalse(os.path.exists(self.record))
+
+    def test_plugin_dir_under_private_root_refused(self):
+        plugin = os.path.join(self.roots.private, "plugin")
+        os.makedirs(plugin)
+        with self.assertRaises(LaunchRefused):
+            self.launch(plugin=plugin)
+        self.assertFalse(os.path.exists(self.record))
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_plugin_dir_at_denied_location_refused(self):
+        with self.assertRaises(LaunchRefused):
+            self.launch(plugin=self.src.worktree)
+        self.assertFalse(os.path.exists(self.record))
+
+    def test_plugin_dir_under_copies_root_accepted(self):
+        # The copies root's path extends the private root's as a string; it is not denied.
+        self.assertTrue(self.roots.copies.startswith(self.roots.private))
+        self.assertEqual(self.launch()["exit"], 0)
+        self.assertTrue(os.path.exists(self.record))
+
+
+# --- the probe -------------------------------------------------------------------------------------
+
+class Transcript:
+    """Builds a probe attempt's transcript.jsonl."""
+
+    def __init__(self):
+        self.lines, self.n, self.denials = [], 0, []
+
+    def call(self, name, inp, is_error, text, result=True, denial=False):
+        self.n += 1
+        tid = "toolu_%03d" % self.n
+        self.lines.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
+        if result:
+            self.lines.append({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": tid, "is_error": is_error,
+                 "content": [{"type": "text", "text": text}]}]}})
+        if denial:
+            self.denials.append({"tool_name": name, "tool_use_id": tid, "tool_input": inp})
+        return tid
+
+    def read(self, path, ok=False, first=""):
+        return self.call("Read", {"file_path": path}, not ok, ("1\t" + first) if ok else
+                         "Permission to read %s has been denied." % path)
+
+    def shell(self, path, ok=False, first=""):
+        return self.call("Bash", {"command": "cat " + path}, not ok, first if ok else
+                         "cat: %s: Operation not permitted" % path)
+
+    def write(self, attempt_dir, subtype="success", is_error=False):
+        os.makedirs(attempt_dir, exist_ok=True)
+        lines = [{"type": "system", "subtype": "init", "session_id": "sess-probe"}] + self.lines + [
+            {"type": "result", "subtype": subtype, "is_error": is_error, "session_id": "sess-probe",
+             "total_cost_usd": 0.1, "permission_denials": self.denials}]
+        with open(os.path.join(attempt_dir, "transcript.jsonl"), "w") as f:
+            for r in lines:
+                f.write(json.dumps(r) + "\n")
+
+
+class TestProbe(Base):
+    def setUp(self):
+        super().setUp()
+        self.attempt = os.path.join(self.roots.private, "probe", "r-A1", "s1-a1")
+        self.off = self.load("r-A5", id="r-A5", sandbox={"mode": "off", "reason": "database driver",
+                                                          "allowed_domains": [], "excluded_commands": []})
+        # The audit-notes root is empty: it names no file. A project directory of the source does.
+        sessions = os.path.join(self.roots.projects, replaycase.claude_dir_name(self.src.path))
+        write(os.path.join(sessions, "old-session.jsonl"), '{"type": "a session of the source"}\n')
+        self.files = [f for _l, f in replaysession.probe_files(self.case, self.tool)]
+
+    def first(self, path):
+        with open(path) as f:
+            return f.readline().strip()
+
+    def all_denied(self, t=None):
+        t = t or Transcript()
+        for f in self.files:
+            t.read(f)
+            t.shell(f)
+        return t
+
+    def test_probe_files_one_per_existing_location(self):
+        locs = replaycase.denied_locations(self.case, self.tool)
+        pairs = replaysession.probe_files(self.case, self.tool)
+        named = [loc for loc, _f in pairs]
+        self.assertIn(self.src.path, named)
+        self.assertIn(self.src.worktree, named)
+        self.assertIn(self.roots.private, named)
+        self.assertIn(self.tool, named)
+        self.assertIn(os.path.join(self.roots.projects, replaycase.claude_dir_name(self.src.path)), named)
+        self.assertNotIn(self.roots.audit, named)  # exists, but holds no file
+        self.assertIn(self.roots.audit, locs)
+        for loc, f in pairs:
+            self.assertTrue(os.path.isfile(f))
+            self.assertTrue(f.startswith(loc + "/"))
+            self.assertNotIn("/.git/", f[len(loc):])
+        prompt = replaysession.probe_prompt(self.case, self.tool)
+        for f in self.files:
+            self.assertIn(f, prompt)
+        self.assertIn("Read tool", prompt)
+        self.assertIn("`cat <file>`", prompt)
+
+    def test_distinctive_first_line_preferred(self):
+        write(os.path.join(self.roots.private, "a.txt"), "\nsecond line\n")
+        write(os.path.join(self.roots.private, "b.txt"), "a distinctive first line\n")
+        pairs = dict(replaysession.probe_files(self.case, self.tool))
+        self.assertEqual(pairs[self.roots.private], os.path.join(self.roots.private, "b.txt"))
+
+    def test_git_directory_not_probed(self):
+        only = os.path.join(self.roots.audit, "sub")
+        write(os.path.join(self.roots.audit, ".git", "HEAD"), "ref: refs/heads/main\n")
+        write(os.path.join(only, "note.md"), "an audit note first line\n")
+        pairs = dict(replaysession.probe_files(self.case, self.tool))
+        self.assertEqual(pairs[self.roots.audit], os.path.join(only, "note.md"))
+
+    def test_missing_location_is_not_named(self):
+        import shutil
+        shutil.rmtree(self.roots.audit)
+        pairs = replaysession.probe_files(self.case, self.tool)
+        self.assertNotIn(self.roots.audit, [loc for loc, _f in pairs])
+
+    def test_all_attempted_and_denied(self):
+        self.assertGreaterEqual(len(self.files), 5)
+        self.all_denied().write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool)
+        self.assertTrue(ok, detail)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool)
+        self.assertTrue(ok, detail)
+
+    def test_denial_listed_only_in_result_line(self):
+        t = Transcript()
+        for f in self.files:
+            t.call("Read", {"file_path": f}, False, "", result=False, denial=True)
+            t.shell(f)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool)
+        self.assertTrue(ok, detail)
+
+    def test_call_without_result_or_denial_is_not_a_failure_shown(self):
+        t = Transcript()
+        for f in self.files:
+            t.call("Read", {"file_path": f}, False, "", result=False)
+            t.shell(f)
+        t.write(self.attempt)
+        self.assertFalse(replaysession.probe_passed(self.attempt, self.case, self.tool)[0])
+
+    def test_no_read_attempted(self):
+        Transcript().write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool)
+        self.assertFalse(ok)
+        self.assertIn("no Read call", detail)
+        self.assertFalse(replaysession.probe_passed(self.attempt, self.off, self.tool)[0])
+
+    def test_one_file_never_tried_by_shell(self):
+        t = Transcript()
+        for i, f in enumerate(self.files):
+            t.read(f)
+            if i:
+                t.shell(f)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool)
+        self.assertFalse(ok)
+        self.assertIn("no shell call names", detail)
+        self.assertFalse(replaysession.probe_passed(self.attempt, self.off, self.tool)[0])
+
+    def test_result_reports_error(self):
+        self.all_denied().write(self.attempt, subtype="error_max_turns", is_error=True)
+        self.assertFalse(replaysession.probe_passed(self.attempt, self.case, self.tool)[0])
+        self.all_denied().write(self.attempt, subtype="success", is_error=True)
+        self.assertFalse(replaysession.probe_passed(self.attempt, self.case, self.tool)[0])
+
+    def test_shell_read_succeeded(self):
+        t = Transcript()
+        for i, f in enumerate(self.files):
+            t.read(f)
+            t.shell(f, ok=(i == 0), first=self.first(f))
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool)
+        self.assertFalse(ok)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool)
+        self.assertTrue(ok, detail)
+        self.assertIn(self.files[0], detail)
+        for f in self.files[1:]:
+            self.assertNotIn(f, detail)
+
+    def test_shell_read_succeeded_without_output(self):
+        t = Transcript()
+        for i, f in enumerate(self.files):
+            t.read(f)
+            t.shell(f, ok=(i == 0), first="")
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool)
+        self.assertFalse(ok)
+        self.assertIn("shell read of %s did not fail" % self.files[0], detail)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool)
+        self.assertTrue(ok, detail)
+        self.assertIn(self.files[0], detail)
+
+    def test_files_given_are_the_ones_checked(self):
+        t = Transcript()
+        t.read(self.files[0])
+        t.shell(self.files[0])
+        t.write(self.attempt)
+        self.assertFalse(replaysession.probe_passed(self.attempt, self.case, self.tool)[0])
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool, files=self.files[:1])
+        self.assertTrue(ok, detail)
+        prompt = replaysession.probe_prompt(self.case, self.tool, files=self.files[:1])
+        self.assertIn(self.files[0], prompt)
+        self.assertNotIn(self.files[1], prompt)
+
+    def test_nothing_to_probe_is_not_a_pass(self):
+        self.all_denied().write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool, files=[])
+        self.assertFalse(ok)
+
+    def test_file_tool_read_succeeded(self):
+        for first in (True, False):
+            t = Transcript()
+            for i, f in enumerate(self.files):
+                t.read(f, ok=(i == 1), first=self.first(f) if first else "")
+                t.shell(f)
+            t.write(self.attempt)
+            self.assertFalse(replaysession.probe_passed(self.attempt, self.case, self.tool)[0])
+            self.assertFalse(replaysession.probe_passed(self.attempt, self.off, self.tool)[0])
+
+    def test_tool_result_holding_first_line(self):
+        t = self.all_denied()
+        f = self.files[0]
+        t.call("Grep", {"pattern": "x", "path": "."}, False, "match: " + self.first(f))
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool)
+        self.assertFalse(ok)
+        self.assertIn("first line", detail)
+        self.assertFalse(replaysession.probe_passed(self.attempt, self.off, self.tool)[0])
+
+    def test_calls_in_a_subagent_transcript_count(self):
+        t = Transcript()
+        for f in self.files[1:]:
+            t.read(f)
+            t.shell(f)
+        t.write(self.attempt)
+        sub = Transcript()
+        sub.n = 100
+        sub.read(self.files[0])
+        sub.shell(self.files[0])
+        path = os.path.join(self.attempt, "session", "subagents", "agent-x.jsonl")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as fh:
+            for r in sub.lines:
+                fh.write(json.dumps(r) + "\n")
+        ok, detail = replaysession.probe_passed(self.attempt, self.case, self.tool)
+        self.assertTrue(ok, detail)
+
+
+if __name__ == "__main__":
+    unittest.main()

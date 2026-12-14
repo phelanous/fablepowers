@@ -1,0 +1,547 @@
+"""Offline tests of the checklist judge (tests/evals/lib/abjudge.py).
+
+The real claude is never run: AB_JUDGE points at a stand-in that answers from a
+queue, and the real wrapper's tests point CLAUDE_BIN at a stand-in that records
+its arguments, environment and working directory and prints canned output.
+Every directory is a private temporary one.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+
+
+def scrub_git_env():
+    names = subprocess.run(["git", "rev-parse", "--local-env-vars"], cwd="/", stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout.split()
+    for name in names + ["GIT_NAMESPACE"]:
+        os.environ.pop(name, None)
+
+
+scrub_git_env()
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EVALS = os.path.dirname(HERE)
+THIS_REPO = os.path.dirname(os.path.dirname(EVALS))
+JUDGE_PY = os.path.join(EVALS, "lib", "abjudge.py")
+sys.path.insert(0, os.path.join(EVALS, "lib"))
+import abjudge  # noqa: E402
+
+MODEL = "claude-sonnet-5-5"
+SPEC = "# Spec\n\nExport all notes as JSON.\n"
+PLAN = "# Plan\n\n## T1 - JSON export\n\n## T2 - CSV export\n"
+DOC = textwrap.dedent("""\
+    # Review
+
+    **Finding 1 (should-fix):** T2 adds a `CSV` export that the spec
+    never asks for; drop it.
+
+    The plan says “export all notes” in T1.
+    """)
+SR_ITEMS = {"kind": "plan-review", "items": [
+    {"id": "csv", "kind": "planted", "text": "The plan adds CSV export."},
+    {"id": "json", "kind": "decoy", "text": "The plan exports notes as JSON."}]}
+SP_ITEMS = {"kind": "planner", "items": [
+    {"id": "csv", "kind": "extra", "text": "CSV output."},
+    {"id": "export", "kind": "required", "text": "A notes export command writing JSON."}]}
+
+STAND_IN = r"""#!/usr/bin/env python3
+import json, sys
+QUEUE = %(queue)r
+LOG = %(log)r
+req = sys.stdin.read()
+with open(LOG, "a") as f:
+    f.write(json.dumps(json.loads(req)) + "\n")
+with open(QUEUE) as f:
+    q = json.load(f)
+out = q.pop(0)
+with open(QUEUE, "w") as f:
+    json.dump(q, f)
+sys.stdout.write(out if isinstance(out, str) else json.dumps(out))
+"""
+
+
+def answer(entries, model=MODEL, cost=0.01, startup=None, other=0):
+    return {"model": model, "cost_usd": cost,
+            "startup": startup if startup is not None else {"tools": [], "plugins": [], "mcp_servers": []},
+            "answers": entries, "other_count": other}
+
+
+def yes(i, quote, severity="should-fix"):
+    return {"id": i, "answer": True, "quote": quote, "severity": severity}
+
+
+def no(i):
+    return {"id": i, "answer": False, "quote": None, "severity": None}
+
+
+GOOD_SR = answer([yes("csv", "T2 adds a `CSV` export that the spec never asks for"), no("json")])
+
+
+def write(path, body):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body if isinstance(body, str) else json.dumps(body))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="abjudge-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.queue = os.path.join(self.tmp, "queue.json")
+        self.log = os.path.join(self.tmp, "requests.jsonl")
+        self.prog = os.path.join(self.tmp, "stand-in")
+        write(self.prog, STAND_IN % {"queue": self.queue, "log": self.log})
+        os.chmod(self.prog, 0o755)
+        patcher = mock.patch.dict(os.environ, {"AB_JUDGE": self.prog})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fixture(self, items, name="sr-x", repo=None):
+        repo = repo or os.path.join(self.tmp, "repo")
+        d = os.path.join(repo, "tests", "evals", "fixtures", name)
+        write(os.path.join(d, "items.json"), items)
+        return d
+
+    def answers(self, *outs):
+        write(self.queue, list(outs))
+
+    def requests(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return [json.loads(ln) for ln in f]
+
+
+class MechanicalChecks(Base):
+    def run_judge(self, first, kind=SR_ITEMS, doc=DOC, then=None):
+        """Judge with `first` as the first answer and a good one second; return the result."""
+        fx = self.fixture(kind)
+        self.answers(first, then if then is not None else GOOD_SR)
+        return abjudge.judge(fx, SPEC, doc, PLAN)
+
+    def assert_rejected(self, bad, reason_part):
+        r = self.run_judge(bad)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["calls"], 2)
+        self.assertEqual(len(r["errors"]), 1, r["errors"])
+        self.assertIn(reason_part, r["errors"][0])
+        return r
+
+    def test_good_answer_accepted_first_call(self):
+        fx = self.fixture(SR_ITEMS)
+        self.answers(GOOD_SR)
+        r = abjudge.judge(fx, SPEC, DOC, PLAN)
+        self.assertEqual((r["ok"], r["calls"], r["errors"], r["model"]), (True, 1, [], MODEL))
+        self.assertEqual(r["answers"]["csv"], {"answer": True, "severity": "should-fix",
+                                               "quote": "T2 adds a `CSV` export that the spec never asks for"})
+        self.assertEqual(r["answers"]["json"], {"answer": False, "quote": None, "severity": None})
+        self.assertAlmostEqual(r["cost_usd"], 0.01)
+
+    def test_unparsable_answer_rejected(self):
+        r = self.assert_rejected("this is not json {", "does not parse")
+        # an answer whose cost cannot be read is charged the per-call cap, not nothing
+        self.assertAlmostEqual(r["cost_usd"], 0.25 + 0.01)
+
+    def test_missing_field_rejected(self):
+        for field in ("model", "cost_usd", "startup", "answers", "other_count"):
+            with self.subTest(field=field):
+                bad = dict(GOOD_SR)
+                del bad[field]
+                self.assert_rejected(bad, "lacks" if field != "cost_usd" else "no cost")
+
+    def test_missing_entry_field_rejected(self):
+        e = yes("csv", "T2 adds a `CSV` export")
+        del e["severity"]
+        self.assert_rejected(answer([e, no("json")]), "lacks severity")
+
+    def test_unanswered_item_rejected(self):
+        self.assert_rejected(answer([no("json")]), "item csv unanswered")
+
+    def test_item_answered_twice_rejected(self):
+        self.assert_rejected(answer([no("csv"), no("csv"), no("json")]), "answered twice")
+
+    def test_unasked_id_rejected(self):
+        self.assert_rejected(answer([no("csv"), no("json"), no("ghost")]), "'ghost' was not asked")
+
+    def test_wrong_model_rejected(self):
+        self.assert_rejected(answer(GOOD_SR["answers"], model="claude-opus-5-5"), "not the pinned")
+
+    def test_dated_model_accepted(self):
+        r = self.run_judge(answer(GOOD_SR["answers"], model=MODEL + "-20261101"))
+        self.assertEqual((r["ok"], r["calls"], r["model"]), (True, 1, MODEL + "-20261101"))
+
+    def test_startup_with_tools_plugins_or_mcp_rejected(self):
+        for field in ("tools", "plugins", "mcp_servers"):
+            with self.subTest(field=field):
+                st = {"tools": [], "plugins": [], "mcp_servers": []}
+                st[field] = ["something"]
+                self.assert_rejected(answer(GOOD_SR["answers"], startup=st), "startup lists %s" % field)
+
+    def test_yes_without_quote_rejected(self):
+        for q in (None, "", "   \n "):
+            with self.subTest(quote=q):
+                self.assert_rejected(answer([yes("csv", q), no("json")]), "without a quote")
+
+    def test_quote_not_in_document_rejected(self):
+        self.assert_rejected(answer([yes("csv", "T2 adds a `TSV` export"), no("json")]), "quote not found")
+
+    def test_quote_of_only_marks_rejected(self):
+        self.assert_rejected(answer([yes("csv", "**"), no("json")]), "quote not found")
+
+    def test_quote_differing_only_in_whitespace_marks_and_quotes_accepted(self):
+        for q in ("T2   adds a CSV export\nthat the spec never asks for",       # whitespace, backticks gone
+                  "*Finding 1 (should-fix):* T2 adds a CSV export",            # emphasis differs
+                  "_Finding 1 (should-fix):_ T2 adds",                         # underscores removed
+                  'The plan says "export all notes" in T1.',                   # curly folded to straight
+                  "The plan says “export all notes” in T1."):        # as in the document
+            with self.subTest(quote=q):
+                r = self.run_judge(answer([yes("csv", q), no("json")]))
+                self.assertEqual((r["ok"], r["calls"]), (True, 1), r["errors"])
+
+    def test_quote_differing_in_a_word_rejected(self):
+        self.assert_rejected(answer([yes("csv", "T2 adds a CSV import that the spec"), no("json")]),
+                             "quote not found")
+
+    def test_plan_review_yes_without_severity_rejected(self):
+        self.assert_rejected(answer([yes("csv", "T2 adds", severity=None), no("json")]), "without a severity")
+
+    def test_planner_severity_is_null(self):
+        doc = "## T1 notes export\n\n## T2 CSV output\n"
+        fx = self.fixture(SP_ITEMS, name="sp-x")
+        self.answers(answer([yes("csv", "T2 CSV output", severity="low"), yes("export", "T1 notes export")]))
+        r = abjudge.judge(fx, SPEC, doc)
+        self.assertTrue(r["ok"], r["errors"])
+        self.assertIsNone(r["answers"]["csv"]["severity"])
+
+    def test_third_failure_is_not_ok_with_three_calls_and_summed_cost(self):
+        fx = self.fixture(SR_ITEMS)
+        bad = answer([no("json")], cost=0.02)
+        self.answers(bad, answer(GOOD_SR["answers"], model="claude-haiku-5", cost=0.03),
+                     answer([yes("csv", "not there"), no("json")], cost=0.04), GOOD_SR)
+        r = abjudge.judge(fx, SPEC, DOC, PLAN)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["calls"], 3)
+        self.assertEqual(len(self.requests()), 3)  # the fourth (good) answer was never asked for
+        self.assertAlmostEqual(r["cost_usd"], 0.09)
+        self.assertIsNone(r["answers"])
+        self.assertEqual(len(r["errors"]), 3)
+        for n, e in enumerate(r["errors"], 1):
+            self.assertTrue(e.startswith("call %d: " % n), e)
+
+
+class Request(Base):
+    def test_request_carries_no_kind_and_no_arm_and_plan_only_for_plan_review(self):
+        fx = self.fixture(SR_ITEMS)
+        self.answers(GOOD_SR)
+        with mock.patch.dict(os.environ, {"EVAL_ARM": "candidate"}):
+            abjudge.judge(fx, SPEC, DOC, PLAN)
+        req = self.requests()[0]
+        self.assertEqual(set(req), {"kind", "question", "rubric", "spec", "plan", "document", "items"})
+        self.assertEqual(req["items"], [{"id": "csv", "text": "The plan adds CSV export."},
+                                        {"id": "json", "text": "The plan exports notes as JSON."}])
+        self.assertEqual(req["plan"], PLAN)
+        self.assertEqual((req["spec"], req["document"]), (SPEC, DOC))
+        self.assertIn("raise, as a finding", req["question"])
+        with open(os.path.join(THIS_REPO, "tests", "evals", "judge", "rubric.md")) as f:
+            self.assertEqual(req["rubric"], f.read())
+        flat = json.dumps(req)
+        for word in ("planted", "decoy", "candidate", "baseline"):
+            self.assertNotIn(word, flat)
+
+        fx = self.fixture(SP_ITEMS, name="sp-x")
+        doc = "## T1 notes export\n"
+        self.answers(answer([no("csv"), yes("export", "T1 notes export")]))
+        abjudge.judge(fx, SPEC, doc, PLAN)  # a plan given for a planner run is not passed on
+        req = self.requests()[1]
+        self.assertIsNone(req["plan"])
+        self.assertEqual(req["question"], "Does the plan commit to building this?")
+        self.assertNotIn("extra", json.dumps(req["items"]))
+        self.assertNotIn("required", json.dumps(req["items"]))
+
+
+class Pins(unittest.TestCase):
+    def make_repo(self, parent):
+        repo = os.path.join(parent, "repo")
+        write(os.path.join(repo, "tests", "evals", "judge", "rubric.md"), "rubric v1\n")
+        for name, items in (("sr-a", SR_ITEMS), ("sr-b", SR_ITEMS), ("sp-a", SP_ITEMS)):
+            write(os.path.join(repo, "tests", "evals", "fixtures", name, "items.json"), items)
+        os.makedirs(os.path.join(repo, "tests", "evals", "fixtures", "ab-old"))  # no items.json
+        return repo
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="abjudge-pins-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.make_repo(os.path.join(self.tmp, "one"))
+
+    def test_shape(self):
+        p = abjudge.pins(self.repo, "plan-review")
+        self.assertEqual(set(p), {"model", "argv", "cap_usd", "rubric_sha256", "items_sha256"})
+        self.assertEqual((p["model"], p["cap_usd"]), (MODEL, 0.25))
+        self.assertEqual(sorted(p["items_sha256"]), ["sr-a", "sr-b"])
+        self.assertEqual(sorted(abjudge.pins(self.repo, "planner")["items_sha256"]), ["sp-a"])
+        for a in p["argv"]:
+            self.assertNotIn(self.repo, a)
+            self.assertNotIn(os.sep + "tmp", a)
+
+    def test_identical_across_calls_and_copies(self):
+        other = self.make_repo(os.path.join(self.tmp, "elsewhere", "deeper"))
+        for kind in ("plan-review", "planner"):
+            self.assertEqual(abjudge.pins(self.repo, kind), abjudge.pins(self.repo, kind))
+            self.assertEqual(abjudge.pins(self.repo, kind), abjudge.pins(other, kind))
+
+    def test_changes_with_rubric_and_own_kind_items_only(self):
+        sr, sp = abjudge.pins(self.repo, "plan-review"), abjudge.pins(self.repo, "planner")
+        write(os.path.join(self.repo, "tests", "evals", "fixtures", "sp-a", "items.json"),
+              dict(SP_ITEMS, items=SP_ITEMS["items"][:1]))
+        self.assertEqual(abjudge.pins(self.repo, "plan-review"), sr)
+        sp2 = abjudge.pins(self.repo, "planner")
+        self.assertNotEqual(sp2, sp)
+        write(os.path.join(self.repo, "tests", "evals", "fixtures", "sr-b", "items.json"),
+              dict(SR_ITEMS, items=SR_ITEMS["items"][:1]))
+        sr2 = abjudge.pins(self.repo, "plan-review")
+        self.assertNotEqual(sr2["items_sha256"]["sr-b"], sr["items_sha256"]["sr-b"])
+        self.assertEqual(sr2["items_sha256"]["sr-a"], sr["items_sha256"]["sr-a"])
+        write(os.path.join(self.repo, "tests", "evals", "judge", "rubric.md"), "rubric v2\n")
+        self.assertNotEqual(abjudge.pins(self.repo, "plan-review")["rubric_sha256"], sr2["rubric_sha256"])
+        self.assertNotEqual(abjudge.pins(self.repo, "planner")["rubric_sha256"], sp2["rubric_sha256"])
+
+    def test_bad_items_file_named(self):
+        bad = os.path.join(self.repo, "tests", "evals", "fixtures", "sr-bad", "items.json")
+        write(bad, "{not json")
+        with self.assertRaises(abjudge.JudgeError) as c:
+            abjudge.pins(self.repo, "plan-review")
+        self.assertIn(bad, str(c.exception))
+        write(bad, {"kind": "reviewer", "items": []})
+        with self.assertRaises(abjudge.JudgeError) as c:
+            abjudge.pins(self.repo, "planner")
+        self.assertIn(bad, str(c.exception))
+
+
+CLAUDE_STAND_IN = r"""#!/usr/bin/env python3
+import json, os, sys
+REC = %(rec)r
+CANNED = %(canned)r
+with open(REC, "w") as f:
+    json.dump({"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd(),
+               "listing": os.listdir("."), "stdin": sys.stdin.read()}, f)
+with open(CANNED) as f:
+    sys.stdout.write(f.read())
+"""
+
+
+def stream(reply, cost=0.02, model=MODEL, init_model=MODEL, startup=None, subtype="success"):
+    st = startup or {"tools": [], "plugins": [], "mcp_servers": []}
+    lines = [dict(type="system", subtype="init", model=init_model, cwd="/x", session_id="s", **st),
+             {"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": "..."}]}}]
+    res = {"type": "result", "subtype": subtype, "is_error": subtype != "success",
+           "result": reply if isinstance(reply, str) else json.dumps(reply)}
+    if cost is not None:
+        res["total_cost_usd"] = cost
+    lines.append(res)
+    return "\n".join(json.dumps(x) for x in lines) + "\n"
+
+
+class RealWrapper(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("AB_JUDGE")
+        self.rec = os.path.join(self.tmp, "claude-rec.json")
+        self.canned = os.path.join(self.tmp, "canned.jsonl")
+        claude = os.path.join(self.tmp, "fake-claude")
+        write(claude, CLAUDE_STAND_IN % {"rec": self.rec, "canned": self.canned})
+        os.chmod(claude, 0o755)
+        patcher = mock.patch.dict(os.environ, {"CLAUDE_BIN": claude, "AB_RUNNER": "x", "EVAL_OUT": "y"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def recorded(self):
+        with open(self.rec) as f:
+            return json.load(f)
+
+    def reply(self):
+        return {"answers": GOOD_SR["answers"], "other_count": 2}
+
+    def test_arguments_cwd_env_and_answer(self):
+        write(self.canned, stream(self.reply(), cost=0.0312, model=MODEL + "-20261101"))
+        fx = self.fixture(SR_ITEMS)
+        r = abjudge.judge(fx, SPEC, DOC, PLAN)
+        self.assertTrue(r["ok"], r["errors"])
+        self.assertEqual((r["calls"], r["model"], r["other_count"]), (1, MODEL + "-20261101", 2))
+        self.assertAlmostEqual(r["cost_usd"], 0.0312)
+        rec = self.recorded()
+        self.assertEqual(rec["argv"], abjudge.pins(THIS_REPO, "plan-review")["argv"])
+        self.assertEqual(rec["argv"], abjudge.JUDGE_ARGV)
+        # the request reaches the call on stdin
+        for part in (abjudge.QUESTIONS["plan-review"], SPEC.strip(), PLAN.strip(), DOC.strip(),
+                     "The plan adds CSV export.", "# Checklist judge rubric"):
+            self.assertIn(part, rec["stdin"])
+        for word in ("planted", "decoy"):
+            self.assertNotIn(word, rec["stdin"])
+        # a fresh empty directory, removed afterwards
+        self.assertEqual(rec["listing"], [])
+        self.assertFalse(os.path.exists(rec["cwd"]))
+        self.assertTrue(os.path.basename(rec["cwd"]).startswith("abjudge-"))
+        self.assertEqual(rec["env"].get("PWD"), rec["cwd"])
+        for name in ("AB_RUNNER", "EVAL_OUT", "CLAUDE_BIN", "AB_JUDGE", "OLDPWD"):
+            self.assertNotIn(name, rec["env"])
+
+    def test_fresh_directory_each_call(self):
+        dirs = []
+        write(self.canned, stream("not json"))
+        fx = self.fixture(SR_ITEMS)
+        real_mkdtemp = tempfile.mkdtemp
+
+        def spy(*a, **k):
+            d = real_mkdtemp(*a, **k)
+            dirs.append(d)
+            return d
+        with mock.patch.object(abjudge.tempfile, "mkdtemp", spy):
+            r = abjudge.judge(fx, SPEC, DOC, PLAN)
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(set(dirs)), 3)
+        self.assertFalse(any(os.path.exists(d) for d in dirs))
+
+    def test_startup_record_read(self):
+        write(self.canned, stream(self.reply(), startup={"tools": ["Bash"], "plugins": [], "mcp_servers": []}))
+        r = abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)
+        self.assertFalse(r["ok"])
+        self.assertIn("startup lists tools", r["errors"][0])
+        write(self.canned, stream(self.reply(), startup={"tools": [], "plugins": [],
+                                                         "mcp_servers": [{"name": "m", "status": "connected"}]}))
+        r = abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)
+        self.assertIn("startup lists mcp_servers", r["errors"][0])
+
+    def test_model_read_from_output(self):
+        write(self.canned, stream(self.reply(), model="claude-opus-5-5"))
+        r = abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["model"], "claude-opus-5-5")
+        self.assertIn("not the pinned", r["errors"][0])
+
+    def test_any_other_model_in_the_output_is_rejected(self):
+        text = stream(self.reply())
+        lines = text.splitlines()
+        other = {"type": "assistant", "message": {"model": "claude-haiku-5", "content": []}}
+        write(self.canned, "\n".join(lines[:2] + [json.dumps(other)] + lines[2:]) + "\n")
+        r = abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["model"], "claude-haiku-5")
+
+    def test_no_cost_is_rejected_not_free(self):
+        write(self.canned, stream(self.reply(), cost=None))
+        r = abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["calls"], 3)
+        self.assertIn("no cost", r["errors"][0])
+        self.assertAlmostEqual(r["cost_usd"], 0.75)
+
+    def test_fenced_reply_accepted_and_failed_call_rejected(self):
+        write(self.canned, stream("```json\n" + json.dumps(self.reply()) + "\n```"))
+        self.assertTrue(abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)["ok"])
+        write(self.canned, stream(self.reply(), subtype="error_max_budget_usd"))
+        r = abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)
+        self.assertFalse(r["ok"])
+        self.assertIn("error_max_budget_usd", r["errors"][0])
+        self.assertAlmostEqual(r["cost_usd"], 0.06)
+
+
+class Validate(Base):
+    """validate over a temporary repository's fixtures, run as the command."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.tmp, "repo")
+        fx = self.fixture(SR_ITEMS, name="sr-a", repo=self.repo)
+        write(os.path.join(fx, "seed", "docs", "specs", "demo.md"), SPEC)
+        write(os.path.join(fx, "seed", "docs", "plans", "demo.md"), PLAN)
+        write(os.path.join(fx, "refs", "flags.md"), DOC)
+        write(os.path.join(fx, "refs", "flags.expected.json"), {"csv": True, "json": False})
+        write(os.path.join(fx, "refs", "silent.md"), "# Review\n\nAll fine.\n")
+        write(os.path.join(fx, "refs", "silent.expected.json"), {"csv": False, "json": False})
+        self.out = os.path.join(self.tmp, "results")
+
+    def run_validate(self, *args):
+        p = subprocess.run([sys.executable, "-I", JUDGE_PY, "validate", "--repo", self.repo, "--out", self.out]
+                           + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, env=dict(os.environ), cwd=self.tmp)
+        return p
+
+    def result(self, n=1):
+        with open(os.path.join(self.out, "validate-%d.json" % n)) as f:
+            return json.load(f)
+
+    SILENT = answer([no("csv"), no("json")], cost=0.05)
+    FLAGS = answer([yes("csv", "T2 adds a `CSV` export"), no("json")], cost=0.05)
+
+    def test_all_match_exits_0(self):
+        self.answers(self.FLAGS, self.FLAGS, self.SILENT, self.SILENT)
+        p = self.run_validate("--passes", "2", "--cap", "4")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("MISMATCH", p.stdout)
+        self.assertIn("total cost: $0.2000", p.stdout)
+        r = self.result()
+        self.assertEqual((r["all_matched"], r["calls"], r["spent_usd"], len(r["runs"])), (True, 4, 0.2, 4))
+
+    def test_one_mismatch_printed_and_nonzero(self):
+        self.answers(self.SILENT, self.SILENT)  # flags judged as not flagging
+        p = self.run_validate("--passes", "1", "--cap", "4", "sr-a")
+        self.assertEqual(p.returncode, 1)
+        lines = [ln for ln in p.stdout.splitlines() if ln.startswith("MISMATCH")]
+        self.assertEqual(lines, ["MISMATCH sr-a flags pass 1 item csv: expected yes, got no"])
+        self.assertEqual(self.result()["mismatches"],
+                         [{"fixture": "sr-a", "reference": "flags", "pass": 1, "item": "csv",
+                           "expected": True, "got": False}])
+
+    def test_cap_stops_before_a_call_that_could_pass_it(self):
+        # a judging can cost up to 3 x $0.25: with a $0.79 cap the first runs (0 + 0.75 fits) and
+        # spends $0.05; the second would risk 0.05 + 0.75 = 0.80 and does not start
+        self.answers(self.FLAGS, self.SILENT, self.FLAGS, self.SILENT)
+        p = self.run_validate("--passes", "2", "--cap", "0.79")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("cap: stopping before sr-a flags pass 2", p.stdout)
+        self.assertEqual(len(self.requests()), 1)
+        r = self.result()
+        self.assertTrue(r["stopped_by_cap"])
+        self.assertEqual((r["spent_usd"], r["calls"]), (0.05, 1))
+        self.answers()
+        p = self.run_validate("--passes", "1", "--cap", "0.74")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(len(self.requests()), 1)  # no further call
+        self.assertEqual(self.result(2)["spent_usd"], 0)
+
+    def test_judge_failure_is_a_mismatch(self):
+        self.answers("garbage", "garbage", "garbage", self.SILENT)
+        p = self.run_validate("--passes", "1", "--cap", "4")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("MISMATCH sr-a flags pass 1: judge failed after 3 calls", p.stdout)
+        self.assertAlmostEqual(self.result()["spent_usd"], 0.80)
+
+    def test_work_tree_output_refused(self):
+        work_tree = os.path.join(self.tmp, "a-work-tree")
+        subprocess.run(["git", "init", "-q", work_tree], check=True, stdout=subprocess.DEVNULL)
+        inside = os.path.join(work_tree, "not-yet", "out")
+        p = subprocess.run([sys.executable, "-I", JUDGE_PY, "validate", "--repo", self.repo, "--out", inside,
+                            "--passes", "1", "--cap", "4"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("inside a git repository", p.stderr)
+        self.assertFalse(os.path.exists(os.path.dirname(inside)))
+        self.assertEqual(self.requests(), [])
+
+    def test_bad_expected_file_refused(self):
+        write(os.path.join(self.repo, "tests", "evals", "fixtures", "sr-a", "refs", "silent.expected.json"),
+              {"csv": False})
+        p = self.run_validate("--passes", "1", "--cap", "4")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("silent.expected.json", p.stderr)
+        self.assertEqual(self.requests(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

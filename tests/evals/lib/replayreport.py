@@ -26,7 +26,11 @@ denylist (each non-empty line not starting with `#`, a literal string,
 case-insensitively) against the added lines of `git diff <base>...HEAD`, the
 messages of the commits `<base>..HEAD`, and each file in `also`. Each hit is
 printed as its file (or commit) and line number with the denylist line that
-matched, never the term or the line's text. Returns 1 on any hit, 0 on none,
+matched, never the term or the line's text. Every path the diff leaves in place
+(added, modified, renamed to; renames not followed, deleted paths skipped) is
+matched too: a path hit prints the path's position in that list of changed
+paths (`diff changed path N`), never the path, and an added line in a file
+whose path matches is named by the same position. Returns 1 on any hit, 0 on none,
 2 when the denylist is missing or holds no term, an `also` file cannot be
 read, or git fails.
 """
@@ -299,6 +303,17 @@ def _added_lines(repo, base):
             new_no += 1
 
 
+def _changed_paths(repo, base):
+    """The paths base...HEAD leaves in place (added, modified, renamed to), in diff order.
+
+    Renames are not followed, so a rename is its old name deleted and its new name added;
+    deleted paths are left out, since the branch removes them.
+    """
+    text = _git(repo, "diff", "--no-color", "--no-ext-diff", "--no-renames", "--name-only", "-z",
+                "--diff-filter=d", "%s...HEAD" % base, "--")
+    return [p for p in text.split("\0") if p]
+
+
 def _commit_lines(repo, base):
     """Yield (short sha, message line number, text) for every message line of base..HEAD."""
     text = _git(repo, "log", "-z", "--format=%h%n%B", "%s..HEAD" % base, "--")
@@ -321,15 +336,27 @@ def privacy_check(denylist, base, also, repo, out):
         return 2
     hits = []
 
-    def scan(where, no, text):
+    def matches(text):
         folded = text.casefold()
-        for term_no, term in terms:
-            if term in folded:
-                hits.append("%s line %d: matches denylist line %d" % (where, no, term_no))
+        return [term_no for term_no, term in terms if term in folded]
+
+    def scan(where, no, text):
+        for term_no in matches(text):
+            hits.append("%s line %d: matches denylist line %d" % (where, no, term_no))
 
     try:
+        position = {}
+        for pos, path in enumerate(_changed_paths(repo, base), 1):
+            position[path] = pos
+            for term_no in matches(path):
+                hits.append("diff changed path %d: matches denylist line %d" % (pos, term_no))
         for path, no, text in _added_lines(repo, base):
-            scan("diff %s" % path, no, text)
+            if path is not None and matches(path):
+                pos = position.get(path)
+                where = "diff changed path %s" % (pos if pos is not None else "?")
+            else:
+                where = "diff %s" % path
+            scan(where, no, text)
         for sha, no, text in _commit_lines(repo, base):
             scan("commit %s message" % sha, no, text)
     except ReportError as e:

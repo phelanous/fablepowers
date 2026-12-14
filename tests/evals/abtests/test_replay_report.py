@@ -440,6 +440,44 @@ class PrivacyCheckTest(unittest.TestCase):
         self.assertEqual(self.check(deny=empty)[0], 2)
         self.assertEqual(self.check(deny=os.path.join(self.repo.tmp, "absent.txt"))[0], 2)
 
+    def test_term_in_added_directory_name_fails_with_position(self):
+        # Changed paths in diff order: a.txt (1), b.txt (2), mySecretProjDir/notes.txt (3).
+        self.repo.commit({"a.txt": "one\ntwo\nthree secretproj here\nmore\n", "b.txt": "fine\n",
+                          "mySecretProjDir/notes.txt": "clean\n"}, "add a dir")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("diff changed path 3: matches denylist line 3", out)
+        self.assertNotIn("changed path 1", out)
+        self.assertNotIn("changed path 2", out)
+        self.assert_hidden(out)
+
+    def test_rename_to_a_name_holding_a_term_fails(self):
+        self.repo.commit({"plain.txt": "clean\nbody\n"}, "add plain")
+        self.repo.git("tag", "-f", "base")
+        self.repo.git("mv", "plain.txt", "secretproj-plain.txt")
+        self.repo.git("commit", "-q", "-m", "rename")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("diff changed path 1: matches denylist line 3", out)
+        self.assert_hidden(out)
+
+    def test_term_in_contents_of_a_path_holding_a_term_hides_the_path(self):
+        self.repo.commit({"SecretProj/b.txt": "x\nsecretproj inside\n"}, "add b")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assert_hidden(out)
+        self.assertIn("diff changed path 1: matches denylist line 3", out)
+        self.assertIn("diff changed path 1 line 2: matches denylist line 3", out)
+
+    def test_deleting_a_path_holding_a_term_passes(self):
+        self.repo.commit({"secretproj/old.txt": "clean\n"}, "add old")
+        self.repo.git("tag", "-f", "base")
+        self.repo.git("rm", "-q", "secretproj/old.txt")
+        self.repo.git("commit", "-q", "-m", "remove old")
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assert_hidden(out)
+
     def test_bad_base_exits_2(self):
         buf = io.StringIO()
         self.assertEqual(rr.privacy_check(self.deny, "no-such-ref", [], self.repo.path, buf), 2)

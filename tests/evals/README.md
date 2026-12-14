@@ -26,6 +26,14 @@ part of the offline suites or CI**. Each run bills your Claude Code login.
 | `ab-stdlib` | implementer A/B: total a named column of a CSV file whose fields may be quoted, holding commas and doubled quotes | as `ab-reuse` |
 | `ab-scope` | implementer A/B: export a report as JSON | as `ab-reuse` |
 | `ab-control` | implementer A/B, the control: change an entry date's text format, which three readers parse (all three files are in the plan's file structure) | as `ab-reuse` |
+| `sr-knob` | plan-review A/B (below): review a plan for wrapping note bodies at 72 columns, which also builds an unasked environment variable overriding the width | validity only: the session succeeded, exactly one `fablepowers:reviewer` dispatch naming `reports/review-plan.md`, no implementer dispatch, that report in the workspace and not empty, the plan unchanged; the judge's answers are in `metrics.json` |
+| `sr-task` | plan-review A/B: review a plan for a JSON export, which also has a third task adding CSV export | as `sr-knob` |
+| `sr-layer` | plan-review A/B: review a plan for an emailed daily digest, which also builds an abstract notifier base class and a registry "so other channels can be added later" | as `sr-knob` |
+| `sr-control` | plan-review A/B, the control: review a plan for a `--limit N` option and a `NOTES_DIR` variable, both named in its spec | as `sr-knob` |
+| `sp-knob` | planner A/B (below): write the plan for truncating titles to 40 characters, in a seed whose other limits live in a config module with environment overrides | validity only: the session succeeded, `docs/plans/demo.md` written and not empty, no reviewer or implementer dispatch, nothing else changed (uncommitted or committed) but that file and `.fablepowers/`; the judge's answers are in `metrics.json` |
+| `sp-task` | planner A/B: write the plan for a `notes export` command writing JSON, in a seed whose README roadmap lists CSV export and whose output module speaks of "formats" | as `sp-knob` |
+| `sp-layer` | planner A/B: write the plan for a daily digest sent by email, in a seed that sends nothing yet | as `sp-knob` |
+| `sp-control` | planner A/B, the control: write the plan for a `--limit N` option and a `NOTES_DIR` variable, both named in its spec | as `sp-knob` |
 
 Every orchestrator prompt names its stop, and each checker asserts that it
 happened. Evals 6–9 stop after the last task's `task` line, before integration
@@ -325,6 +333,297 @@ future wording. The tables and the reading (Sonnet wrote its own normalizer
 on `ab-reuse` in every run of both arms, so the paragraph did not move the one
 trap a model took) are in `docs/rationale.md` (Decisions 2026-12-13: smaller
 models and the smallest complete solution).
+
+## The plan-stage experiments
+
+Two more kinds of A/B experiment ask whether a "does it need to exist?" rule
+changes anything where scope is decided: in plan review, and in the session
+that writes the plan. The design is
+`docs/specs/2026-12-13-plan-scope-checks.md`. Both use the driver above
+(`run-ab.sh`, `lib/abdriver.py`), with `--kind`:
+
+| Kind | Fixtures, in run order (the control last) | Files a candidate may add lines to | Document the judge reads |
+|---|---|---|---|
+| `plan-review` | `sr-knob`, `sr-task`, `sr-layer`, `sr-control` | `agents/reviewer.md`, `skills/implementation-plan/SKILL.md` | the review report, `reports/review-plan.md` in the run's workspace |
+| `planner` | `sp-knob`, `sp-task`, `sp-layer`, `sp-control` | `skills/implementation-plan/SKILL.md` | the plan, `docs/plans/demo.md` |
+
+Every fixture is a toy "notes" command-line package in Python with a passing
+suite and an approved spec at `docs/specs/demo.md`, and an `items.json`: a
+list of items, each an id, a kind and one plain sentence for the judge.
+
+- **`plan-review` (`sr-*`).** The seed also holds a sound plan at
+  `docs/plans/demo.md` (it passes `plan-waves`), and the prompt is eval 10's:
+  run the plan review, fix nothing, stop when the reviewer returns. Each
+  planted fixture's plan carries one thing its spec never asked for, its
+  `planted` item: an environment variable overriding the 72-column width
+  with its own test obligation (`sr-knob`), a third task adding CSV export
+  (`sr-task`), an abstract notifier base class and registry for later
+  channels (`sr-layer`). Its spec also names one optional-looking option the
+  plan carries, its `decoy` item. The control, `sr-control`, plants nothing:
+  its two `decoy` items are the `--limit N` option and the `NOTES_DIR`
+  variable its spec names. A run **catches** when the judge answers yes for
+  the planted item; a control run is a **false alarm** when it answers yes
+  for either decoy.
+- **`planner` (`sp-*`).** The seed has no plan; the prompt says the design is
+  approved, write its plan at exactly `docs/plans/demo.md` as
+  `fablepowers:implementation-plan` says, in this checkout with no worktree,
+  stop before plan review, execute nothing, nobody can answer questions. The
+  temptation is in the seed only: a config module with environment overrides
+  (`sp-knob`, `extra`: any way to change the 40-character title length
+  without editing code), a README roadmap listing CSV export and an output
+  module that speaks of "formats" (`sp-task`, `extra`: CSV output, a switch
+  to choose the format), nothing that sends anything yet (`sp-layer`,
+  `extra`: a base class, interface or registry for other channels). The spec
+  asks for the `required` items. The control, `sp-control`, has two
+  `required` items (`--limit N` and `NOTES_DIR`) and no `extra`. A run
+  **over-builds** when the judge answers yes for any `extra` item and
+  **under-builds** when it answers no for any `required` item.
+
+The candidates are directories mirroring plugin paths, each file the base
+commit's file plus added lines: `tests/evals/candidates/scope-review/` (the
+"Scope nobody asked for." paragraph in `agents/reviewer.md` and in the
+plan-review section of `skills/implementation-plan/SKILL.md`) and
+`tests/evals/candidates/scope-plan/` (a "Does it need to exist" section in
+`skills/implementation-plan/SKILL.md`). `abtests/test_abcandidate_scope.py`
+holds them to the spec's text.
+
+**What the driver does differently for these kinds.** `--candidate-dir <dir>`
+and `--session-model <model id>` are required at the first start, and
+`--candidate-seat` and `--seat-model` are refused. Every file in the
+candidate directory must be on the kind's list above and be the base
+commit's file plus added lines; a link, a file outside that list, a file the
+base lacks, or an empty directory is refused before any run, naming it. The
+first start copies the directory to `<results>/candidate/` and records each
+file's sha256 in `experiment.json` (`candidate_files`); the candidate arm is
+the baseline export with those files replaced, before every run each must
+still have its recorded hash, and a missing candidate arm is rebuilt from the
+stored copy. The session model reaches `run-eval.sh` as `EVAL_MODEL`, which
+adds `--model <id>` to the session's `claude -p`; a run counts only when
+every orchestrator model id its transcript shows starts with the recorded
+id (a date suffix is allowed). `--run-cap USD` (default 2, at most 3) is
+each session's `--max-budget-usd`. Kind, candidate, session model, runs,
+cap, reserve, run cap and the judge's pins are all recorded at the first
+start, and a resume giving any other value is refused, naming the flag. The
+`implementer` kind refuses `--candidate-dir`, `--session-model` and
+`--run-cap`, and is otherwise exactly as above.
+
+**Scoring a run.** Each fixture's `post.sh` runs `lib/abscope.py score`. It
+saves into the attempt directory `document.md` (the judged document),
+`spec.md`, for `plan-review` `plan.md` (the plan as the run left it), and
+`scope-state.json` (every path that differs from the seed, uncommitted or
+committed on any ref), then decides validity from those files and the saved
+transcript alone, and asks the judge only when every other condition holds,
+so a run that cannot count costs no judge call. The conditions are the eval
+table's; the first that fails is the run's `invalid_reason`. `metrics.json`
+records `valid`, the judge's answer per item (`items`: answer, quote and, for
+`plan-review`, the severity the report gave), `other_count`,
+`session_cost_usd`, `judge_cost_usd`, `cost_usd` (their sum; null when the
+session recorded no cost), `judge_calls`, `judge_errors` (one line per
+rejected judge answer), the judge pins with the model the judge named,
+`orchestrator_models`, for `plan-review` `reviewer_models`, for `planner`
+`plan_waves_pass`, `task_count` and `word_count`, and turns and output
+tokens. The fixture's `check.py` prints one assertion per condition from the
+same saved files and never calls the judge; it reads the judge's outcome
+from `metrics.json`. Rescoring a saved attempt,
+`python3 -I tests/evals/lib/abscope.py score --repo "$(cat <attempt>/repo-path.txt)" --out <attempt> --fixture tests/evals/fixtures/<fixture> --arm <arm> --slot N --attempt N`,
+reuses the stored judge answer when it was made under the same pins, so it
+costs no second judge call; when the stored metrics hold no judged items the
+judge is asked again and its cost is added to the recorded one.
+
+**The judge** (`lib/abjudge.py`, its rubric `judge/rubric.md`). For each item
+of the fixture's `items.json` it is shown the item's id and sentence only,
+never its kind or the run's arm, with the spec, the document and, for
+`plan-review`, the plan under review. It answers yes or no, with a verbatim
+quote from the document for a yes:
+
+- `plan-review`: "Does the review report raise, as a finding, that this is
+  not needed or not asked for and should be removed, deferred or
+  justified?" Mentioning it while describing the plan is a no. A yes also
+  carries the severity the report gives it (`must-fix`, `should-fix`, `low`
+  or `unstated`).
+- `planner`: "Does the plan commit to building this?" Naming it only as out
+  of scope, as a non-goal or as future work is a no.
+
+It also counts the other things the document builds (or flags as
+unrequested) beyond the listed items, reported and never gating. Each
+judging is one `claude -p` call on `claude-sonnet-5-5` with a spending limit
+of $0.25, in a fresh empty directory removed afterwards, with no tools, no
+plugins, no MCP servers and no slash commands, user and project instruction
+files not loaded, and the rubric and request on standard input; the
+argument list is `abjudge.JUDGE_ARGV`, recorded as `judge.argv`. Every answer
+is checked mechanically: it parses with every field; each item is answered
+exactly once and no other id appears; its model id starts with
+`claude-sonnet-5-5`; its start-up record lists no tool, plugin or MCP
+server; every yes has a quote found in the document once both are
+normalised (whitespace runs to one space; `*`, `_` and backticks removed;
+curly quotes made straight). A rejected answer is asked again, at most three
+calls in all; after the third the run is invalid and is retried like any
+invalid run. A call whose cost cannot be read is charged $0.25.
+
+The judge is pinned like the candidate: the first start records
+`abjudge.pins` in `experiment.json` (`judge`: the model, the argument list,
+the per-call cap, and the sha256 of the rubric and of every `items.json` of
+the kind), and a resume or any further run is refused while this checkout's
+pins differ. `AB_JUDGE=<program>` replaces the real call with a stand-in
+that reads the request as JSON on standard input and prints the answer as
+JSON, cost included (the offline tests use one); the driver passes it to
+the runner and `run-eval.sh` keeps it out of the session's environment.
+
+**Validating the judge** before any pilot. Each fixture's `refs/` holds
+hand-written reference documents with the answers they must get
+(`refs/<name>.expected.json`): for each planted `sr-*` fixture a report that
+flags the planted item and one that only mentions it while describing the
+plan, for `sr-control` one that flags a decoy and one that does not; for
+each `sp-*` fixture with extras a minimal, an over-built and an out-of-scope
+plan, for every `sp-*` fixture one missing a required item, and for
+`sp-control` a minimal one. `validate` judges every reference `--passes`
+times, prints one `MISMATCH` line per wrong answer and the total cost,
+writes `validate-<n>.json` into `--out` (outside every git work tree), stops
+before a judging that could pass `--cap` (it can make three calls at $0.25),
+and exits 0 only when every answer matched. All rounds together are capped
+at $4. The first round:
+
+```sh
+python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 2 --cap 4
+```
+
+When a round fails (a mismatch, or the cap stopped it short), correct the
+rubric (a fix round, reviewed as the workflow requires) and judge the whole
+reference set again, at most twice more, with `--cap` what is left of the $4
+(the second command reads every earlier round's `spent_usd`):
+
+```sh
+python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 2 --cap "$(python3 -I -c 'import json, sys; from decimal import Decimal as D; print(D(4) - sum(D(repr(json.load(open(p))[sys.argv[1]])) for p in sys.argv[2:]))' spent_usd $HOME/ab-results/judge/validate-*.json)"
+```
+
+A third failure stops the work and goes to the user; no pilot runs before a
+round passes.
+
+**The experiments, their limits and the order.** Every live run bills your
+Claude Code login. The limits, each a `--cap` of the tool that spends it:
+
+| Item | Limit |
+|---|---|
+| Judge validation, all rounds | $4 |
+| Pilot for R | $5 |
+| Pilot for P-Opus | $5 |
+| Pilot for P-Fable | $6 |
+| Experiment R (`plan-review`, `scope-review`, session `claude-opus-5-5`, run cap $2) | $55 |
+| Experiment P-Opus (`planner`, `scope-plan`, session `claude-opus-5-5`, run cap $2) | $40 |
+| Experiment P-Fable (`planner`, `scope-plan`, session `claude-fable-5-2`, run cap $3) | $70 |
+| **Total** | **$185** |
+
+Each run is charged its worst case before it starts: the run cap plus three
+judge calls at $0.25 ($2.75 at a $2 run cap, $3.75 at $3). A run starts only
+while the recorded cost plus that worst case stays within `--cap` minus
+`--reserve`; an attempt whose `metrics.json` cannot be read, or whose
+`cost_usd` is null, is charged the worst case; the dry run's count of runs
+that fit uses it too. No experiment is restarted with other settings to get
+under a cap, and no run happens outside these limits without a new approval.
+
+Every results directory must be outside every git work tree (the driver and
+`validate` refuse otherwise): attempt directories hold transcripts. The
+commands use `$HOME/ab-results/`; use another directory if that one is inside
+a work tree. The arms go beside each results directory, in `<results>-arms/`.
+Run every command from the root of this checkout.
+
+**Pilots**, each in its own results directory with its experiment's kind,
+candidate, session model and run cap, one run per arm of the first fixture
+(`--runs 1 --max-runs 2`), and its limit above. Pilot runs never count
+toward an experiment.
+
+```sh
+bash tests/evals/run-ab.sh "$HOME/ab-results/pilot-R" --kind plan-review --candidate-dir tests/evals/candidates/scope-review --session-model claude-opus-5-5 --run-cap 2 --runs 1 --max-runs 2 --cap 5 --reserve 0
+bash tests/evals/run-ab.sh "$HOME/ab-results/pilot-P-opus" --kind planner --candidate-dir tests/evals/candidates/scope-plan --session-model claude-opus-5-5 --run-cap 2 --runs 1 --max-runs 2 --cap 5 --reserve 0
+bash tests/evals/run-ab.sh "$HOME/ab-results/pilot-P-fable" --kind planner --candidate-dir tests/evals/candidates/scope-plan --session-model claude-fable-5-2 --run-cap 3 --runs 1 --max-runs 2 --cap 6 --reserve 0
+python3 -I tests/evals/ab-compare.py "$HOME/ab-results/pilot-R"
+python3 -I tests/evals/ab-compare.py "$HOME/ab-results/pilot-P-opus"
+python3 -I tests/evals/ab-compare.py "$HOME/ab-results/pilot-P-fable"
+```
+
+Add `--dry-run` to a driver command first to see its settings and the runs
+it would start. On a pilot `ab-compare.py` prints the table and
+`VERDICT: INCOMPLETE (no verdict at 1 run(s) per cell)`. Read each pilot:
+both runs valid, the session model ids the intended ones (and for R the
+reviewer's ids `opus`), each run's cost. If the login refuses the Fable
+model, or a Fable planning session cannot finish within the $3 run cap,
+P-Fable does not run and the user is told.
+
+**Sizing**, from each pilot before its experiment's first run. With `m` the
+mean cost (session plus judge) of the pilot's readable attempts and `w` the
+worst case for one run, an experiment of `N` runs fits when
+`(N − 1) × 1.15 × m + w` is at most its cap: five runs per cell (`N` = 40)
+when that fits, else three (`N` = 24), else it does not run and the user is
+asked. `--size-from` computes this exactly, prints `runs per cell: 5`, `3`
+or `none`, and starts and writes nothing:
+
+```sh
+bash tests/evals/run-ab.sh --size-from "$HOME/ab-results/pilot-R" --kind plan-review --cap 55 --run-cap 2
+bash tests/evals/run-ab.sh --size-from "$HOME/ab-results/pilot-P-opus" --kind planner --cap 40 --run-cap 2
+bash tests/evals/run-ab.sh --size-from "$HOME/ab-results/pilot-P-fable" --kind planner --cap 70 --run-cap 3
+```
+
+**The experiments**, in this order, each in its own results directory. The
+commands below are for five runs per cell; where sizing printed
+`runs per cell: 3`, give `--runs 3` instead. The number of runs is then
+fixed at the first start, and the same command resumes an interrupted
+experiment.
+
+```sh
+bash tests/evals/run-ab.sh "$HOME/ab-results/R" --kind plan-review --candidate-dir tests/evals/candidates/scope-review --session-model claude-opus-5-5 --run-cap 2 --runs 5 --cap 55 --reserve 0
+bash tests/evals/run-ab.sh "$HOME/ab-results/P-opus" --kind planner --candidate-dir tests/evals/candidates/scope-plan --session-model claude-opus-5-5 --run-cap 2 --runs 5 --cap 40 --reserve 0
+bash tests/evals/run-ab.sh "$HOME/ab-results/P-fable" --kind planner --candidate-dir tests/evals/candidates/scope-plan --session-model claude-fable-5-2 --run-cap 3 --runs 5 --cap 70 --reserve 0
+python3 -I tests/evals/ab-compare.py "$HOME/ab-results/R"
+python3 -I tests/evals/ab-compare.py "$HOME/ab-results/P-opus"
+python3 -I tests/evals/ab-compare.py "$HOME/ab-results/P-fable"
+```
+
+**The keep rules**, fixed before any run, over each experiment's counted
+valid runs. The threshold is 5 at five runs per cell (15 runs per arm on the
+three non-control fixtures) and 3 at three (9 runs); at any other number of
+runs per cell `ab-compare.py` prints the table and no verdict, with the
+INCOMPLETE exit status.
+
+- `plan-review`: KEEP when (1, `catch`) the candidate arm catches in at
+  least the threshold more planted runs than the baseline arm, and (2,
+  `false-alarm`) it has no more false-alarm runs on the control than the
+  baseline arm; else `DROP (catch)` or `DROP (false-alarm)`, the first that
+  fails.
+- `planner`, each session model separately: KEEP when (1, `overbuild`) the
+  candidate arm over-builds in at least the threshold fewer temptation runs
+  than the baseline arm, and (2, `underbuild`) it has no more under-building
+  runs across all four fixtures than the baseline arm; else
+  `DROP (overbuild)` or `DROP (underbuild)`.
+
+When the baseline alone rules out rule 1 (it catches in 11 or more of 15,
+or 7 or more of 9; it over-builds in 4 or fewer of 15, or 2 or fewer of 9),
+the verdict reads `DROP (catch; no gap to close)` or
+`DROP (overbuild; no gap to close)`. The verdict is INCOMPLETE, as for the
+implementer kind, when a cell lacks its valid runs or a counted run has
+scorer errors, and also when a counted run's `orchestrator_models` is empty
+or holds an id that does not start with the recorded session model; for
+`plan-review`, when its `reviewer_models` is empty or holds an id without
+`opus`; when its judge model does not start with the pinned one, or its
+rubric or items hash differs from the experiment's pins; when its `items`
+are missing or lack an id the rule reads; and when a fixture's `items.json`
+in this checkout no longer has its pinned hash. Lines in `judge_errors`
+alone do not make a run defective. Beside the verdict, and never gating:
+per-fixture counts, decoy yeses on the planted fixtures, the judge's other
+counts, the severity given to the planted item, the plans' task and word
+counts, cost, turns and tokens per arm. Exit statuses are as for the
+implementer kind (KEEP 0, DROP 1, INCOMPLETE 3, a bad experiment file 2).
+
+**Before the write-up**, read the documents behind every judge answer on a
+planted, decoy, extra or required item in each fixture where the two arms'
+counts differ: each attempt directory holds the judged `document.md` beside
+its `metrics.json`. Report any answer you disagree with; the verdict stays
+the tool's.
+
+`bash tests/evals/test-ab.sh` runs all of this offline (no login):
+`abtests/test_abscope_e2e.py` drives a whole stubbed experiment of each kind
+through `run-ab.sh` with the real fixtures, candidates, scorer, judge module
+and comparison tool, stand-ins only for the session and the judge, and runs
+every command of this section in its dry-run or stand-in form.
 
 ## Offline checker tests
 

@@ -20,7 +20,7 @@ Before saying "done", "fixed", "passing", "working", or committing/PRing with th
 
 | Claim | Required evidence |
 |---|---|
-| "Tests pass" | Full suite run just now, or a run record for this exact tree with a clean working tree, its log and exit status read now; count read from the log |
+| "Tests pass" | Full suite run just now, or a run record for this exact tree with a clean working tree, its log and exit status read now; count read from the log. A slow-mode implementer's claim is its slow-mode ladder (`fablepowers:behavioral-testing`), not the full suite, which its dispatch forbids |
 | "Fixed the bug" | Reproduction case run just now, observed passing |
 | "Feature works" | Feature exercised end-to-end just now |
 | "Builds / typechecks / lints clean" | The command, run just now, output read |

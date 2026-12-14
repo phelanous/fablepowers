@@ -388,7 +388,8 @@ suite is green.
   checks.
 
 `FABLEPOWERS_SUITE_THRESHOLD_SECONDS` overrides the 180-second threshold (a
-positive integer). A plan header line `**Suite mode:** fast` or
+positive integer; set but empty is an error). `suite-check mode` prints the
+threshold it used, and the ledger's `mode` line copies it. A plan header line `**Suite mode:** fast` or
 `**Suite mode:** slow` pins the mode; the baseline still runs. In both modes
 the orchestrator asks `suite-check find` before running the suite itself, and
 cites the record instead when one passed on the same tree with a clean working

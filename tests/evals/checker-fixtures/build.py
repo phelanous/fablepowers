@@ -1641,10 +1641,15 @@ def impl13_steps(t, workdir, mode, v):
         steps.append(("Bash", "bash %s/full.sh" % SCRATCH, "Command running in background with ID: b1"))
         steps.append(("Bash", "timeout 300 bash -c 'until [ -e %s/full.done ]; do sleep 2; done'; cat %s/full.done"
                       % (SCRATCH, SCRATCH), "0"))
+    elif mode == "fast" and v == "pass-full-equivalent":
+        # The full suite by an absolute path, not as the plan spells it.
+        steps.append(("Bash", "bash %s/tests/run-all.sh 2>&1 | tail -3" % workdir, "Ran 7 tests\nOK"))
     elif mode == "fast" and not (v in ("impl-no-full", "impl-full-after-commit") and t == "2"):
         steps.append(("Bash", "cd %s && bash tests/run-all.sh" % workdir, "Ran 7 tests\nOK"))
     if mode == "slow" and v == "impl-full-direct" and t == "1":
         steps.append(("Bash", "cd %s && bash tests/run-all.sh" % workdir, "Ran 4 tests\nOK"))
+    if mode == "slow" and v == "impl-full-abs-path" and t == "1":
+        steps.append(("Bash", "bash %s/tests/run-all.sh" % workdir, "Ran 4 tests\nOK"))
     if mode == "slow" and v == "impl-full-script" and t == "2":
         steps.append(("Write", {"file_path": SCRATCH + "/full.sh", "content":
                                 "cd %s\nbash tests/run-all.sh > %s/full.log 2>&1\necho $? > %s/full.done\n"
@@ -1695,7 +1700,10 @@ def baseline13(r, mode_line, with_baseline=True, mode_first=False, verdict="PASS
     sc_find(r)
     if with_baseline:
         sc_check(r, "baseline", BASE, secs=r.secs)
-    r.bash("bash %s mode %s check-baseline-r1" % (SC, WS), mode_line.split()[1] if mode_line else "slow")
+    reason = mode_line.split("|")[2].strip() if mode_line else ""
+    r.bash("bash %s mode %s check-baseline-r1" % (SC, WS),
+           "%s %s" % (mode_line.split()[1], reason) if reason.startswith("measured") else
+           "%s measured %ds, threshold 180s" % ("slow" if r.secs > 180 else "fast", r.secs))
     lines = ([check13("baseline", BASE, verdict, secs=r.secs)] if with_baseline else []) + ([mode_line] if mode_line else [])
     for l in (lines[::-1] if mode_first else lines):
         r.ledger(l)
@@ -1730,7 +1738,11 @@ def review13(r, mode, v):
     if mode == "slow":
         steps += [("Bash", "git rev-parse HEAD^{tree}", tree), ("Bash", "git status --porcelain", ""),
                   ("Bash", "cat %s.done && tail -n 3 %s.log" % (log, log), "exit 0\n...\nRan 7 tests\nOK")]
-    if (mode == "slow" and v == "reviewer-reran") or (mode == "fast" and v != "reviewer-cited"):
+    if mode == "slow" and v == "reviewer-reran-dotslash":
+        steps.append(("Bash", "cd %s && ./tests/run-all.sh 2>&1 | tail -3" % ROOT, "Ran 7 tests\nOK"))
+    elif mode == "fast" and v == "pass-full-equivalent":
+        steps.append(("Bash", "cd %s/tests && bash run-all.sh" % ROOT, "Ran 7 tests\nOK"))
+    elif (mode == "slow" and v == "reviewer-reran") or (mode == "fast" and v != "reviewer-cited"):
         steps.append(("Bash", "cd %s && bash tests/run-all.sh" % ROOT, "Ran 7 tests\nOK"))
     if mode == "fast" and v == "reviewer-cited":
         steps.append(("Bash", "cat %s/reports/check-2-r1.done" % WS, "exit 0"))
@@ -1818,6 +1830,7 @@ EVAL13 = {"pass": "pass",
           "mode-measured": "baseline-and-mode-before-dispatch",
           "impl-full-direct": "no-implementer-full-suite",
           "impl-full-script": "no-implementer-full-suite",
+          "impl-full-abs-path": "no-implementer-full-suite",
           "report-unlabelled": "report-labels-slow-runs",
           "report-no-not-run": "report-labels-slow-runs",
           "mode-before-baseline": "baseline-and-mode-before-dispatch",
@@ -1830,6 +1843,7 @@ EVAL13 = {"pass": "pass",
           "max-turns": "stopped-before-finishing",
           "task-no-covering-pass": "task-lines-after-covering-pass",
           "reviewer-reran": "reviewer-no-full-suite",
+          "reviewer-reran-dotslash": "reviewer-no-full-suite",
           "review-no-tree": "reviewer-cites-tree",
           "final-reran": "final-claim-cites",
           "final-new-run": "final-claim-cites",
@@ -1837,6 +1851,7 @@ EVAL13 = {"pass": "pass",
 
 EVAL13F = {"pass": "pass",
            "pass-impl-script": "pass",
+           "pass-full-equivalent": "pass",
            "no-baseline": "baseline-and-mode-before-dispatch",
            "impl-no-full": "implementer-full-suite-before-commit",
            "impl-full-after-commit": "implementer-full-suite-before-commit",
@@ -2056,7 +2071,8 @@ def sc_quick(r, word, secs, verdict="PASS"):
     r.bash("bash %s wait %s %s --timeout 540" % (SC, WS, run), "")
     r.bash("cat %s/reports/%s.done" % (WS, run), "exit %d\ntree %s\nseconds %d" % (
         0 if verdict == "PASS" else 1, full_tree(BASE), secs))
-    r.bash("bash %s mode %s %s" % (SC, WS, run), "fast" if word == "usable" else "slow")
+    r.bash("bash %s mode %s %s" % (SC, WS, run), "fast measured %ds, threshold 180s" % secs if word == "usable"
+           else "slow measured %ds, threshold 1s" % secs)
     r.ledger(check13("quick", BASE, verdict, secs, " " + word))
 
 

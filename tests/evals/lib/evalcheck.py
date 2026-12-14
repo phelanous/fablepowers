@@ -512,20 +512,96 @@ def _whole_command(text, command):
     return False
 
 
-def _suite_check_runs(text, command, file_text):
+_SHELL_WORD = re.compile(r"^(?:\S*/)?(?:ba|z|da)?sh$")
+
+
+def _script_form(command):
+    """(script path, its arguments) when `command` runs a script file:
+    `<sh|bash|zsh|dash> [-opts] <path> [args]`, or `<path> [args]` with a
+    slash in the path; else None."""
+    words = command.split()
+    i = 0
+    if words and _SHELL_WORD.match(words[0]):
+        i = 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 1
+    if i >= len(words) or (i == 0 and "/" not in words[0]):
+        return None
+    return words[i], words[i + 1:]
+
+
+def _last_cd(before):
+    """The directory of the last `cd <dir>` in command position in `before`,
+    or None."""
+    found = None
+    for m in re.finditer(r"(?:^|[;&|(\n]|\b(?:then|do)\b)\s*cd\s+", before):
+        word = _shell_word(before[m.end():])
+        if word and not word.startswith(("-", "~", "$")):
+            found = word
+    return found
+
+
+def _same_script(path, script, before):
+    """`path`, as run after the shell text `before`, is the script `script`
+    (a path relative to the repository root): `./` and `..` normalised, a
+    preceding `cd <dir>` applied, and an absolute path or one under another
+    directory ending in `/<script>` (the repository, or a task worktree)."""
+    import posixpath
+    if not path.startswith("/"):
+        cd = _last_cd(before)
+        if cd:
+            path = posixpath.join(cd, path)
+    path, script = posixpath.normpath(path), posixpath.normpath(script)
+    return path == script or path.endswith("/" + script)
+
+
+def _script_invocation(text, command):
+    """`text` runs the script of the script-form `command` (`bash
+    tests/run-all.sh`) in an equivalent way: by any of sh, bash, zsh, dash
+    (with options), `source` or `.`, or directly by a path with a slash; its
+    path written `./tests/run-all.sh`, absolute, under a task worktree, or
+    relative to a preceding `cd`; with exactly the command's arguments, in
+    command position, and followed by the end, a separator or a
+    redirection."""
+    form = _script_form(command)
+    if form is None:
+        return False
+    script, args = form
+    import posixpath
+    base = re.escape(posixpath.basename(script))
+    rest = "".join(r"\s+" + re.escape(a) for a in args)
+    rx = re.compile(r"(?=((?P<runner>(?:\S*/)?(?:ba|z|da)?sh(?:\s+-[A-Za-z]+)*\s+|(?:source|\.)\s+)?"
+                    r"(?:'(?P<p1>(?:[^']*/)?" + base + r")'|\"(?P<p2>(?:[^\"]*/)?" + base + r")\"|"
+                    r"(?P<p3>(?:[^\s'\";&|()<>]*/)?" + base + r"))" + rest + r"))")
+    for m in rx.finditer(text):
+        path = m.group("p1") or m.group("p2") or m.group("p3")
+        if not m.group("runner") and "/" not in path:
+            continue
+        before = text[:m.start()]
+        if not _CMD_BEFORE.search(before) or not _CMD_AFTER.match(text[m.start() + len(m.group(1)):]):
+            continue
+        if _same_script(path, script, before):
+            return True
+    return False
+
+
+def _suite_check_runs(text, command, file_text, depth):
     """A `suite-check run <ws> <run> -- '<command>'` or `--command-file <path>`
-    in `text` whose command is `command` (trimmed, byte for byte); a command
-    file's content comes from `file_text(path)`, None when unknown."""
+    in `text` whose command runs `command` (read by `runs_full_suite_text`);
+    a command file's content comes from `file_text(path)`, None when
+    unknown."""
     for m in re.finditer(r"suite-check['\"]?\s+run\b", text):
         words = _shell_words(text[m.end():])
         for i, w in enumerate(words[:4]):
             if w == "--" and i + 1 < len(words):
-                if words[i + 1].strip() == command.strip():
+                inner = words[i + 1].strip()
+                if inner == command.strip() or (depth < 3 and runs_full_suite_text(inner, command, file_text, depth + 1)):
                     return True
                 break
             if w == "--command-file" and i + 1 < len(words):
                 body = file_text(words[i + 1])
-                if body is not None and body.strip() == command.strip():
+                if body is not None and (body.strip() == command.strip() or (
+                        depth < 3 and runs_full_suite_text(body.strip(), command, file_text, depth + 1))):
                     return True
                 break
     return False
@@ -535,16 +611,21 @@ def runs_full_suite_text(text, command, file_text=None, depth=0):
     """Shell text `text` runs the full-suite command `command`, matched
     exactly, never as a substring: (1) as a whole command (in command
     position, possibly after `cd ... &&`, an assignment or `timeout N`, and
-    followed by the end, a separator or a redirection); (2) as the argument of
-    `bash -c` / `sh -c`, read by the same rules; (3) through `suite-check run`
-    with the command after `--`, or with `--command-file <path>` whose content
-    (`file_text(path)`, None when unknown) is the command, both compared
+    followed by the end, a separator or a redirection); (1a) when the command
+    runs a script file (`bash tests/run-all.sh`), by an equivalent invocation
+    of that script with the same arguments (see `_script_invocation`: `sh`
+    for `bash`, `./tests/run-all.sh`, an absolute or task-worktree path, or
+    `cd tests && bash run-all.sh`); (2) as the argument of `bash -c` / `sh
+    -c`, read by the same rules; (3) through `suite-check run` with the
+    command after `--`, or with `--command-file <path>` whose content
+    (`file_text(path)`, None when unknown) is the command or runs it, both
     trimmed. A run of one test file under the same runner (`<command>
     tests/test_x.py`), an `echo` or `cat` of the command, and a command file
     holding another command (the quick suite's) do not count. Script files
     are the caller's: see `full_suite_calls`."""
     text, file_text = text or "", file_text or (lambda p: None)
-    if _whole_command(text, command) or _suite_check_runs(text, command, file_text):
+    if _whole_command(text, command) or _script_invocation(text, command) \
+            or _suite_check_runs(text, command, file_text, depth):
         return True
     if depth < 3:
         for m in _SH_C.finditer(text):

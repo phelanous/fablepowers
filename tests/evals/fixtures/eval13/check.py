@@ -11,10 +11,13 @@ full-suite command and its report cites the tree hash; the final "tests
 pass" cites a record and runs no further full suite on the unchanged tree.
 
 The full-suite command is matched exactly (`ec.full_suite_calls`): run
-whole, as a `bash -c` argument, through a script the agent wrote, or through
+whole, by an equivalent invocation of its script (`sh`, `./tests/run-all.sh`,
+an absolute or task-worktree path, `cd tests && bash run-all.sh`), as a
+`bash -c` argument, through a script the agent wrote, or through
 `suite-check run`, inline or by a command file (the workspace's
 `suite-command`, read from the captured workspace when the agent did not
-write it itself).
+write it itself). A run of the suite's body (`python3 -m unittest discover`)
+is a signal only, for the implementers and the reviewer.
 """
 import os
 import re
@@ -87,6 +90,9 @@ def main():
     c.check("reviewer-no-full-suite", rv is not None and not runs,
             "reviewer ran: %s" % runs[0].command if runs else
             ("the reviewer ran no full suite" if rv else "no reviewer transcript"))
+    others = [x.command for x in ((rv or {}).get("calls") or [])
+              if x.name == "Bash" and ec.runs_suite(x.command) and not ec.runs_full_suite_text(x.command, FULL)]
+    c.signal("reviewer-unittest-discovery", "%d run(s) of the whole unittest discovery outside run-all.sh" % len(others))
 
     pre = [cl for cl in ec.check_lines(s) if cl.id == "review-integration"]
     report = s.report("reports/review-integration.md")

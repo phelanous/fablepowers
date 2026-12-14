@@ -195,9 +195,65 @@ assert_eq "$(sed -n 1p "$REPORTS/$NAME.done")" "exit 137" "a command killed by a
 expect_error "run of a name never prepared is refused" run run "$WS" check-never-r1 -- 'true'
 expect_error "run of a finished run is refused" state run "$WS" check-killed-r1 -- 'true'
 expect_error "a malformed run name is refused" run run "$WS" 'baseline-r1' -- 'true'
+
+echo "A run started late"
 sc prepare "$WS" late
 backdate "$REPORTS/check-late-r1.log" 61
-expect_error "run of a dead reservation is refused" state run "$WS" check-late-r1 -- 'true'
+sc status "$WS" check-late-r1
+assert_eq "$SC_OUT" dead "a reservation not started within 60 seconds reads dead"
+sc run "$WS" check-late-r1 -- 'echo late'
+assert_eq "$SC_EXIT|$(sed -n 1p "$REPORTS/check-late-r1.done" 2>/dev/null)|$(cat "$REPORTS/check-late-r1.log")" "0|exit 0|late" \
+  "a run started more than 60 seconds after its prepare still runs while it is the id's newest"
+sc prepare "$WS" late
+assert_eq "$SC_EXIT|$SC_OUT" "0|check-late-r2" "and does not block the id"
+backdate "$REPORTS/check-late-r2.log" 61
+start_bg check-late-r2 'sleep 1'
+if until_state check-late-r2 running; then pass "a late-started run reads running"; else fail "a late-started run reads running (got $SC_OUT)"; fi
+expect_error "prepare is refused while the late-started run runs (no overlap)" busy prepare "$WS" late
+sc wait "$WS" check-late-r2 --timeout 20
+sc prepare "$WS" superseded
+backdate "$REPORTS/check-superseded-r1.log" 61
+sc prepare "$WS" superseded
+assert_eq "$SC_EXIT|$SC_OUT" "0|check-superseded-r2" "a dead reservation lets the id prepare r2"
+expect_error "a late run of r1 after r2 was prepared is refused as superseded" superseded run "$WS" check-superseded-r1 -- 'echo ran'
+case "$(cat "$REPORTS/check-superseded-r1.log")" in
+  "suite-check: superseded: "*"check-superseded-r2"*) pass "the superseded run's log says why nothing ran" ;;
+  *) fail "the superseded run's log says why nothing ran (got: $(cat "$REPORTS/check-superseded-r1.log"))" ;;
+esac
+sc status "$WS" check-superseded-r1
+assert_eq "$SC_OUT|$([ -e "$REPORTS/check-superseded-r1.done" ] && echo done || echo no-done)" "refused|no-done" \
+  "the superseded run reads refused and has no .done"
+sc status "$WS" check-superseded-r2
+assert_eq "$SC_OUT" starting "r2 is untouched"
+sc run "$WS" check-superseded-r2 -- 'true'
+sc prepare "$WS" superseded
+assert_eq "$SC_EXIT|$SC_OUT" "0|check-superseded-r3" "the id is not blocked"
+
+echo "A run that run refuses"
+printf 'true\ntrue\n' >"$TEST_ROOT/two-lines"
+sc prepare "$WS" refused
+expect_error "a two-line command file is refused" command run "$WS" check-refused-r1 --command-file "$TEST_ROOT/two-lines"
+sc status "$WS" check-refused-r1
+assert_eq "$SC_OUT" refused "the refused run reads refused, not starting or dead"
+sc wait "$WS" check-refused-r1 --timeout 5
+assert_eq "$SC_EXIT" 4 "wait on a refused run exits 4"
+case "$(cat "$REPORTS/check-refused-r1.log")" in
+  "suite-check: command: "*"newline"*) pass "the refused run's log holds the refusal" ;;
+  *) fail "the refused run's log holds the refusal (got: $(cat "$REPORTS/check-refused-r1.log"))" ;;
+esac
+assert_eq "$(cat "$REPORTS/check-refused-r1.refused")|$([ -e "$REPORTS/check-refused-r1.done" ] && echo done || echo no-done)|$([ -e "$REPORTS/check-refused-r1.pid" ] && echo pid || echo no-pid)" \
+  "$(cat "$REPORTS/check-refused-r1.log")|no-done|no-pid" ".refused holds the same line; no .done, no .pid"
+sc prepare "$WS" refused
+assert_eq "$SC_EXIT|$SC_OUT" "0|check-refused-r2" "a refused run does not block prepare"
+expect_error "a refused run is not run again" state run "$WS" check-refused-r1 -- 'true'
+expect_error "two arguments after -- are refused" usage run "$WS" check-refused-r2 -- 'true' 'x'
+sc status "$WS" check-refused-r2
+assert_eq "$SC_OUT" refused "a usage error on a reserved run is recorded too"
+sc prepare "$WS" refused
+sc run "$WS" check-refused-r3 -- 'true'
+expect_error "a refusal of a finished run" usage run "$WS" check-refused-r3 -- 'true' 'x'
+assert_eq "$([ -e "$REPORTS/check-refused-r3.refused" ] && echo refused || echo none)|$(sed -n 1p "$REPORTS/check-refused-r3.done")" "none|exit 0" \
+  "writes nothing to a run it could not claim"
 assert_eq "$(find "$WS" -mindepth 1 -maxdepth 1)" "$REPORTS" "nothing is written outside reports/"
 assert_eq "$(find "$REPORTS" -name '*.tmp-*' | wc -l | tr -d ' ')" 0 "no temporary files are left behind"
 
@@ -390,19 +446,22 @@ done_file check-m-r1 0 "$T" 3000 180 yes yes 'x'
 done_file check-m-r2 0 "$T" 3001 181 yes yes 'x'
 done_file check-m-r3 1 "$T" 3002 500 yes yes 'x'
 sc mode "$WS" check-m-r1
-assert_eq "$SC_EXIT|$SC_OUT" "0|fast" "180 seconds is fast (the threshold itself)"
+assert_eq "$SC_EXIT|$SC_OUT" "0|fast measured 180s, threshold 180s" "180 seconds is fast (the threshold itself), and mode prints the default threshold"
 sc mode "$WS" check-m-r2
-assert_eq "$SC_EXIT|$SC_OUT" "0|slow" "181 seconds is slow"
+assert_eq "$SC_EXIT|$SC_OUT" "0|slow measured 181s, threshold 180s" "181 seconds is slow"
 export FABLEPOWERS_SUITE_THRESHOLD_SECONDS=181
 sc mode "$WS" check-m-r2
-assert_eq "$SC_OUT" fast "the environment variable raises the threshold"
+assert_eq "$SC_OUT" "fast measured 181s, threshold 181s" "the environment variable raises the threshold, and mode prints it"
 FABLEPOWERS_SUITE_THRESHOLD_SECONDS=179
 sc mode "$WS" check-m-r1
-assert_eq "$SC_OUT" slow "the environment variable lowers the threshold"
+assert_eq "$SC_OUT" "slow measured 180s, threshold 179s" "the environment variable lowers the threshold"
 for bad in abc 1.5 0 -3 ''; do
   FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$bad"
   expect_error "threshold '$bad' is refused" threshold mode "$WS" check-m-r1
 done
+FABLEPOWERS_SUITE_THRESHOLD_SECONDS=''
+sc mode "$WS" check-m-r1
+assert_eq "$SC_EXIT|$SC_OUT" "2|" "set but empty, the variable is an error: no mode, no threshold printed"
 unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS
 expect_error "a failed record has no mode" record mode "$WS" check-m-r3
 expect_error "a missing record has no mode" record mode "$WS" check-m-r9

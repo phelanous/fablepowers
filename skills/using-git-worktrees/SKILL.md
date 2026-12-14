@@ -138,7 +138,7 @@ if [ -f go.mod ]; then go mod download; fi
 
 ## Step 3: Verify Clean Baseline
 
-**Skip this step when the worktree is for a plan that `fablepowers:subagent-execution` will run.** The plan's baseline check stands in for it (`fablepowers:subagent-execution`): it runs the full suite on the same tree before the first dispatch, so a slow suite is not run twice. In the report, say `Baseline: the plan's baseline check` in place of the test count.
+**Skip this step when the worktree is for a plan that `fablepowers:subagent-execution` will run and give a baseline check:** a 0.8.0 plan (its `plan-waves --format` prints `0.8.0`) whose ledger, if it has one, is not a legacy ledger (see that skill's On resume). The plan's baseline check stands in for this step: it runs the full suite on the same tree before the first dispatch, so a slow suite is not run twice. A plan from before 0.8.0, or one resumed from a legacy ledger, gets no baseline, so its worktree runs this step. In the report, say `Baseline: the plan's baseline check` in place of the test count.
 
 Otherwise, run tests to ensure workspace starts clean:
 
@@ -176,7 +176,7 @@ Ready to implement <feature-name>
 | Directory not ignored | Add to .gitignore + commit |
 | Permission error on create | Sandbox fallback, work in place |
 | Tests fail during baseline | Report failures + ask |
-| Worktree for a plan `fablepowers:subagent-execution` will run | Skip Step 3; the plan's baseline check stands in for it |
+| Worktree for a 0.8.0 plan `fablepowers:subagent-execution` will run, no legacy ledger | Skip Step 3; the plan's baseline check stands in for it |
 | No package.json/Cargo.toml | Skip dependency install |
 
 ## Common Rationalizations

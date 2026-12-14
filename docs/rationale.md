@@ -1353,9 +1353,9 @@ Escalation review of this change: done by the orchestrator, 0 must-fix. It ran t
 ## Decisions (2026-12-13): suite runs by measured time
 
 **Reported symptom.** The rule that the full suite is green for each commit
-is slow on projects whose suite is long. The user also tests at work on a
-laptop that is slower and gets carried around, so they cannot say what a
-project's suite time is: it depends on the machine.
+is slow on projects whose suite is long. The same project also runs on
+machines of different speed, so its suite time cannot be declared once: it
+depends on the machine.
 
 **The count before 0.9.0.** A plan paid about two full-suite runs per task:
 the implementer's before commit, and the orchestrator's check after the
@@ -1456,8 +1456,9 @@ files leaves its records uncitable; the final report says so.
 **What was verified.** `suite-check` has an offline suite
 (`tests/subagent-execution/test-suite-check.sh`), and the eval checkers have
 offline cases for every new assertion. The live evals `eval13` to `eval19`
-and the rerun of the existing ones are recorded in the CHANGELOG entry for
-0.9.0. Not verified automatically: the dead-run rule as the orchestrator
+and the rerun of the existing ones had not been run when these rules were
+written; their results go in the CHANGELOG entry for 0.9.0 once they are.
+Until then the slow-mode rules are verified offline only. Not verified automatically: the dead-run rule as the orchestrator
 applies it (only the helper's `dead` state is tested), a real suspend during
 a check, and the claim that the clock excludes suspended time on macOS. The
 offline suite shows only that a run paused with SIGSTOP and resumed
@@ -1468,8 +1469,8 @@ completes. Codex, OpenCode and Pi have no live run.
 1. **Mode per plan**, from the `mode` lines: how many plans measure slow, and
    whether a project flips between machines.
 2. **The orchestrator's full-suite runs per plan**: the `check` lines other
-   than `check quick` and `cited` ones, against the 20 above, and how many
-   lines are `cited`.
+   than `check quick`, `cited` ones and the `check <id>-fix<k>` lines (check
+   fixes, not runs), against the 20 above, and how many lines are `cited`.
 3. **Check FAILs per batch**, and batch sizes: how often a batch fails, and
    how often its one check fix needed more than one rerun. Frequent FAILs
    mean the named tests or the quick suite miss what the full suite catches.

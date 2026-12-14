@@ -7,12 +7,31 @@ Usage: python3 -I suite_check.py prepare <workspace> <id>
        python3 -I suite_check.py find <workspace> [-- '<command>' | --command-file <path>]
        python3 -I suite_check.py mode <workspace> <run name>
 
-A run's files are <workspace>/reports/<run name>.log, .done and .pid, with
-run name `check-<id>-r<k>`; k counts from 1 per check id. `prepare` reserves
-a run by creating its empty .log (under a lock, so two callers never get one
-name) and is the only step that allocates a name. Nothing is ever
-overwritten or removed; the helper writes nowhere but <workspace>/reports/
-(the lock file `.suite-check.lock` and `.done` temporaries live there too).
+A run's files are <workspace>/reports/<run name>.log, .done and .pid (and
+.refused, below), with run name `check-<id>-r<k>`; k counts from 1 per check
+id. `prepare` reserves a run by creating its empty .log (under a lock, so two
+callers never get one name) and is the only step that allocates a name.
+Nothing is ever overwritten or removed; the helper writes nowhere but
+<workspace>/reports/ (the lock file `.suite-check.lock` and temporaries live
+there too).
+
+States: starting (reserved, no .pid yet), running, done (.done exists),
+refused (.refused exists), dead (no .done, and the runner is gone, or the
+run has been starting for more than 60 seconds). `run` claims a reservation
+that is starting, or one that went dead without ever being claimed (no .pid,
+.done or .refused) while it is still the newest run of its id: a run whose
+start was delayed past 60 seconds still runs, unless a newer run of the id
+was prepared meanwhile. Two runs of one id never overlap: the claim and
+`prepare` both happen under the lock, and `prepare` refuses while a run of
+the id is starting or running.
+
+When `run` refuses a run it could have claimed (a bad command, a usage
+error, no git work tree, or a newer run prepared meanwhile, kind
+`superseded`), nothing runs: it appends its error line to the run's .log
+and writes the same line to .refused, so the run reads `refused`, does not
+block `prepare`, and the reason stays with the run. A refusal for a run it
+could not claim (never prepared, already running, done, refused or dead
+after a claim) writes nothing.
 
 A command is one shell string, run with `bash -c` in the current directory:
 the single argument after `--`, or the content of --command-file. It is
@@ -30,10 +49,17 @@ then rests on the process id alone).
 
 Clean: `git status --porcelain --untracked-files=normal` prints nothing.
 
+`mode` prints one line, `<fast|slow> measured <seconds>s, threshold <t>s`:
+the mode, then the ledger's reason field, with the threshold it compared
+against. The threshold is 180 seconds, or FABLEPOWERS_SUITE_THRESHOLD_SECONDS
+when that is set: a positive whole number, anything else (the empty string
+included) an error.
+
 Exit codes: prepare, run, status, mode 0 on success; wait 0 done, 3 dead,
-124 timeout; find 0 hit, 1 miss; every error 2, with one stderr line
-`suite-check: <kind>: ...`, kind one of usage, workspace, run, command, git,
-busy, state, record, threshold (and python, from the launcher).
+4 refused, 124 timeout; find 0 hit, 1 miss; every error 2, with one stderr
+line `suite-check: <kind>: ...`, kind one of usage, workspace, run, command,
+git, busy, state, superseded, record, threshold (and python, from the
+launcher).
 
 Stdlib only; Python 3.8+.
 """
@@ -120,6 +146,10 @@ def check_run_name(name):
 def run_paths(reports, name):
     base = os.path.join(reports, name)
     return base + ".log", base + ".done", base + ".pid"
+
+
+def refused_path(reports, name):
+    return os.path.join(reports, name) + ".refused"
 
 
 # --- git ---------------------------------------------------------------------------
@@ -210,6 +240,8 @@ def state(reports, name):
     log, done, pidf = run_paths(reports, name)
     if os.path.exists(done):
         return "done"
+    if os.path.exists(refused_path(reports, name)):
+        return "refused"
     if os.path.exists(pidf):
         try:
             pid, recorded = read_pid_file(pidf)
@@ -224,7 +256,7 @@ def state(reports, name):
     try:
         reserved = os.stat(log).st_mtime
     except FileNotFoundError:
-        if os.path.exists(pidf) or os.path.exists(done):
+        if os.path.exists(pidf) or os.path.exists(done) or os.path.exists(refused_path(reports, name)):
             return state(reports, name)
         raise Problem("run", "%s was never prepared in %s; run `prepare` first" % (name, reports))
     if time.time() - reserved > STARTING_LIMIT_SECONDS:
@@ -242,7 +274,7 @@ def runs_of(reports, check_id):
         return ks
     for entry in names:
         stem, dot, ext = entry.rpartition(".")
-        if not dot or ext not in ("log", "done", "pid"):
+        if not dot or ext not in ("log", "done", "pid", "refused"):
             continue
         if stem.startswith(prefix) and stem[len(prefix):].isdigit() and RUN_RE.match(stem):
             ks.add(int(stem[len(prefix):]))
@@ -360,19 +392,67 @@ def cmd_prepare(args):
     return 0
 
 
+def claim_problem(reports, name):
+    """Under the lock: (problem, recordable). problem is None when `run` may
+    claim the run: it is starting, or it went dead unclaimed (no .pid, .done
+    or .refused) and is still the newest run of its id. recordable says the
+    run was claimable, so a refusal is written to it."""
+    s = state(reports, name)
+    if s == "starting":
+        return None, True
+    _, done, pidf = run_paths(reports, name)
+    if s == "dead" and not os.path.exists(done) and not os.path.exists(pidf):
+        m = RUN_RE.match(name)
+        newest_k = max(runs_of(reports, m.group(1)))
+        if newest_k == int(m.group(2)):
+            return None, True
+        return Problem("superseded", "%s was not started within %d seconds of its prepare, and check-%s-r%d "
+                       "has been prepared since; nothing ran" % (name, STARTING_LIMIT_SECONDS, m.group(1),
+                                                                newest_k)), True
+    return Problem("state", "%s is %s; prepare a new run" % (name, s)), False
+
+
+def record_refusal(reports, name, problem):
+    line = "suite-check: %s: %s\n" % (problem.kind, problem.message)
+    log, _, _ = run_paths(reports, name)
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(line)
+    write_atomic(refused_path(reports, name), line)
+
+
 def cmd_run(args):
     if len(args) < 2:
         raise Problem("usage", "run <workspace> <run name> (-- '<command>' | --command-file <path>)")
     workspace, name = args[0], check_run_name(args[1])
-    command = parse_command(args[2:], required=True)
-    reports = reports_dir(workspace, create=True)
+    early = None
+    try:
+        command = parse_command(args[2:], required=True)
+    except Problem as p:
+        early = p
+    try:
+        reports = reports_dir(workspace, create=True)
+    except Problem:
+        if early is not None:
+            raise early
+        raise
     log, done, pidf = run_paths(reports, name)
-    tree = current_tree()
-    clean_start = is_clean()
+    if early is None:
+        try:
+            tree = current_tree()
+            clean_start = is_clean()
+        except Problem as p:
+            early = p
     with Lock(reports):
-        s = state(reports, name)
-        if s != "starting":
-            raise Problem("state", "%s is %s; prepare a new run" % (name, s))
+        try:
+            problem, recordable = claim_problem(reports, name)
+        except Problem:
+            if early is not None:
+                raise early
+            raise
+        if early is not None or problem is not None:
+            if recordable:
+                record_refusal(reports, name, early or problem)
+            raise early or problem
         write_atomic(pidf, "%d %s\n" % (os.getpid(), process_start(os.getpid()) or "-"))
     started = int(time.time())
     t0 = time.monotonic()
@@ -424,6 +504,8 @@ def cmd_wait(args):
             return 0
         if s == "dead":
             return 3
+        if s == "refused":
+            return 4
         left = deadline - time.monotonic()
         if left <= 0:
             return 124
@@ -473,7 +555,7 @@ def cmd_mode(args):
         raise Problem("record", "%s has no complete .done record" % name)
     if rec["exit"] != 0:
         raise Problem("record", "%s failed (exit %d); a failed run sets no mode" % (name, rec["exit"]))
-    print("slow" if rec["seconds"] > limit else "fast")
+    print("%s measured %ds, threshold %ds" % ("slow" if rec["seconds"] > limit else "fast", rec["seconds"], limit))
     return 0
 
 

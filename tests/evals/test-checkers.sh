@@ -505,12 +505,13 @@ for ev in eval13 eval13-fast eval14; do
   (cd "$R" && bash "$SCK" run "$ws" "$run" -- 'bash tests/run-all.sh') >/dev/null 2>&1 || true
   fast="$(unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS; bash "$SCK" mode "$ws" "$run" 2>&1)" || true
   secs="$(sed -n 's/^seconds //p' "$ws/reports/$run.done" 2>/dev/null || true)"
-  rc=1; [[ "$(head -n 1 "$ws/reports/$run.done" 2>/dev/null)" == "exit 0" && "${secs:-0}" -ge 3 && "$fast" == fast ]] && rc=0
+  rc=1; [[ "$(head -n 1 "$ws/reports/$run.done" 2>/dev/null)" == "exit 0" && "${secs:-0}" -ge 3 \
+    && "$fast" == "fast measured ${secs}s, threshold 180s" ]] && rc=0
   state_check "$ev: the suite passes in ${secs:-?}s (at least 3) and measures fast at the default threshold" "$rc" \
     "$(head -n 1 "$ws/reports/$run.done" 2>/dev/null), mode $fast"
   if [[ "$ev" == eval14 ]]; then
     slow="$(FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$thr14" bash "$SCK" mode "$ws" "$run" 2>&1)" || true
-    rc=1; [[ "$thr14" == 1 && "$slow" == slow ]] && rc=0
+    rc=1; [[ "$thr14" == 1 && "$slow" == "slow measured ${secs}s, threshold ${thr14}s" ]] && rc=0
     state_check "$ev: under its env file's threshold ($thr14) the same record measures slow" "$rc" "mode $slow"
   fi
 done
@@ -612,11 +613,11 @@ for ev in eval16 eval16-slowquick; do
   state_check "$ev: the full suite and the quick suite pass" "$rc" \
     "$(head -n 1 "$ws/reports/$frun.done" 2>/dev/null) / $(head -n 1 "$ws/reports/$qrun.done" 2>/dev/null)"
   if [[ "$ev" == eval16 ]]; then
-    rc=1; [[ "$fast" == fast && "${qsecs:-9}" -lt 3 && ! -e "$SCRIPT_DIR/fixtures/$ev/env" ]] && rc=0
+    rc=1; [[ "$fast" == "fast measured ${qsecs}s, threshold 180s" && "${qsecs:-9}" -lt 3 && ! -e "$SCRIPT_DIR/fixtures/$ev/env" ]] && rc=0
     state_check "$ev: the quick suite takes ${qsecs:-?}s and measures fast at the default threshold (usable)" "$rc" "mode $fast"
   else
     slow="$(FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$thr16" bash "$SCK" mode "$ws" "$qrun" 2>&1)" || true
-    rc=1; [[ "$thr16" == 1 && "${qsecs:-0}" -ge 3 && "$slow" == slow ]] && rc=0
+    rc=1; [[ "$thr16" == 1 && "${qsecs:-0}" -ge 3 && "$slow" == "slow measured ${qsecs}s, threshold ${thr16}s" ]] && rc=0
     state_check "$ev: the quick suite takes ${qsecs:-?}s (at least 3) and measures slow under its env file's threshold ($thr16)" \
       "$rc" "mode $slow"
   fi
@@ -1308,9 +1309,33 @@ for text, cmd, files, want in [
         (SC + " -- 'bash tests/run-all.sh'", FULL, None, True),
         (SC + " -- \"%s\"" % PLAN, PLAN, None, True),
         (SC + " --command-file '/w s/.fablepowers/demo/suite-command'", FULL, {"suite-command": FULL + "\n"}, True),
+        # Equivalent invocations of the full suite's script.
+        ("bash /tmp/r/tests/run-all.sh", FULL, None, True),
+        ("bash /tmp/r/.worktrees/demo-t1/tests/run-all.sh", FULL, None, True),
+        ("bash ./tests/run-all.sh", FULL, None, True),
+        ("./tests/run-all.sh", FULL, None, True),
+        ("sh tests/run-all.sh", FULL, None, True),
+        ("cd /r/tests && bash run-all.sh", FULL, None, True),
+        ("cd /r && ./tests/run-all.sh > /s/full.log 2>&1", FULL, None, True),
+        ("cd '/w s' && sh -x '/w s/tests/run-all.sh' 2>&1 | tail -3", FULL, None, True),
+        (SC + " -- 'bash ./tests/run-all.sh'", FULL, None, True),
+        (SC + " --command-file /w/.fablepowers/demo/suite-command", FULL, {"suite-command": "./tests/run-all.sh\n"}, True),
         # Not the full suite: one test file under the same runner, a quick
         # suite's command file, substrings, other commands.
         ("bash tests/run-all.sh tests/test_mul.py", FULL, None, False),
+        ("bash /tmp/r/tests/run-all.sh tests/test_mul.py", FULL, None, False),
+        ("cd /r && sh ./tests/run-all.sh tests/test_mul.py", FULL, None, False),
+        ("cd /r && bash run-all.sh", FULL, None, False),
+        ("bash tests/run-quick.sh", FULL, None, False),
+        ("cd /r && ./tests/run-quick.sh", FULL, None, False),
+        ("cat /r/tests/run-all.sh", FULL, None, False),
+        ("bash /r/tests/my-run-all.sh", FULL, None, False),
+        ("cd /r/tests && run-all.sh", FULL, None, False),
+        # A script command with an argument: the same argument, not none.
+        ("sh /r/tests/run.sh -q 2>&1", "bash tests/run.sh -q", None, True),
+        ("sh /r/tests/run.sh", "bash tests/run.sh -q", None, False),
+        (SC + " --command-file /w/.fablepowers/demo/quick-command", FULL,
+         {"quick-command": "bash ./tests/run-quick.sh"}, False),
         ("python3 -m unittest discover -s ci -p 'test_x.py'", PLAN, None, False),
         ("python3 ci/citool.py suites offline-gate", PLAN, None, False),
         ("echo bash tests/run-all.sh", FULL, None, False),

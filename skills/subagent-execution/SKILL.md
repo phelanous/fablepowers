@@ -88,7 +88,7 @@ A task's lines go in this order. First a `fix <n>-<k>` line as each fix round fr
 
 **On resume** — after compaction, in a new session, or whenever you're unsure what has run — read `progress.md`, `git log` of the plan branch and `git branch --list 'fp/<plan-key>/t*'` before dispatching anything.
 
-- A `mode` line fixes the mode; nothing is re-measured.
+- A `mode` line fixes the mode; nothing is re-measured. The quick-suite timing is not a re-measurement: when it is missing, it is still owed (see the table).
 - A plan from before 0.8.0 (see Wave dispatch) gets no `mode` line and no baseline; the next rule is for the others.
 - No `mode` line, and the ledger has any line past its header other than `check baseline` lines, or any `fp/<plan-key>/t*` branch exists: a **legacy ledger**, from a session that started under 0.8.x. The plan stays in fast mode with no baseline; write the `mode fast | <head7> | legacy ledger | —` line so the next resume does not re-derive it. A legacy ledger has no reuse (see Reuse). `check baseline` lines don't make a legacy ledger: they are this version's own first lines, and with no `mode` after them the baseline and mode are still owed (see Baseline).
 - A task with a `task` line is done: do not re-dispatch it.
@@ -100,6 +100,7 @@ A task's lines go in this order. First a `fix <n>-<k>` line as each fix round fr
 
 | Situation | Owed |
 |---|---|
+| `mode slow` line, the plan has a quick-suite candidate (see Mode), no `check quick` line | the quick-suite timing, before any dispatch. Without it implementers get no quick suite. |
 | Task branch with unmerged commits and no merge-fix commits, no `task` line | its checks (your spot-check, or the spec-check on the strict tier), then its merge. Not re-dispatched. A fix-round commit with no `fix <n>-<k>` line: read `reports/task-<n>-fix<k>.md` and add the line first; the checks then cover the fixed branch. |
 | Task branch merged, no `task` line | the check run, then the `task` line (the merge came after its checks). A PASS `check` line already covering it means only the `task` line is owed. |
 | Merged tasks with no covering `check` line | one check for all of them together: they are one batch, even when the one-merge limit (see Slow mode) would otherwise apply, because merges cannot be undone. |
@@ -122,11 +123,11 @@ A **check** is a full-suite run you make in the plan worktree through the `suite
 
 ### Running a check
 
-Before the first check, write the full suite's command, exactly as the plan states it, to `<workspace>/suite-command` with your file-writing tool. Every check passes `--command-file <workspace>/suite-command`, never the command inline after `--`, so no harness permission layer has to judge the project's command, and every record keys on the same string. Don't change the file once a record exists: a changed command never matches the records of the old one.
+Before the first check, write the full suite's command, exactly as the plan states it, to `<workspace>/suite-command` with your file-writing tool. It must be one line, since `run` refuses a command with a newline: when the plan states it on several lines, join them with ` && ` in the plan's order, and tell the user in one line. Every check passes `--command-file <workspace>/suite-command`, never the command inline after `--`, so no harness permission layer has to judge the project's command, and every record keys on the same string. Don't change the file once a record exists: a changed command never matches the records of the old one.
 
 A check id `<id>` is `baseline`, `quick`, a task id (a batch's first task), `review-<round>` or `final`. For each check:
 
-1. **Reserve a run name:** `bash "<this skill's base dir>/suite-check" prepare "<workspace>" <id>` prints `check-<id>-r<k>`. The run's files are `<workspace>/reports/<run name>.log`, `.done` and `.pid`. Runs never share files: a rerun gets a new `k`, and nothing is overwritten. When `prepare` refuses (exit 2), a run for that id is still starting or running, for example one started before a resume: don't start another, wait on that run (the highest-numbered `check-<id>-r<k>` with no `.done`).
+1. **Reserve a run name:** `bash "<this skill's base dir>/suite-check" prepare "<workspace>" <id>` prints `check-<id>-r<k>`. The run's files are `<workspace>/reports/<run name>.log`, `.done` and `.pid`. Runs never share files: a rerun gets a new `k`, and nothing is overwritten. When `prepare` refuses (exit 2), a run for that id is still starting or running, for example one started before a resume, or one whose start was delayed past 60 seconds and that read dead before it started: don't start another, wait on that run (the highest-numbered `check-<id>-r<k>` with no `.done`).
 2. **Start it** as a background command (on Claude Code, Bash with `run_in_background`), from the plan worktree:
 
    ```bash
@@ -134,12 +135,14 @@ A check id `<id>` is `baseline`, `quick`, a task id (a batch's first task), `rev
    ```
 
    It runs the command in the plan worktree with output to the `.log`, and writes the `.done` when the command ends, whatever its exit status.
-3. **Wait** in separate bounded calls, each under the harness's tool timeout: `bash "<this skill's base dir>/suite-check" wait "<workspace>" <run name> --timeout 540`. Exit 0: the `.done` is there. Exit 124: not yet; wait again, or take the harness's completion notification for the background command and then read the `.done`. Exit 3: the run is dead (below). Never wait with `pgrep -f <pattern>`, and never with a sleep loop that has no completion condition. The overall wait is capped at the plan's stated suite budget, or 30 minutes when it states none. At the cap, report the hang to the user with the log's tail, and stop waiting.
+3. **Wait** in separate bounded calls, each under the harness's tool timeout: `bash "<this skill's base dir>/suite-check" wait "<workspace>" <run name> --timeout 540`. Exit 0: the `.done` is there. Exit 124: not yet; wait again, or take the harness's completion notification for the background command and then read the `.done`. Exit 3: the run is dead (below). Exit 4: `run` refused it and nothing ran (below). Never wait with `pgrep -f <pattern>`, and never with a sleep loop that has no completion condition. The overall wait is capped at the plan's stated suite budget, or 30 minutes when it states none. At the cap, report the hang to the user with the log's tail, and stop waiting.
 4. **Read the `.done`:** the check is PASS when its first line reads `exit 0`, and FAIL otherwise. Its `tree` and `seconds` fill the ledger line.
 
-`bash "<this skill's base dir>/suite-check" status "<workspace>" <run name>` prints `starting`, `running`, `done` or `dead` when you need the state without waiting.
+`bash "<this skill's base dir>/suite-check" status "<workspace>" <run name>` prints `starting`, `running`, `done`, `refused` or `dead` when you need the state without waiting.
 
-**A dead run** — `wait` exits 3, or `status` prints `dead`: no `.done`, and the run's process is gone or it never got past `starting` in 60 seconds — is rerun once under a new run name from `prepare`, and you tell the user it died and was rerun. A second dead run of the same check goes to the user, with both run names and their logs' tails; don't start a third.
+**A refused run** — `wait` exits 4, or `status` prints `refused`: `run` refused it (a command with a newline, an unreadable command file, no git work tree, a newer run of the id prepared meanwhile) and nothing ran. The reason is the last line of its `.log`. It is not a dead run and does not block `prepare`: fix the cause, then prepare a new run; when the cause is not yours to fix, take the log's line to the user.
+
+**A dead run** — `wait` exits 3, or `status` prints `dead`: no `.done`, and the run's process is gone or it never got past `starting` in 60 seconds (an empty `.log` with no `.pid` means it never started, for example while its background command waited on a permission prompt) — is rerun once under a new run name from `prepare`, and you tell the user it died and was rerun. When that `prepare` refuses as busy, the dead run started late after all: wait on it as step 1 says, and don't count it as dead. A run that never started and is then started late runs as long as no newer run of its id was prepared; once one was, `run` refuses the late one (`refused`), so two runs of one id never overlap. A second dead run of the same check goes to the user, with both run names and their logs' tails; don't start a third.
 
 ### Reuse
 
@@ -162,9 +165,9 @@ Before the first dispatch of a 0.8.0 plan with no `mode` line in its ledger that
 
 A plan runs in **fast mode** or **slow mode**, one mode per plan per machine. The workspace under `.fablepowers/` is local, so another machine has no ledger and measures its own baseline.
 
-- **Measured:** `bash "<this skill's base dir>/suite-check" mode "<workspace>" <baseline run name>` prints `slow` when the record's seconds exceed the threshold, else `fast`. **The threshold is 180 seconds.** The environment variable `FABLEPOWERS_SUITE_THRESHOLD_SECONDS` overrides it with a positive integer; anything else is an error. The comparison is `seconds > threshold`. Write `mode fast|slow | <head7> | measured <seconds>s, threshold <t>s | —`, where `<t>` is the threshold in force (`${FABLEPOWERS_SUITE_THRESHOLD_SECONDS:-180}`). Exit 2 (a bad threshold value, a missing or failed record) goes to the user, with no `mode` line.
+- **Measured:** `bash "<this skill's base dir>/suite-check" mode "<workspace>" <baseline run name>` prints one line, `slow measured <seconds>s, threshold <t>s` when the record's seconds exceed the threshold, else the same with `fast`. **The threshold is 180 seconds.** The environment variable `FABLEPOWERS_SUITE_THRESHOLD_SECONDS` overrides it with a positive integer; anything else, the empty string included, is an error. The comparison is `seconds > threshold`. Write `mode <first word> | <head7> | <the rest of the line> | —`, copied from `mode`'s output: the helper is the only source of the threshold, so never read the variable yourself. Exit 2 (a bad threshold value, a missing or failed record) goes to the user, with no `mode` line.
 - **Plan header:** a header line `**Suite mode:** fast` or `**Suite mode:** slow` pins the mode; write `mode fast|slow | <head7> | plan header | —`. The baseline still runs, to prove the suite green and seed the first record.
-- **Quick-suite timing:** in slow mode, when the plan has a quick-suite candidate — its `quick suite — <command>` line in Parallel safety, else its `pre-commit suite` line, else none — time it once, after the `mode` line, as a check with id `quick`. Write the candidate's command to `<workspace>/quick-command` and pass that file to `run` in place of `suite-command`. It is **usable** when it passes and `mode` on its record prints `fast`: write `check quick | <head7> | PASS | tree <tree12> <seconds>s usable`, else `… too slow`. A FAIL makes it unusable too: write its line with FAIL and no verdict word, and tell the user in one line. Implementers never run an unusable quick suite, and the final report says so. The timing is taken alone in the plan worktree, so under parallel load it is optimistic; that is accepted and watched.
+- **Quick-suite timing:** in slow mode, when the plan has a quick-suite candidate — its `quick suite — <command>` line in Parallel safety, else its `pre-commit suite` line, else none — time it once, after the `mode` line, as a check with id `quick`. Write the candidate's command to `<workspace>/quick-command` and pass that file to `run` in place of `suite-command`. It is **usable** when it passes and `mode` on its record prints `fast` as its first word: write `check quick | <head7> | PASS | tree <tree12> <seconds>s usable`, else `… too slow`. A FAIL makes it unusable too: write its line with FAIL and no verdict word, and tell the user in one line. Implementers never run an unusable quick suite, and the final report says so. The timing is taken alone in the plan worktree, so under parallel load it is optimistic; that is accepted and watched.
 
 ### Fast mode
 
@@ -204,7 +207,7 @@ A named test that needs a `serialize` run resource runs only while its implement
 **The final report.** When the plan ran in slow mode, your closing summary to the user states:
 
 - the baseline time, the mode and the threshold;
-- the number of your full-suite runs and their total time: the `check` lines other than `check quick` and `cited` ones, with each line's seconds;
+- the number of your full-suite runs and their total time: the `check` lines other than `check quick`, `cited` ones and the `check <id>-fix<k>` lines (those record check fixes, not runs), with each line's seconds;
 - the number of FAIL checks;
 - when implementers had neither a usable quick suite nor an affected command, that fact and the likely fixes: a parallel runner, a unit/e2e split the plan can name as a quick suite, or an affected-tests tool;
 - when the plan named no existing tests (no `**Existing tests:**` lines), that fact;

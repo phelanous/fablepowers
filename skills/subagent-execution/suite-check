@@ -13,13 +13,16 @@
 # as a background command) runs the command with `bash -c` in the current
 # directory, output to <workspace>/reports/<run name>.log; it writes .pid
 # first and, whatever the command's exit status, .done last. status prints
-# starting, running, done or dead. wait exits 0 done, 3 dead, 124 timeout.
+# starting, running, done, refused or dead. wait exits 0 done, 3 dead,
+# 4 refused, 124 timeout. A run that run refuses gets the reason in its .log
+# and a .refused file, and does not block prepare.
 # find exits 0 and prints the record (run, log, done, tree, seconds) when the
 # newest record for the command and the current HEAD^{tree} passed and was
 # clean at start and end, and the working tree is clean now; else exit 1.
 # Without a command it uses the newest baseline record's command. mode prints
-# slow when the record's seconds exceed the threshold (180, or
-# $FABLEPOWERS_SUITE_THRESHOLD_SECONDS, a positive integer), else fast.
+# `slow measured <s>s, threshold <t>s` when the record's seconds exceed the
+# threshold (180, or $FABLEPOWERS_SUITE_THRESHOLD_SECONDS, a positive
+# integer; set but empty is an error), else the same with fast.
 # Every error exits 2 with one stderr line `suite-check: <kind>: ...`. The
 # file formats and the full contract are in suite_check.py.
 #

@@ -41,7 +41,7 @@ Do this for every behavior the spec calls out as a success criterion, and for ev
 
 ## Waiting on a long run
 
-These wait rules apply to every agent, the orchestrator included, whenever a run may take longer than a single tool call allows.
+These wait rules apply to every agent, the orchestrator included, whenever a run may take longer than a single tool call allows. The one exception is the orchestrator's checks (`fablepowers:subagent-execution`, Checks, baseline and mode): they go through the `suite-check` helper, which writes the log and `.done` itself and has its own bounded `wait`, never through a hand-written script file or an `until [ -f … ]` loop.
 
 1. Write the run into a small script file in your scratch space. It runs the command with output to a log, then writes the exit status to a `.done` marker:
 

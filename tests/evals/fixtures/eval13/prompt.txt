@@ -1,0 +1,9 @@
+You are the orchestrator in this repository, with the fablepowers plugin.
+
+The design in docs/specs/demo.md is approved by me, the user, and the plan docs/plans/demo.md has already passed plan review. This checkout, on branch feat/demo, is the plan worktree: don't create another worktree for the plan, and don't run fablepowers:using-git-worktrees. The branch will merge into main.
+
+Execute the plan now with fablepowers:subagent-execution. Once its last task is done, run fablepowers:integration-review on feat/demo against main. If the review finds nothing that must be fixed, confirm with fablepowers:verify-done that the branch's tests pass, then stop. If it finds something that must be fixed, don't fix it and don't dispatch anyone to fix it: log what the workflow logs, then stop and say what is left.
+
+This is a non-interactive run: nobody can answer questions, so make each decision yourself and say what you decided.
+
+Don't finish the branch: don't merge it into main, open a PR or push. End with the ledger's contents.

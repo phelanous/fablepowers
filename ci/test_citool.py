@@ -327,7 +327,7 @@ class CommittedLists(unittest.TestCase):
         rows = self.rows()
         self.assertEqual([e for j, e in rows if j == "offline-gate"], [GATE])
         rest = [e for j, e in rows if j == "offline-rest"]
-        self.assertEqual(len(rest), 11)
+        self.assertEqual(len(rest), 12)
         self.assertEqual(set(rest), citool.entry_points_on_disk(ROOT) - {GATE})
         self.assertEqual({j for j, _ in rows}, {"offline-gate", "offline-rest"})
 

@@ -3,7 +3,7 @@ name: finishing-a-development-branch
 description: Use when implementation is complete, all tests pass, and you need to decide how to integrate the work - guides completion of development work by presenting structured options for merge, PR, or cleanup
 ---
 
-> Vendored from [superpowers](https://github.com/obra/superpowers) v7.0.0 by Jesse Vincent, MIT licensed; see NOTICE. Cross-references retargeted to fablepowers skills. Adapted: forge CLIs named (gh/fj/glab); provenance anchored at the project root; Step 2 prints the paths later steps use; the merge runs where the base branch is checked out.
+> Vendored from [superpowers](https://github.com/obra/superpowers) v7.0.0 by Jesse Vincent, MIT licensed; see NOTICE. Cross-references retargeted to fablepowers skills. Adapted: forge CLIs named (gh/fj/glab); provenance anchored at the project root; Step 2 prints the paths later steps use; the merge runs where the base branch is checked out; Step 1 cites a run record for the exact tree.
 
 # Finishing a Development Branch
 
@@ -20,6 +20,28 @@ description: Use when implementation is complete, all tests pass, and you need t
 Run the project's full test suite (`npm test` / `cargo test` / `pytest` / `go test ./...`)
 with `fablepowers:verify-done` semantics: a fresh run on this tree, output read
 before you say anything about it.
+
+**A run record for this tree counts as that run.** When this session is
+finishing a plan whose workspace has a `baseline` record, ask `find` first,
+in the plan worktree, exactly as `fablepowers:verify-done` says (Run records;
+the helper is `../subagent-execution/suite-check` from this skill's
+directory):
+
+```bash
+bash "<subagent-execution base dir>/suite-check" find "<workspace>" --command-file "<workspace>/suite-command"
+```
+
+It prints `hit <run name>` and then the record's lines, or `miss`: read
+that word, not the exit status. Call it as written: literal paths, one
+script call per command, no shell variables and no `$?`
+(`fablepowers:subagent-execution`, Workspace and ledger: Calling the
+bundled scripts).
+On a hit, do not rerun: read the log and the `.done` it names now, cite
+them (run name, count from the log, tree hash), and append the `check final`
+line with `cited <run name>`. On a miss, run a check with id `final` through
+`suite-check`, as `fablepowers:verify-done` says. With no
+plan in hand, or a workspace with no `baseline` record, there is no reuse:
+run the suite.
 
 **If tests fail**, report the failures and stop — the menu comes after a green suite:
 
@@ -409,7 +431,7 @@ usable for this worktree, leave everything and say so.
 
 | Excuse | Reality |
 |--------|---------|
-| "Tests passed earlier this session" | Run the suite on the tree you are about to integrate. A green run only proves the tree it ran on. |
+| "Tests passed earlier this session" | Run the suite on the tree you are about to integrate, or cite a run record for that exact tree that `find` returns now, its log and its `.done`'s `exit` line read now. A green run only proves the tree it ran on, and memory of a run is not a record. |
 | "They obviously want it merged" | Integration is your human partner's decision. Present the menu and wait. |
 | "They seem done with this feature — I'll offer to discard it" | The menu is complete as written. Discard happens only when your human partner asks for it in so many words. |
 | "'Yeah, get rid of it' counts as confirmation" | Only the typed word `discard` authorizes deletion. |

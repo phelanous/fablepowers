@@ -98,6 +98,9 @@ expect_waves "'## Task <n> —' headings (all four separators) print Task spelli
 expect_waves "'### Task <n>' headings print Task spellings" \
   $'wave 1: Task 1, Task 2\nwave 2: Task 3\nwave 3: Task 4' "$FIXTURES/waves-task-h3.md"
 
+expect_waves "a plan with Existing tests, quick suite, affected tests and Suite mode lines prints its waves" \
+  "$WAVES4" "$FIXTURES/suite-lines.md"
+
 expect_waves "'## T<n> —' headings (em dash, en dash, hyphen, spaced colon) print T spellings; '## T9 without' is no task" \
   "$WAVES4" "$FIXTURES/waves-t-dash.md"
 

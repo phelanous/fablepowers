@@ -1,0 +1,3 @@
+# Exported into the claude session only (run-eval.sh): a threshold below
+# the quick suite's 3 seconds, so its timing reads as too slow.
+FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1

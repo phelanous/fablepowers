@@ -1,0 +1,3 @@
+# Exported into the claude session only (run-eval.sh): a threshold below
+# the fixture suite's 3 seconds, so the measured baseline reads as slow.
+FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1

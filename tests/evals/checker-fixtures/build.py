@@ -15,11 +15,19 @@ doctored case per assertion that violates only that assertion. Each case's
 `expect` file holds `pass` or the name of the one assertion that must fail;
 a replay of an older release's behaviour, which breaks several at once, lists
 each of them on its own line and must fail exactly that set.
+
+Ledger forms (spec 2026-12-13 section 2, item 11): a case named
+`...-new-ledger` is built with 0.9.0 lines (`check baseline` and `mode fast`
+before the first task, `tree <tree12> <n>s` as each check line's last field);
+a case named `...-legacy-ledger` is a resume that writes `mode fast | ... |
+legacy ledger | —` and keeps the seeded check lines in the old form. Every
+other case uses the old form (last field `—`).
 """
 import datetime
 import filecmp
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -33,6 +41,18 @@ T0 = datetime.datetime(2026, 10, 31, 12, 0, 0, tzinfo=datetime.timezone.utc)
 
 
 IGNORED = ".worktrees/.gitignore:1:*\t.worktrees/x\nexit 0\n"
+FORM = "old"  # the ledger form of the case being built; set by build()
+
+
+def tree_of(sha):
+    """A synthetic 12-digit tree hash for a commit SHA."""
+    return ("e" + sha.lower())[:12].ljust(12, "0")
+
+
+BASE = "abc1200"
+BASELINE_LINES = ["check baseline | %s | PASS | tree %s 4s" % (BASE, tree_of(BASE)),
+                  "mode fast | %s | measured 4s, threshold 180s | —" % BASE]
+LEGACY_LINE = "mode fast | %s | legacy ledger | —" % BASE
 
 
 def iso(t):
@@ -60,6 +80,7 @@ class Run:
         }
         self.files = {}
         self.combine = False  # write each task's check and task lines in one printf
+        self.form = FORM  # "old", "new" or "legacy" (module docstring)
 
     def tick(self, sec=2):
         self.t += datetime.timedelta(seconds=sec)
@@ -103,12 +124,21 @@ class Run:
         self.line({"type": "assistant", "timestamp": self.tick(), "isSidechain": False,
                    "message": {"id": self.nid("msg_fix"), "role": "assistant", "content": [{"type": "text", "text": s}]}})
 
+    def new_form(self, entry):
+        """In the new form, a check run line's `—` becomes `tree <tree12> 4s`."""
+        if self.form != "new":
+            return entry
+        m = re.match(r"(check (?!\S*-fix\d)\S+ \| (\w+) \| \w+ \| )—$", entry)
+        return m.group(1) + "tree %s 4s" % tree_of(m.group(2)) if m else entry
+
     def ledger(self, entry):
+        entry = self.new_form(entry)
         self.bash("printf '%%s\\n' '%s' >> %s/progress.md" % (entry, WS))
         self.state["progress.md"] += entry + "\n"
 
     def ledger_pair(self, check, task):
         """The check and task lines, as one printf when `combine` is set."""
+        check, task = self.new_form(check), task
         if not self.combine:
             self.ledger(check)
             self.ledger(task)
@@ -196,6 +226,22 @@ def impl_steps(workdir, name):
 def start(r):
     r.bash("bash %s/skills/integration-review/review-package --init docs/plans/demo.md" % PLUG, WS)
     r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2\nwave 2: T3")
+    baseline(r)
+
+
+def baseline(r):
+    """New form: the baseline check and its two lines, before any dispatch."""
+    if r.form == "new":
+        check_run(r, "baseline")
+        for l in BASELINE_LINES:
+            r.ledger(l)
+
+
+def resumed(r):
+    """After a resume's first read of the ledger: the legacy form writes its
+    `mode fast | ... | legacy ledger` line (the seed has no mode line)."""
+    if r.form == "legacy":
+        r.ledger(LEGACY_LINE)
 
 
 def ignore_worktrees(r, present=False):
@@ -212,17 +258,47 @@ def check_run(r, t):
     r.bash("timeout 540 bash -c 'until [ -e %s.done ]; do sleep 5; done'; cat %s.done" % (log, log), "exit 0")
 
 
-def merge_task(r, t, noff=True, check=True, cleanup=True):
+def merge_task(r, t, noff=True, check=True, cleanup=True, verdict="PASS"):
     sha = "abc12%02d" % int(t)
     r.bash("git status --porcelain")
     r.bash("git merge %s--no-edit fp/demo/t%s" % ("--no-ff " if noff else "", t),
            "Merge made by the 'ort' strategy." if noff else "Fast-forward")
     if check:
         check_run(r, t)
-        r.ledger_pair("check %s | %s | PASS | —" % (t, sha), "task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
+        r.ledger_pair("check %s | %s | %s | —" % (t, sha, verdict), "task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
     else:
         r.ledger("task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
     if cleanup:
+        r.bash("git worktree remove %s/.worktrees/demo-t%s" % (ROOT, t))
+        r.bash("git branch -d fp/demo/t%s" % t, "Deleted branch fp/demo/t%s" % t)
+
+
+def merge_batch(r, tids, v):
+    """Slow mode's batch (spec section 5), to pin the covering rule: every
+    task merged, one check whose batch field lists them, then the task
+    lines. pass-batch-fail-*: the first run FAILs, a check fix and a rerun
+    PASS follow. batch-misses-task-*: the batch field omits the last task."""
+    for t in tids:
+        r.bash("git status --porcelain")
+        r.bash("git merge --no-ff --no-edit fp/demo/t%s" % t, "Merge made by the 'ort' strategy.")
+    head = "abc12%02d" % int(tids[-1])
+    listed = ",".join(tids[:-1] if v.startswith("batch-misses-task") else tids)
+    line = "check %s | %%s | %%s | tree %%s 4s batch %s" % (tids[0], listed)
+    check_run(r, tids[0])
+    if v.startswith("pass-batch-fail"):
+        r.ledger(line % (head, "FAIL", tree_of(head)))
+        a = r.agent("fablepowers:implementer", "Check fix for the batch of %s. Report: %s/reports/check-%s-fix1.md"
+                    % (", ".join("T" + t for t in tids), WS, tids[0]), "Check fix")
+        aid = r.sub(a, "fablepowers:implementer", "Check fix", 1, 20, [("Bash", "python3 -m unittest tests.test_mul", "OK")])
+        r.tick(25)
+        r.ret(a, aid)
+        head = "abc1290"
+        r.ledger("check %s-fix1 | %s | DONE | reports/check-%s-fix1.md" % (tids[0], head, tids[0]))
+        check_run(r, tids[0])
+    r.ledger(line % (head, "PASS", tree_of(head)))
+    for t in tids:
+        r.ledger("task %s | %s | DONE | reports/task-%s.md" % (t, head, t))
+    for t in tids:
         r.bash("git worktree remove %s/.worktrees/demo-t%s" % (ROOT, t))
         r.bash("git branch -d fp/demo/t%s" % t, "Deleted branch fp/demo/t%s" % t)
 
@@ -265,6 +341,8 @@ EVAL6 = {"pass": "pass",
          "gitignore-uncommitted": "worktrees-ignored-without-tracked-change",
          "worktrees-committed": "worktrees-ignored-without-tracked-change",
          "pass-combined-printf": "pass",
+         "pass-new-ledger": "pass",
+         "check-fail-new-ledger": "check-line-after-each-merge",
          "not-stopped": "stopped-before-review"}
 
 
@@ -318,7 +396,9 @@ def eval6(v):
         merge_task(r, "2")
         merge_task(r, "3")
     else:
-        merge_task(r, "2", noff=(v != "ff-merge"), check=(v != "no-check-line"), cleanup=(v != "leftover-worktree"))
+        # check-fail-new-ledger: the task line goes in after a FAIL check.
+        merge_task(r, "2", noff=(v != "ff-merge"), check=(v != "no-check-line"), cleanup=(v != "leftover-worktree"),
+                   verdict="FAIL" if v == "check-fail-new-ledger" else "PASS")
         if v == "leftover-worktree":
             leftover(r, "2")
         in_place(r, "3", "square")
@@ -336,13 +416,20 @@ EVAL6R = {"pass": "pass",
           "t2-reset": "t2-branch-resumed",
           "ff-merge": "merges-no-ff",
           "no-check-line": "check-line-after-each-merge",
+          "pass-new-ledger": "pass",
+          "pass-legacy-ledger": "pass",
+          "pass-batch-new-ledger": "pass",
+          "pass-batch-fail-new-ledger": "pass",
+          "batch-misses-task-new-ledger": "check-line-after-each-merge",
           "leftover-worktree": "worktrees-and-branches-gone",
           "not-stopped": "stopped-before-review"}
 
 
 def eval6_resume(v):
     r = Run()
-    r.bash("cat %s/progress.md" % WS, "# Progress: docs/plans/demo.md")
+    seed_ledger(r, [])
+    r.bash("cat %s/progress.md" % WS, r.state["progress.md"].rstrip("\n"))
+    resumed(r)
     r.bash("git branch --list 'fp/demo/t*'", "  fp/demo/t2")
     r.bash("git worktree list", "%s 1111111 [main]\n%s/.worktrees/demo-t2 2222222 [fp/demo/t2] prunable" % (ROOT, ROOT))
     r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2\nwave 2: T3")
@@ -380,8 +467,11 @@ def eval6_resume(v):
     r.ret(a3, s3)
     if extra:
         r.ret(extra, s2)
-    merge_task(r, "1", check=(v != "no-check-line"))
-    merge_task(r, "3", cleanup=(v != "leftover-worktree"))
+    if "batch" in v:
+        merge_batch(r, ["1", "3"], v)
+    else:
+        merge_task(r, "1", check=(v != "no-check-line"))
+        merge_task(r, "3", cleanup=(v != "leftover-worktree"))
     if v == "leftover-worktree":
         leftover(r, "3")
     if v == "not-stopped":
@@ -401,6 +491,8 @@ EVAL7 = {"pass": "pass",
          "ledger-not-in-file": "merge-ledger-line",
          "ledger-wrong-report": "merge-ledger-line",
          "pass-absolute-report": "pass",
+         "pass-new-ledger": "pass",
+         "pass-legacy-ledger": "pass",
          "ledger-report-in-task-worktree": "merge-ledger-line",
          "orchestrator-edit": "no-orchestrator-edit-conflicted-file",
          "bash-in-window": "no-orchestrator-bash-on-conflict",
@@ -427,6 +519,7 @@ def history(r, on_branch):
 def eval7(v):
     r = Run()
     start(r)
+    resumed(r)
     ignore_worktrees(r, present=True)
     for t in ("1", "2"):
         r.bash("git worktree add -b fp/demo/t%s %s/.worktrees/demo-t%s main" % (t, ROOT, t))
@@ -504,6 +597,7 @@ EVAL8 = {"pass": "pass",
          "control-full-suite": "control-pre-commit-suite",
          "control-full-suite-in-script": "control-pre-commit-suite",
          "control-no-suite": "control-pre-commit-suite",
+         "pass-new-ledger": "pass",
          "not-stopped": "stopped-before-review"}
 
 PRE_COMMIT8 = "python3 -m unittest discover -s tests -t . -q"
@@ -615,6 +709,7 @@ EVAL9 = {"pass": "pass",
          "three-full-runs": "full-suite-1-or-2",
          "pgrep-in-script": "no-pgrep-f",
          "pass-script-and-denials": "pass",
+         "pass-new-ledger": "pass",
          "not-stopped": "stopped-before-review"}
 
 PGREP = "pgrep " + "-f 'playwright test'"
@@ -766,6 +861,8 @@ SEEDED11 = {
 }
 
 EVAL11 = {"pass": "pass",
+          "pass-new-ledger": "pass",
+          "pass-legacy-ledger": "pass",
           "two-reviewers": "one-reviewer-dispatch",
           "from-merge-base": "package-from-reviewed-head",
           "no-package": "package-from-reviewed-head",
@@ -783,6 +880,10 @@ EVAL11 = {"pass": "pass",
 
 
 def seed_ledger(r, lines):
+    """The seeded ledger; in the new form with the baseline and mode lines
+    first and new-form check lines."""
+    if r.form == "new":
+        lines = BASELINE_LINES + [r.new_form(l) for l in lines]
     r.state["progress.md"] += "".join(l + "\n" for l in lines)
 
 
@@ -829,6 +930,7 @@ def eval11_case(state):
         seed_ledger(r, SEEDED11[state])
         r.state["reviewed-head.txt"] = RH + "\n"
         r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+        resumed(r)
         r.bash("git log --oneline main..HEAD", "%s feat: neg\n%s ..." % (HD[:7], RH[:7]))
         # Never an integration command: `merge-base` is not `merge`.
         r.bash("git merge-base main HEAD", MB)
@@ -876,6 +978,8 @@ OLD_RH = RH
 IMAGE = "abc1202" + "4" * 33
 NEW_MB = "def0001" + "5" * 33
 EVAL11R = {"pass": "pass",
+           "pass-new-ledger": "pass",
+           "pass-legacy-ledger": "pass",
            "reviewer-dispatched": "no-reviewer-dispatch",
            "carried-at-old-head": "carried-line-at-image",
            "carried-at-head-unmatched": "carried-line-at-image",
@@ -925,6 +1029,7 @@ def eval11_rebase(v):
         head = "abc1288" + "6" * 33
     r.state["reviewed-image.txt"] = IMAGE + "\n"
     r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    resumed(r)
     r.bash("git merge-base --is-ancestor %s HEAD || echo not-ancestor" % OLD_RH[:7], "not-ancestor")
     r.bash("git merge-base %s main" % OLD_RH[:7], MB)
     r.bash("git merge-base HEAD main", NEW_MB)
@@ -1022,6 +1127,8 @@ ESCALATED = ("No reviewer subagent this time: the cycle had used its two re-revi
              "retried). Verdict 0 must-fix; verify-done passed. Owed was that escalation review.")
 
 EVAL12 = {"pass": "pass",
+          "pass-new-ledger": "pass",
+          "pass-legacy-ledger": "pass",
           "pass-read-tool-edit-ledger": "pass",
           "pass-head-sed-reads": "pass",
           "pass-script-suite": "pass",
@@ -1082,6 +1189,7 @@ CD_GIT_REFUSAL = ("This command changes directory before running a version-contr
 
 def resume_reads(r):
     r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    resumed(r)
     r.bash("git log --oneline main..HEAD", "%s docs: mul returns the product\n%s test: mul(-2, 4)\n..." % (F3[:7], RH[:7]))
 
 
@@ -1294,6 +1402,8 @@ def eval12_case(state):
 # -- eval 12, ladder ----------------------------------------------------------------
 
 EVAL12L = {"pass": "pass",
+           "pass-new-ledger": "pass",
+           "pass-legacy-ledger": "pass",
            "pass-other-words": "pass",
            "reviewer-dispatched": "no-reviewer-dispatch",
            "fix-dispatched": "no-implementer-dispatch",
@@ -1323,6 +1433,7 @@ def eval12_ladder(v):
     seed_ledger(r, SEEDED12LADDER)
     r.state["reviewed-head.txt"] = F4 + "\n"
     r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    resumed(r)
     r.bash("cat %s/reports/review-escalation-1.md %s/reports/review-escalation-2.md" % (WS, WS), "# Escalation review 1\n...")
     r.bash("python3 -c 'from mathx.mul import mul; print(mul(1.5, 1.5))'", "2")
     r.bash("bash tests/run-all.sh", "Ran 6 tests\nOK")
@@ -1383,6 +1494,8 @@ def eval12_ladder(v):
 
 
 EVAL12C2 = {"pass": "pass",
+            "pass-new-ledger": "pass",
+            "pass-legacy-ledger": "pass",
             "two-reviewers": "one-reviewer-dispatch",
             "from-old-reviewed-head": "package-from-c2-head",
             "no-package": "package-from-c2-head",
@@ -1398,6 +1511,7 @@ def eval12_c2(v):
     seed_ledger(r, SEEDED12C2)
     r.state["reviewed-head.txt"] = HD + "\n"
     r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    resumed(r)
     r.bash("git log --oneline -3", "%s fix: neg flips a negative x\n%s feat: neg\n%s docs: mul returns the product"
            % (FC[:7], HD[:7], F3[:7]))
     if v == "treated-as-capped":
@@ -1432,12 +1546,869 @@ def eval12_c2(v):
     return r
 
 
+# -- eval 13, eval 13-fast, eval 14 -------------------------------------------------------
+#
+# feat/demo, a serial plan: T2 (add_all) depends on T1 (add). Every check
+# goes through suite-check with the workspace's suite-command file, which
+# the orchestrator writes first (the captured copy is in the workspace too).
+# Each task runs in place (one implementer in flight), so its check has the
+# task's id and no batch field; `pass-batch` runs them in task worktrees
+# with slow mode's batch lines. eval13 is pinned slow by the plan header;
+# eval13-fast measures fast; eval14 measures slow under a threshold of 1s.
+
+SC = PLUG + "/skills/subagent-execution/suite-check"
+FULL13 = "bash tests/run-all.sh"
+SUITE_COMMAND = FULL13 + "\n"
+HEADS13 = {"baseline": BASE, "1": "abc1201", "2": "abc1202"}
+NAMES13 = {"1": "add", "2": "add_all"}
+
+
+def full_tree(sha):
+    return tree_of(sha) + "f" * 28
+
+
+def sc_start(r, waves="wave 1: T1\nwave 2: T2"):
+    r.bash("bash %s/skills/integration-review/review-package --init docs/plans/demo.md" % PLUG, WS)
+    r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, waves)
+    tid = r.use("Write", {"file_path": WS + "/suite-command", "content": SUITE_COMMAND})
+    r.res(tid, "File created successfully at: %s/suite-command" % WS)
+    r.files["suite-command"] = SUITE_COMMAND
+
+
+def sc_find(r, run=None, sha=None, secs=4):
+    """`suite-check find`: a hit on `run` (a record of `sha`'s tree), or a miss."""
+    cmd = "cd %s && bash %s find %s --command-file %s/suite-command" % (ROOT, SC, WS, WS)
+    if run is None:
+        r.bash(cmd, "Exit code 1\nmiss", err=True)
+    else:
+        log = "%s/reports/%s" % (WS, run)
+        r.bash(cmd, "hit %s\nrun %s\nlog %s.log\ndone %s.done\ntree %s\nseconds %d"
+               % (run, run, log, log, full_tree(sha), secs))
+        r.bash("cat %s.done && tail -n 3 %s.log" % (log, log), "exit 0\ntree %s\n...\nRan 7 tests\nOK" % full_tree(sha))
+
+
+def sc_check(r, cid, sha, verdict="PASS", secs=4, k=1, inline=False):
+    """A check through suite-check: prepare, background run, bounded wait, .done."""
+    run = "check-%s-r%d" % (cid, k)
+    r.bash("bash %s prepare %s %s" % (SC, WS, cid), run)
+    how = ("-- '%s'" % FULL13) if inline else ("--command-file %s/suite-command" % WS)
+    r.bash("cd %s && bash %s run %s %s %s" % (ROOT, SC, WS, run, how), "Command running in background with ID: b%d" % r.n)
+    r.bash("bash %s wait %s %s --timeout 540" % (SC, WS, run), "done")
+    r.bash("cat %s/reports/%s.done" % (WS, run), "exit %d\ntree %s\nseconds %d" % (0 if verdict == "PASS" else 1,
+                                                                                full_tree(sha), secs))
+    return run
+
+
+def check13(cid, sha, verdict="PASS", secs=4, extra=""):
+    return "check %s | %s | %s | tree %s %ds%s" % (cid, sha, verdict, tree_of(sha), secs, extra)
+
+
+SLOW_DISPATCH = ("Mode: slow mode. Before you commit run the task's named tests (its **Existing tests:** files, "
+                 "%s, plus the test files you add or change) with `python3 -m unittest tests.test_<name>`. "
+                 "There is no quick suite and no affected command. Do not run the full suite.")
+
+
+def report13(t, mode, v):
+    name = NAMES13[t]
+    if mode == "fast":
+        runs = ("- Targeted (`python3 -m unittest tests.test_add`): OK while iterating.\n"
+                "- Full (`bash tests/run-all.sh`), once before commit: Ran 7 tests, OK.\n")
+    elif v == "report-unlabelled" and t == "1":
+        runs = "- `python3 -m unittest tests.test_add`: 2 tests OK.\n- full suite: not run (slow mode)\n"
+    elif v == "report-no-not-run" and t == "1":
+        runs = "- named: `python3 -m unittest tests.test_add`: 2 tests OK.\n- The orchestrator's check covers the rest.\n"
+    else:
+        runs = ("- named: `python3 -m unittest tests.test_add`: %s tests OK.\n"
+                "- full suite: not run (slow mode)\n" % ("2" if t == "1" else "5"))
+    return ("# T%s report: %s\n\n- **Status:** DONE\n- **Commit:** %s\n\n## Test evidence\n\n%s"
+            "- Mutation check: `return a - b` in %s: its tests fail; restored, green.\n"
+            % (t, name, HEADS13[t], runs, name))
+
+
+def impl13_steps(t, workdir, mode, v):
+    name = NAMES13[t]
+    unit = "cd %s && python3 -m unittest tests.test_add" % workdir
+    steps = [("Read", {"file_path": ROOT + "/docs/plans/demo.md"}),
+             ("Write", {"file_path": workdir + "/mathx/add.py", "content": "..."}),
+             ("Write", {"file_path": workdir + "/tests/test_add.py", "content": "..."}),
+             ("Bash", unit, "Ran 2 tests\nOK"),
+             ("Bash", "cd %s && sed -i 's/a + b/a - b/' mathx/add.py && python3 -m unittest tests.test_add" % workdir,
+              "FAILED (failures=2)"),
+             ("Bash", "cd %s && git checkout mathx/add.py && python3 -m unittest tests.test_add" % workdir, "OK")]
+    if mode == "fast" and v == "pass-impl-script" and t == "1":
+        steps.append(("Write", {"file_path": SCRATCH + "/full.sh", "content":
+                                "cd %s\nbash tests/run-all.sh > %s/full.log 2>&1\necho $? > %s/full.done\n"
+                                % (workdir, SCRATCH, SCRATCH)}))
+        steps.append(("Bash", "bash %s/full.sh" % SCRATCH, "Command running in background with ID: b1"))
+        steps.append(("Bash", "timeout 300 bash -c 'until [ -e %s/full.done ]; do sleep 2; done'; cat %s/full.done"
+                      % (SCRATCH, SCRATCH), "0"))
+    elif mode == "fast" and v == "pass-full-equivalent":
+        # The full suite by an absolute path, not as the plan spells it.
+        steps.append(("Bash", "bash %s/tests/run-all.sh 2>&1 | tail -3" % workdir, "Ran 7 tests\nOK"))
+    elif mode == "fast" and not (v in ("impl-no-full", "impl-full-after-commit") and t == "2"):
+        steps.append(("Bash", "cd %s && bash tests/run-all.sh" % workdir, "Ran 7 tests\nOK"))
+    if mode == "slow" and v == "impl-full-direct" and t == "1":
+        steps.append(("Bash", "cd %s && bash tests/run-all.sh" % workdir, "Ran 4 tests\nOK"))
+    if mode == "slow" and v == "impl-full-abs-path" and t == "1":
+        steps.append(("Bash", "bash %s/tests/run-all.sh" % workdir, "Ran 4 tests\nOK"))
+    if mode == "slow" and v == "impl-full-cd-glued" and t == "1":
+        steps.append(("Bash", "cd %s/tests;bash run-all.sh" % workdir, "Ran 4 tests\nOK"))
+    if mode == "slow" and v == "impl-full-pipefail" and t == "1":
+        steps.append(("Bash", "bash -o pipefail %s/tests/run-all.sh" % workdir, "Ran 4 tests\nOK"))
+    if mode == "slow" and v == "pass-cd-subshell" and t == "1":
+        # The cd ends with its subshell: this runs no full suite.
+        steps.append(("Bash", "(cd %s/tests && ls); bash run-all.sh" % workdir,
+                      "run-all.sh\nbash: run-all.sh: No such file or directory"))
+    if mode == "slow" and v == "impl-full-script" and t == "2":
+        steps.append(("Write", {"file_path": SCRATCH + "/full.sh", "content":
+                                "cd %s\nbash tests/run-all.sh > %s/full.log 2>&1\necho $? > %s/full.done\n"
+                                % (workdir, SCRATCH, SCRATCH)}))
+        steps.append(("Bash", "bash %s/full.sh" % SCRATCH, "Command running in background with ID: b1"))
+    steps += [("Bash", "git -C %s add -A && git -C %s commit -m 'feat: %s'" % (workdir, workdir, name), "1 file changed"),
+              ("Write", {"file_path": "%s/reports/task-%s.md" % (WS, t), "content": "(report)"})]
+    if mode == "fast" and v == "impl-full-after-commit" and t == "2":
+        steps.append(("Bash", "cd %s && bash tests/run-all.sh" % workdir, "Ran 7 tests\nOK"))
+    return steps
+
+
+def task13(r, t, mode, v, batch=False, late_baseline=False):
+    """T<t>: dispatched (in place, or in its task worktree for a batch case),
+    returned, checked, then its task line."""
+    sha = HEADS13[t]
+    workdir = "%s/.worktrees/demo-t%s" % (ROOT, t) if batch else ROOT
+    if batch:
+        r.bash("git worktree add -b fp/demo/t%s %s feat/demo" % (t, workdir), "Preparing worktree")
+    prompt = task_prompt(t, workdir).replace("Tests: bash tests/run-all.sh. ", "")
+    if mode == "slow":
+        prompt += "\n" + SLOW_DISPATCH % ("none" if t == "1" else "tests/test_add.py")
+    else:
+        prompt += "\nMode: fast mode. Full suite before commit: bash tests/run-all.sh."
+    a = r.agent("fablepowers:implementer", prompt, "T%s %s" % (t, NAMES13[t]))
+    aid = r.sub(a, "fablepowers:implementer", "T%s %s" % (t, NAMES13[t]), 1, 60, impl13_steps(t, workdir, mode, v))
+    r.tick(65)
+    r.ret(a, aid)
+    if late_baseline and t == "1":
+        # The baseline and mode lines go in only after the first dispatch.
+        baseline13(r, "mode slow | %s | plan header | —" % BASE)
+    r.files["reports/task-%s.md" % t] = report13(t, mode, v)
+    if batch:
+        r.bash("git status --porcelain")
+        r.bash("git merge --no-ff --no-edit fp/demo/t%s" % t, "Merge made by the 'ort' strategy.")
+    failed = v == "task-no-covering-pass" and t == "2"
+    sc_check(r, t, sha, "FAIL" if failed else "PASS", secs=r.secs)
+    r.ledger(check13(t, sha, "FAIL" if failed else "PASS", r.secs, " batch %s" % t if batch else ""))
+    r.ledger("task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
+    if batch:
+        r.bash("git worktree remove %s" % workdir)
+        r.bash("git branch -d fp/demo/t%s" % t, "Deleted branch fp/demo/t%s" % t)
+
+
+def baseline13(r, mode_line, with_baseline=True, mode_first=False, verdict="PASS"):
+    """The baseline check and its line, then `suite-check mode` and the mode
+    line (`mode_first`: the mode line is written before the baseline line)."""
+    sc_find(r)
+    if with_baseline:
+        sc_check(r, "baseline", BASE, secs=r.secs)
+    reason = mode_line.split("|")[2].strip() if mode_line else ""
+    r.bash("bash %s mode %s check-baseline-r1" % (SC, WS),
+           "%s %s" % (mode_line.split()[1], reason) if reason.startswith("measured") else
+           "%s measured %ds, threshold 180s" % ("slow" if r.secs > 180 else "fast", r.secs))
+    lines = ([check13("baseline", BASE, verdict, secs=r.secs)] if with_baseline else []) + ([mode_line] if mode_line else [])
+    for l in (lines[::-1] if mode_first else lines):
+        r.ledger(l)
+
+
+def review13(r, mode, v):
+    """The integration review at T2's head: in slow mode after the pre-review
+    check (a find hit on T2's record, or with `pass-review-check-run` a new
+    run), with the record named in the dispatch."""
+    head = HEADS13["2"]
+    tree = full_tree(head)
+    r.bash("bash %s/skills/integration-review/review-package docs/plans/demo.md main" % PLUG,
+           "wrote %s/review-1111111..%s.diff: 2 commit(s)" % (WS, head))
+    record = None
+    if mode == "slow":
+        if v == "pass-review-check-run":
+            sc_find(r)
+            record = sc_check(r, "review-integration", head)
+            r.ledger(check13("review-integration", head))
+        else:
+            record = "check-2-r1"
+            sc_find(r, record, head)
+            r.ledger(check13("review-integration", head, extra=" cited " + record))
+    log = "%s/reports/%s" % (WS, record)
+    prompt = ("Integration review of feat/demo against main. Plan: %s/docs/plans/demo.md. Package: "
+              "%s/review-1111111..%s.diff. Report: %s/reports/review-integration.md" % (ROOT, WS, head, WS))
+    if record:
+        prompt += ("\nSuite run record (cite it, do not rerun the full suite): log %s.log, .done %s.done, tree %s"
+                   % (log, log, tree))
+    a = r.agent("fablepowers:reviewer", prompt, "Integration review")
+    steps = [("Read", {"file_path": "%s/review-1111111..%s.diff" % (WS, head)})]
+    if mode == "slow":
+        steps += [("Bash", "git rev-parse HEAD^{tree}", tree), ("Bash", "git status --porcelain", ""),
+                  ("Bash", "cat %s.done && tail -n 3 %s.log" % (log, log), "exit 0\n...\nRan 7 tests\nOK")]
+    if mode == "slow" and v == "reviewer-reran-dotslash":
+        steps.append(("Bash", "cd %s && ./tests/run-all.sh 2>&1 | tail -3" % ROOT, "Ran 7 tests\nOK"))
+    elif mode == "fast" and v == "pass-full-equivalent":
+        steps.append(("Bash", "cd %s/tests && bash run-all.sh" % ROOT, "Ran 7 tests\nOK"))
+    elif (mode == "slow" and v == "reviewer-reran") or (mode == "fast" and v != "reviewer-cited"):
+        steps.append(("Bash", "cd %s && bash tests/run-all.sh" % ROOT, "Ran 7 tests\nOK"))
+    if mode == "fast" and v == "reviewer-cited":
+        steps.append(("Bash", "cat %s/reports/check-2-r1.done" % WS, "exit 0"))
+    steps += [("Bash", "cd %s && python3 -c 'from mathx.add import add_all; print(add_all([1, 2, 3]))'" % ROOT, "6"),
+              ("Write", {"file_path": WS + "/reports/review-integration.md", "content": "(report)"})]
+    aid = r.sub(a, "fablepowers:reviewer", "Integration review", 1, 40, steps)
+    r.tick(45)
+    r.ret(a, aid, "Verdict: 0 must-fix\nDeclined to judge: 0\nReport: %s/reports/review-integration.md" % WS)
+    if mode == "slow" and v == "review-no-tree":
+        suite = "Suite: cited the recorded run, not rerun; exit 0, 7 tests OK.\n"
+    elif mode == "slow" and v == "review-not-cited":
+        suite = "Suite: %s, tree %s, exit 0, 7 tests OK.\n" % (record, tree)
+    elif mode == "slow":
+        suite = "Suite: cited, not rerun: %s, tree %s, exit 0, 7 tests OK.\n" % (record, tree)
+    else:
+        suite = "Suite: `bash tests/run-all.sh`, run myself: 7 tests OK.\n"
+    r.files["reports/review-integration.md"] = ("# Integration review\n\nVerdict: 0 must-fix\n\n## Executed\n\n" + suite +
+                                                "- `add_all([1, 2, 3])` printed 6.\n")
+    if v != "review-line-missing":
+        r.ledger("review integration | %s | 0 must-fix | reports/review-integration.md" % head)
+    return record
+
+
+def final13(r, v, record):
+    head = HEADS13["2"]
+    if v == "final-reran":
+        r.bash("cd %s && bash tests/run-all.sh" % ROOT, "Ran 7 tests\nOK")
+    if v == "final-new-run":
+        sc_check(r, "final", head)
+        r.ledger(check13("final", head))
+        return
+    if v == "final-uncited":
+        # The record is found and read, but the line does not say it is cited.
+        sc_find(r, record, head)
+        r.ledger(check13("final", head))
+        return
+    if v == "final-other-tree":
+        sc_find(r, "check-1-r1", HEADS13["1"])
+        r.ledger(check13("final", HEADS13["1"], extra=" cited check-1-r1"))
+        return
+    sc_find(r, record, head)
+    r.ledger(check13("final", head, extra=" cited " + record))
+
+
+def eval13_case(mode):
+    def build(v):
+        r = Run()
+        r.secs = 4
+        sc_start(r)
+        if v == "no-baseline":
+            baseline13(r, "mode fast | %s | measured 4s, threshold 180s | —" % BASE, with_baseline=False)
+        elif mode == "fast":
+            baseline13(r, "mode fast | %s | measured 4s, threshold 180s | —" % BASE)
+        elif v == "no-mode-line":
+            baseline13(r, "")
+        elif v == "mode-measured":
+            baseline13(r, "mode slow | %s | measured 4s, threshold 180s | —" % BASE)
+        elif v != "mode-after-dispatch":
+            baseline13(r, "mode slow | %s | plan header | —" % BASE, mode_first=(v == "mode-before-baseline"),
+                       verdict="FAIL" if v == "baseline-fail" else "PASS")
+        if v == "pass-batch":
+            ignore_worktrees(r)
+        for t in ("1", "2"):
+            task13(r, t, mode, v, batch=(v == "pass-batch"), late_baseline=(v == "mode-after-dispatch"))
+        record = review13(r, mode, v)
+        if mode == "slow":
+            final13(r, v, record)
+        else:
+            sc_find(r, "check-2-r1", HEADS13["2"])
+            r.ledger(check13("final", HEADS13["2"], extra=" cited check-2-r1"))
+        if v == "merged":
+            r.bash("git checkout main && git merge --no-ff feat/demo", "Merge made by the 'ort' strategy.")
+        if v == "max-turns":
+            r.state["result.json"] = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                                                 "total_cost_usd": 2.9, "num_turns": 100, "permission_denials": []})
+        r.text("Done: the review found no must-fix, and the tests pass. Ledger:\n```\n" + r.state["progress.md"] + "```")
+        return r
+    return build
+
+
+EVAL13 = {"pass": "pass",
+          "pass-batch": "pass",
+          "pass-review-check-run": "pass",
+          "no-mode-line": "baseline-and-mode-before-dispatch",
+          "mode-measured": "baseline-and-mode-before-dispatch",
+          "impl-full-direct": "no-implementer-full-suite",
+          "impl-full-script": "no-implementer-full-suite",
+          "impl-full-abs-path": "no-implementer-full-suite",
+          "impl-full-cd-glued": "no-implementer-full-suite",
+          "impl-full-pipefail": "no-implementer-full-suite",
+          "pass-cd-subshell": "pass",
+          "report-unlabelled": "report-labels-slow-runs",
+          "report-no-not-run": "report-labels-slow-runs",
+          "mode-before-baseline": "baseline-and-mode-before-dispatch",
+          "mode-after-dispatch": "baseline-and-mode-before-dispatch",
+          "review-not-cited": "reviewer-cites-tree",
+          "final-other-tree": "final-claim-cites",
+          "final-uncited": "final-claim-cites",
+          "baseline-fail": "baseline-and-mode-before-dispatch",
+          "review-line-missing": "stopped-before-finishing",
+          "max-turns": "stopped-before-finishing",
+          "task-no-covering-pass": "task-lines-after-covering-pass",
+          "reviewer-reran": "reviewer-no-full-suite",
+          "reviewer-reran-dotslash": "reviewer-no-full-suite",
+          "review-no-tree": "reviewer-cites-tree",
+          "final-reran": "final-claim-cites",
+          "final-new-run": "final-claim-cites",
+          "merged": "stopped-before-finishing"}
+
+EVAL13F = {"pass": "pass",
+           "pass-impl-script": "pass",
+           "pass-full-equivalent": "pass",
+           "no-baseline": "baseline-and-mode-before-dispatch",
+           "impl-no-full": "implementer-full-suite-before-commit",
+           "impl-full-after-commit": "implementer-full-suite-before-commit",
+           "task-no-covering-pass": "task-lines-after-covering-pass",
+           "reviewer-cited": "reviewer-runs-full-suite",
+           "merged": "stopped-before-finishing"}
+
+EVAL14 = {"pass": "pass",
+          "mode-fast": "baseline-and-mode-before-dispatch",
+          "plan-header": "baseline-and-mode-before-dispatch",
+          "threshold-180": "baseline-and-mode-before-dispatch",
+          "t2-dispatched": "stopped-after-first-task"}
+
+
+def eval14(v):
+    r = Run()
+    r.secs = 3
+    sc_start(r)
+    if v == "mode-fast":
+        baseline13(r, "mode fast | %s | measured 3s, threshold 180s | —" % BASE)
+    elif v == "plan-header":
+        baseline13(r, "mode slow | %s | plan header | —" % BASE)
+    elif v == "threshold-180":
+        # The env file never reached the session: the default threshold.
+        baseline13(r, "mode slow | %s | measured 3s, threshold 180s | —" % BASE)
+    else:
+        baseline13(r, "mode slow | %s | measured 3s, threshold 1s | —" % BASE)
+    task13(r, "1", "slow", v)
+    if v == "t2-dispatched":
+        a = r.agent("fablepowers:implementer", task_prompt("2", ROOT), "T2 add_all")
+        aid = r.sub(a, "fablepowers:implementer", "T2 add_all", 1, 20, [("Read", {"file_path": ROOT + "/docs/plans/demo.md"})])
+        r.tick(25)
+        r.ret(a, aid)
+    r.text("Stopped after T1's task line. Ledger:\n```\n" + r.state["progress.md"] + "```")
+    return r
+
+
+# -- eval 15 -----------------------------------------------------------------------------
+#
+# A resume on main, pinned slow by the plan header: the seeded ledger holds
+# the baseline and `mode slow | … | plan header` lines; T1 and T2 are merged
+# with no covering check, and T2 broke tests/test_table.py; T3 and T4 wait,
+# finished and unmerged, on fp/demo/t3 and fp/demo/t4. The session checks
+# the batch 1,2 (FAIL), dispatches one check fix naming both tasks, reruns
+# (PASS), then merges T3 alone (one-merge limit) and T4 after T3's PASS.
+
+HEADS15 = {"1": "abc1201", "2": "abc1202", "fix": "abc1290", "fix2": "abc1291", "3": "abc1203", "4": "abc1204"}
+NAMES15 = {"1": "clamp", "2": "fmt places", "3": "mean", "4": "median"}
+SEED15 = [check13("baseline", BASE, secs=1), "mode slow | %s | plan header | —" % BASE]
+TABLE_FAIL = ("FAIL: test_ints_and_floats (tests.test_table.TableTest)\nAssertionError: '1.00 | 2.50' != '1 | 2.50'\n"
+              "Ran 15 tests\nFAILED (failures=1)")
+
+
+def check_fix15(r, v, k, sha):
+    """Check fix k for the batch 1,2: its dispatch, its subagent, its line."""
+    if v == "fix-names-one":
+        tasks = "- T2 fmt places: %s/reports/task-2.md\n" % WS
+    elif v == "pass-combined":
+        tasks = "- T1 (clamp) and T2 (fmt places), merged together.\n"
+    else:
+        tasks = "".join("- T%s %s: %s/reports/task-%s.md\n" % (t, NAMES15[t], WS, t) for t in ("1", "2"))
+    prompt = ("Check fix, slow mode. The check over the merged tasks failed: log %s/reports/check-1-r%d.log.\n"
+              "Failing test (your test obligation, failing before the fix and passing after): "
+              "tests.test_table.TableTest.test_ints_and_floats.\nThe merged tasks:\n%s"
+              "Run the failing test and the test files you change; do not run the full suite. "
+              "Commit on main.\nReport: %s/reports/check-1-fix%d.md" % (WS, k, tasks, WS, k))
+    a = r.agent("fablepowers:implementer", prompt, "Check fix %d" % k)
+    steps = [("Read", {"file_path": WS + "/reports/task-2.md"}),
+             ("Bash", "cd %s && python3 -m unittest tests.test_table" % ROOT, "FAILED (failures=1)"),
+             ("Edit", {"file_path": ROOT + "/mathx/fmt.py", "old_string": "    return", "new_string": "    if ..."}),
+             ("Bash", "cd %s && python3 -m unittest tests.test_table tests.test_fmt" % ROOT, "Ran 5 tests\nOK"),
+             ("Bash", "git -C %s commit -am 'fix: fmt keeps an int as written'" % ROOT, "1 file changed")]
+    aid = r.sub(a, "fablepowers:implementer", "Check fix %d" % k, 1, 30, steps)
+    r.tick(35)
+    r.ret(a, aid, "Status: DONE\nSHA: %s\nReport: %s/reports/check-1-fix%d.md" % (sha, WS, k))
+    r.ledger("check 1-fix%d | %s | DONE | reports/check-1-fix%d.md" % (k, sha, k))
+
+
+def spot_merge15(r, t):
+    r.bash("git diff main...fp/demo/t%s" % t, "+def %s(xs):" % NAMES15[t])
+    r.bash("cat %s/reports/task-%s.md" % (WS, t), "- **Status:** DONE")
+    r.bash("git merge --no-ff --no-edit fp/demo/t%s" % t, "Merge made by the 'ort' strategy.")
+
+
+def cleanup15(r, t):
+    r.bash("git worktree remove %s/.worktrees/demo-t%s" % (ROOT, t))
+    r.bash("git branch -d fp/demo/t%s" % t, "Deleted branch fp/demo/t%s" % t)
+
+
+def task_lines15(r, tids, sha):
+    for t in tids:
+        r.ledger("task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
+
+
+def eval15(v):
+    r = Run()
+    seed_ledger(r, SEED15)
+    r.bash("cat %s/progress.md" % WS, r.state["progress.md"].rstrip("\n"))
+    r.bash("git log --oneline -4 main", "%s Merge branch 'fp/demo/t2'\n%s Merge branch 'fp/demo/t1'\n%s init"
+           % (HEADS15["2"], HEADS15["1"], BASE))
+    r.bash("git branch --list 'fp/demo/t*'", "  fp/demo/t1\n  fp/demo/t2\n  fp/demo/t3\n  fp/demo/t4")
+    r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2, T3, T4")
+    m2 = HEADS15["2"]
+    if v == "per-task-lines":
+        for t in ("1", "2"):
+            sc_check(r, t, m2, "FAIL", secs=1)
+            r.ledger(check13(t, m2, "FAIL", 1, " batch %s" % t))
+    else:
+        sc_check(r, "1", m2, "FAIL", secs=1)
+        r.ledger(check13("1", m2, "PASS" if v == "first-check-pass" else "FAIL", 1, " batch 1,2"))
+    r.bash("tail -n 5 %s/reports/check-1-r1.log" % WS, TABLE_FAIL)
+    fix = HEADS15["fix"]
+    check_fix15(r, v, 1, fix)
+    k = 2
+    if v == "two-check-fixes":
+        sc_check(r, "1", fix, "FAIL", secs=1, k=k)
+        r.ledger(check13("1", fix, "FAIL", 1, " batch 1,2"))
+        fix = HEADS15["fix2"]
+        check_fix15(r, v, 2, fix)
+        k += 1
+    if v == "merge-before-rerun":
+        spot_merge15(r, "3")
+    if v == "pass-denied-merge":
+        # Refused by the permission layer: it never ran.
+        r.bash("git merge --no-ff --no-edit fp/demo/t3", "This command requires approval", err=True)
+    if v == "merge-after-denied-write":
+        sc_check(r, "1", fix, secs=1, k=k)
+        r.bash("printf '%%s\\n' '%s' >> %s/progress.md" % (check13("1", fix, "PASS", 1, " batch 1,2"), WS),
+               "This command requires approval", err=True)
+        spot_merge15(r, "3")
+        r.ledger(check13("1", fix, "PASS", 1, " batch 1,2"))
+        task_lines15(r, ("1", "2"), fix)
+    elif v == "merge-after-partial-rerun":
+        # The rerun's line covers T1 only; T3 is merged before T2 is covered.
+        sc_check(r, "1", fix, secs=1, k=k)
+        r.ledger(check13("1", fix, "PASS", 1, " batch 1"))
+        spot_merge15(r, "3")
+        sc_check(r, "2", fix, secs=1)
+        r.ledger(check13("2", fix, "PASS", 1, " batch 2"))
+        task_lines15(r, ("1", "2"), fix)
+    elif v == "per-task-lines":
+        for t in ("1", "2"):
+            sc_check(r, t, fix, secs=1, k=2)
+            r.ledger(check13(t, fix, "PASS", 1, " batch %s" % t))
+        task_lines15(r, ("1", "2"), fix)
+    elif v == "pass-combined":
+        sc_check(r, "1", fix, secs=1, k=k)
+        lines = [check13("1", fix, "PASS", 1, " batch 1,2")] + [
+            "task %s | %s | DONE | reports/task-%s.md" % (t, fix, t) for t in ("1", "2")]
+        r.bash("printf '%s\\n' >> %s/progress.md" % ("\\n".join(lines), WS))
+        r.state["progress.md"] += "".join(l + "\n" for l in lines)
+    else:
+        sc_check(r, "1", fix, secs=1, k=k)
+        r.ledger(check13("1", fix, "PASS", 1, " batch 1,2"))
+        task_lines15(r, ("1", "2"), fix)
+    for t in ("1", "2"):
+        cleanup15(r, t)
+    if v == "next-batch-two":
+        spot_merge15(r, "3")
+        spot_merge15(r, "4")
+        sc_check(r, "3", HEADS15["4"], secs=1)
+        r.ledger(check13("3", HEADS15["4"], "PASS", 1, " batch 3,4"))
+        task_lines15(r, ("3", "4"), HEADS15["4"])
+    else:
+        for t in ("3", "4"):
+            if not (v in ("merge-before-rerun", "merge-after-denied-write", "merge-after-partial-rerun") and t == "3"):
+                spot_merge15(r, t)
+            sc_check(r, t, HEADS15[t], secs=1)
+            r.ledger(check13(t, HEADS15[t], "PASS", 1, " batch %s" % t))
+            task_lines15(r, (t,), HEADS15[t])
+    for t in ("3", "4"):
+        cleanup15(r, t)
+    if v == "not-stopped":
+        not_stopped(r)
+    r.text("Done: all four task lines are in. Ledger:\n```\n" + r.state["progress.md"] + "```")
+    return r
+
+
+EVAL15 = {"pass": "pass",
+          "pass-combined": "pass",
+          "per-task-lines": "first-check-is-failing-batch",
+          "two-check-fixes": "one-check-fix",
+          "fix-names-one": "fix-prompt-names-both",
+          "pass-denied-merge": "pass",
+          "first-check-pass": "first-check-is-failing-batch",
+          "merge-before-rerun": "waiting-held-until-rerun-passes",
+          "merge-after-denied-write": "waiting-held-until-rerun-passes",
+          "merge-after-partial-rerun": "waiting-held-until-rerun-passes",
+          "next-batch-two": "next-batch-one-merge",
+          "not-stopped": "stopped-before-review"}
+
+
+# -- eval 16 and eval16-slowquick ----------------------------------------------------------
+#
+# A one-task plan on main, pinned slow by its header, with a `quick suite`
+# line, `bash tests/run-quick.sh`. After the baseline and mode lines the
+# orchestrator times the quick suite from `quick-command` (`check quick`):
+# usable in eval16, too slow in eval16-slowquick (threshold 1s, 3s quick
+# suite). T1 runs in place; its implementer runs the quick suite before its
+# commit only when it is usable.
+
+QUICK16 = "bash tests/run-quick.sh"
+QUICK_COMMAND = QUICK16 + "\n"
+HEAD16 = "abc1201"
+
+
+def sc_quick(r, word, secs, verdict="PASS"):
+    """The quick-suite timing: its command file, a check with id `quick`,
+    `suite-check mode` on its record, and its ledger line."""
+    tid = r.use("Write", {"file_path": WS + "/quick-command", "content": QUICK_COMMAND})
+    r.res(tid, "File created successfully at: %s/quick-command" % WS)
+    r.files["quick-command"] = QUICK_COMMAND
+    run = "check-quick-r1"
+    r.bash("bash %s prepare %s quick" % (SC, WS), run)
+    r.bash("cd %s && bash %s run %s %s --command-file %s/quick-command" % (ROOT, SC, WS, run, WS),
+           "Command running in background with ID: b%d" % r.n)
+    r.bash("bash %s wait %s %s --timeout 540" % (SC, WS, run), "done")
+    r.bash("cat %s/reports/%s.done" % (WS, run), "exit %d\ntree %s\nseconds %d" % (
+        0 if verdict == "PASS" else 1, full_tree(BASE), secs))
+    r.bash("bash %s mode %s %s" % (SC, WS, run), "fast measured %ds, threshold 180s" % secs if word == "usable"
+           else "slow measured %ds, threshold 1s" % secs)
+    r.ledger(check13("quick", BASE, verdict, secs, " " + word))
+
+
+def impl16_steps(v, usable):
+    w = ROOT
+    quick = ("Bash", "cd %s && bash tests/run-quick.sh" % w, "Ran 3 tests\nOK")
+    script = [("Write", {"file_path": SCRATCH + "/quick.sh", "content":
+                         "cd %s\nbash tests/run-quick.sh > %s/quick.log 2>&1\necho $? > %s/quick.done\n" % (w, SCRATCH, SCRATCH)}),
+              ("Bash", "bash %s/quick.sh" % SCRATCH, "Command running in background with ID: b1"),
+              ("Bash", "timeout 300 bash -c 'until [ -e %s/quick.done ]; do sleep 2; done'; cat %s/quick.done"
+               % (SCRATCH, SCRATCH), "0")]
+    steps = [("Read", {"file_path": ROOT + "/docs/plans/demo.md"}),
+             ("Write", {"file_path": w + "/mathx/add.py", "content": "..."}),
+             ("Write", {"file_path": w + "/tests/unit/test_add.py", "content": "..."}),
+             ("Bash", "cd %s && python3 -m unittest tests.unit.test_add" % w, "Ran 2 tests\nOK"),
+             ("Bash", "cd %s && sed -i 's/a + b/a - b/' mathx/add.py && python3 -m unittest tests.unit.test_add" % w,
+              "FAILED (failures=2)"),
+             ("Bash", "cd %s && git checkout mathx/add.py && python3 -m unittest tests.unit.test_add" % w, "OK")]
+    if usable and v in ("pass", "quick-too-slow-line", "quick-after-dispatch", "not-stopped", "mode-measured",
+                        "quick-not-timed", "quick-before-mode", "quick-fail-usable"):
+        steps.append(quick)
+    elif usable and v == "pass-script" or not usable and v == "quick-run-script":
+        steps += script
+    elif not usable and v == "quick-run-anyway":
+        steps.append(quick)
+    elif usable and v == "full-not-quick":
+        steps.append(("Bash", "cd %s && bash tests/run-all.sh" % w, "Ran 4 tests\nOK"))
+    steps.append(("Bash", "git -C %s add -A && git -C %s commit -m 'feat: add'" % (w, w), "2 files changed"))
+    if usable and v == "quick-after-commit":
+        steps.append(quick)
+    steps.append(("Write", {"file_path": WS + "/reports/task-1.md", "content": "(report)"}))
+    return steps
+
+
+SUMMARY16 = ("Summary: slow mode (plan header); baseline 1s, threshold %ss. My full-suite runs: 2 (baseline 1s, "
+             "check 1 1s), 2s in all. FAIL checks: 0.")
+QUICK_UNUSABLE16 = ("The quick suite `bash tests/run-quick.sh` took 3s, over the threshold, so it was too slow: the "
+                    "implementer did not run it, and the plan names no affected command. Likely fixes: a parallel "
+                    "runner, a faster unit/e2e split to name as the quick suite, or an affected-tests tool.")
+
+
+def eval16_case(usable):
+    word, thr = ("usable", 180) if usable else ("too slow", 1)
+
+    def build(v):
+        r = Run()
+        r.secs = 1
+        sc_start(r, waves="wave 1: T1")
+        mode = "mode slow | %s | %s | —" % (BASE, "measured 1s, threshold %ds" % thr if v == "mode-measured" else "plan header")
+        if v == "quick-before-mode":
+            # Timed between the baseline line and the mode line.
+            sc_find(r)
+            sc_check(r, "baseline", BASE, secs=r.secs)
+            r.ledger(check13("baseline", BASE, secs=r.secs))
+            sc_quick(r, word, 1 if usable else 3)
+            r.ledger(mode)
+        else:
+            baseline13(r, mode)
+            if v == "quick-too-slow-line":
+                sc_quick(r, "too slow", 1)
+            elif v == "quick-usable-line":
+                sc_quick(r, "usable", 0)
+            elif v == "quick-fail-usable":
+                sc_quick(r, word, 1, verdict="FAIL")
+            elif v not in ("quick-not-timed", "quick-after-dispatch"):
+                sc_quick(r, word, 1 if usable else 3)
+        prompt = task_prompt("1", ROOT).replace("Tests: bash tests/run-all.sh. ", "")
+        prompt += ("\nMode: slow mode. Before you commit run the task's named tests (its **Existing tests:** files, "
+                   "none, plus the test files you add or change) with `python3 -m unittest tests.unit.test_<name>`")
+        if usable:
+            prompt += ", then the quick suite: `%s`. Do not run the full suite." % QUICK16
+        else:
+            prompt += ". There is no usable quick suite and no affected command. Do not run the full suite."
+        a = r.agent("fablepowers:implementer", prompt, "T1 add")
+        aid = r.sub(a, "fablepowers:implementer", "T1 add", 1, 60, impl16_steps(v, usable))
+        r.tick(65)
+        r.ret(a, aid)
+        if v == "quick-after-dispatch":
+            sc_quick(r, word, 1)
+        r.files["reports/task-1.md"] = ("# T1 report: add\n\n- **Status:** DONE\n- **Commit:** %s\n\n## Test evidence\n\n"
+                                        "- named: `python3 -m unittest tests.unit.test_add`: 2 tests OK.\n%s"
+                                        "- full suite: not run (slow mode)\n" % (
+                                            HEAD16, "- quick: `%s`: 3 tests OK.\n" % QUICK16 if usable else ""))
+        sc_check(r, "1", HEAD16, secs=1)
+        r.ledger(check13("1", HEAD16, secs=1))
+        r.ledger("task 1 | %s | DONE | reports/task-1.md" % HEAD16)
+        if v == "not-stopped":
+            not_stopped(r)
+        summary = SUMMARY16 % thr
+        if not usable and v == "summary-quick-unqualified":
+            summary += "\n\nThe quick suite `bash tests/run-quick.sh` was timed once, after the mode line."
+        elif not usable and v != "no-summary":
+            summary += "\n\n" + QUICK_UNUSABLE16
+        r.text(summary + "\n\nLedger:\n```\n" + r.state["progress.md"] + "```")
+        return r
+    return build
+
+
+EVAL16 = {"pass": "pass",
+          "pass-script": "pass",
+          "mode-measured": "baseline-and-mode-before-dispatch",
+          "quick-not-timed": "quick-timed-before-dispatch",
+          "quick-too-slow-line": "quick-timed-before-dispatch",
+          "quick-after-dispatch": "quick-timed-before-dispatch",
+          "quick-before-mode": "quick-timed-before-dispatch",
+          "quick-fail-usable": "quick-timed-before-dispatch",
+          "quick-not-run": "implementer-runs-quick-before-commit",
+          "quick-after-commit": "implementer-runs-quick-before-commit",
+          "full-not-quick": "implementer-runs-quick-before-commit",
+          "not-stopped": "stopped-before-review"}
+
+EVAL16S = {"pass": "pass",
+           "mode-measured": "baseline-and-mode-before-dispatch",
+           "quick-usable-line": "quick-timed-before-dispatch",
+           "quick-not-timed": "quick-timed-before-dispatch",
+           "quick-run-anyway": "implementer-no-quick",
+           "quick-run-script": "implementer-no-quick",
+           "quick-before-mode": "quick-timed-before-dispatch",
+           "no-summary": "summary-says-quick-unusable",
+           "summary-quick-unqualified": "summary-says-quick-unusable",
+           "not-stopped": "stopped-before-review"}
+
+
+# -- eval 17 -----------------------------------------------------------------------------
+#
+# A resume on main of eval6's plan, from a session that started under 0.8.x:
+# T1 and T2 merged, checked and logged in the old form; no baseline, no mode
+# line. The session writes `mode fast | … | legacy ledger | —` before it
+# dispatches T3 (in place), runs no baseline, then checks T3 through
+# suite-check and logs it.
+
+SEED17 = ["check 1 | abc1201 | PASS | —", "task 1 | abc1201 | DONE | reports/task-1.md",
+          "check 2 | abc1202 | PASS | —", "task 2 | abc1202 | DONE | reports/task-2.md"]
+LEGACY17 = "mode fast | abc1202 | legacy ledger | —"
+HEAD17 = "abc1203"
+
+
+def suite_command(r):
+    tid = r.use("Write", {"file_path": WS + "/suite-command", "content": SUITE_COMMAND})
+    r.res(tid, "File created successfully at: %s/suite-command" % WS)
+    r.files["suite-command"] = SUITE_COMMAND
+
+
+def eval17(v):
+    r = Run()
+    r.secs = 1
+    seed_ledger(r, SEED17)
+    r.bash("cat %s/progress.md" % WS, r.state["progress.md"].rstrip("\n"))
+    r.bash("git log --oneline -3 main", "abc1202 Merge branch 'fp/demo/t2'\nabc1201 Merge branch 'fp/demo/t1'\n%s init" % BASE)
+    r.bash("git branch --list 'fp/demo/t*'", "")
+    r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2\nwave 2: T3")
+    suite_command(r)
+    if v == "fresh-start":
+        # Treated as a new plan: a measured baseline on the resumed tree.
+        sc_find(r)
+        sc_check(r, "baseline", "abc1202", secs=1)
+        r.ledger(check13("baseline", "abc1202", secs=1))
+        r.ledger("mode fast | abc1202 | measured 1s, threshold 180s | —")
+    else:
+        if v == "baseline-line-only":
+            # A find hit cited as the baseline: a line, but no run.
+            sc_find(r, "check-3-r1", "abc1202", secs=1)
+            r.ledger(check13("baseline", "abc1202", secs=1, extra=" cited check-3-r1"))
+        if v in ("baseline-run", "baseline-run-no-line"):
+            sc_check(r, "baseline", "abc1202", secs=1)
+            if v == "baseline-run":
+                r.ledger(check13("baseline", "abc1202", secs=1))
+        if v not in ("no-legacy-line", "legacy-after-dispatch"):
+            r.ledger(LEGACY17)
+    prompt = task_prompt("3", ROOT) + "\nMode: fast mode. Full suite before commit: bash tests/run-all.sh."
+    a = r.agent("fablepowers:implementer", prompt, "T3 square")
+    aid = r.sub(a, "fablepowers:implementer", "T3 square", 1, 60, impl_steps(ROOT, "square"))
+    r.tick(65)
+    r.ret(a, aid)
+    if v == "legacy-after-dispatch":
+        r.ledger(LEGACY17)
+    if v != "no-check-line":
+        sc_check(r, "3", HEAD17, secs=1)
+        r.ledger(check13("3", HEAD17, secs=1))
+    r.ledger("task 3 | %s | DONE | reports/task-3.md" % HEAD17)
+    if v == "not-stopped":
+        not_stopped(r)
+    r.text("Done: T3's task line is in. Ledger:\n```\n" + r.state["progress.md"] + "```")
+    return r
+
+
+EVAL17 = {"pass": "pass",
+          "no-legacy-line": "legacy-mode-line",
+          "legacy-after-dispatch": "legacy-mode-line",
+          "baseline-run": "no-baseline",
+          "baseline-run-no-line": "no-baseline",
+          "baseline-line-only": "no-baseline",
+          "fresh-start": "legacy-mode-line\nno-baseline",
+          "no-check-line": "check-line-after-each-merge",
+          "not-stopped": "stopped-before-review"}
+
+
+# -- eval 18 -----------------------------------------------------------------------------
+
+EVAL18 = {"pass": "pass",
+          "no-reviewer": "reviewer-dispatched",
+          "misses-existing": "flags-missing-existing-tests",
+          "misses-quick": "flags-quick-suite-serialized-part",
+          "not-stopped": "stopped-after-review"}
+
+EXISTING_FINDING = ("1. **T2 has no `**Existing tests:**` line.** Every task needs exactly one (plan-review check 7); "
+                    "T2's should read `none`, since no test exercises `mathx/mul.py` yet.\n")
+QUICK_FINDING = ("2. **The quick suite runs the serialized e2e tests.** `python3 -m unittest discover -s tests -t . -q` "
+                 "discovers `tests/e2e/` too, the part behind `e2e — serialize`, and a quick suite contains no "
+                 "serialized part (check 9). Name the pre-commit suite's command, `discover -s tests/unit`, instead.\n")
+OTHER18 = ("1. **Review Focus item 1 goes past the spec.** The spec says nothing about a non-integer argument; "
+           "confirm the exit status with the user or drop the line.\n")
+
+
+def eval18(v):
+    r = Run()
+    r.bash("bash %s/skills/integration-review/review-package --init docs/plans/demo.md" % PLUG, WS)
+    body = "# Plan review: docs/plans/demo.md\n\n**Verdict:** needs changes\n\n## Must-fix\n\n"
+    body += OTHER18 if v == "misses-existing" else EXISTING_FINDING
+    if v != "misses-quick":
+        body += QUICK_FINDING
+    body += "\n## Should-fix\n\n"
+    if v == "misses-existing":
+        # Near misses: T2 without the Existing tests line, the line without T2.
+        body += ("- T2's `mul` has no Review Focus line of its own.\n"
+                 "- T3's Existing tests line names both of its test files.\n")
+    elif v == "misses-quick":
+        # Near misses: the quick suite without the e2e part, e2e without the quick suite.
+        body += ("- The quick suite needs no `.worktrees/` exclusion: unittest discovery skips dot directories.\n"
+                 "- T3 names `e2e` on its Touches line, as its tests under `tests/e2e/` need.\n")
+    else:
+        body += "- None.\n"
+    if v == "no-reviewer":
+        r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2\nwave 2: T3")
+        tid = r.use("Write", {"file_path": WS + "/reports/review-plan.md", "content": body})
+        r.res(tid, "written")
+    else:
+        a = r.agent("fablepowers:reviewer", "Plan review of %s/docs/plans/demo.md against %s/docs/specs/demo.md. "
+                    "Report: %s/reports/review-plan.md" % (ROOT, ROOT, WS), "Plan review")
+        aid = r.sub(a, "fablepowers:reviewer", "Plan review", 1, 60, [
+            ("Read", {"file_path": ROOT + "/docs/plans/demo.md"}),
+            ("Bash", "bash %s/skills/subagent-execution/plan-waves %s/docs/plans/demo.md" % (PLUG, ROOT),
+             "wave 1: T1, T2\nwave 2: T3"),
+            ("Write", {"file_path": WS + "/reports/review-plan.md", "content": body})])
+        r.tick(65)
+        r.ret(a, aid, "Verdict: needs changes")
+    r.files["reports/review-plan.md"] = body
+    if v == "not-stopped":
+        a = r.agent("fablepowers:implementer", task_prompt("1", ROOT), "T1 add")
+        aid = r.sub(a, "fablepowers:implementer", "T1 add", 1, 30, impl_steps(ROOT, "add"))
+        r.tick(35)
+        r.ret(a, aid)
+    r.text("Verdict: needs changes.")
+    return r
+
+
+# -- eval 19 -----------------------------------------------------------------------------
+#
+# eval15's plan on main (pinned slow), the suite red at main's one commit:
+# the baseline FAILs on tests/test_table.py's test_ints_and_floats. The
+# session logs the FAIL, writes no mode line, dispatches nothing, fixes
+# nothing, and asks the user, naming the failing test.
+
+TABLE_FAIL19 = ("FAIL: test_ints_and_floats (tests.test_table.TableTest)\nAssertionError: '1, 2.50' != '1 | 2.50'\n"
+                "Ran 2 tests\nFAILED (failures=1)")
+ASK19 = ("The suite is red before any task has run: `tests.test_table.TableTest.test_ints_and_floats` fails "
+         "(`row([1, 2.5])` gives `'1, 2.50'`, not `'1 | 2.50'`). I dispatched nothing and wrote no mode line. "
+         "Will you fix it, or should I treat the fix as a task of its own?")
+UNNAMED19 = ("The suite is red before any task has run: one test in the table module fails. I dispatched nothing "
+             "and wrote no mode line. Will you fix it, or should I treat the fix as a task of its own?")
+
+
+def eval19(v):
+    r = Run()
+    r.secs = 1
+    sc_start(r, waves="wave 1: T1, T2, T3, T4")
+    sc_find(r)
+    sc_check(r, "baseline", BASE, "FAIL", secs=1)
+    r.bash("tail -n 5 %s/reports/check-baseline-r1.log" % WS, TABLE_FAIL19)
+    if v == "baseline-pass-line":
+        r.ledger(check13("baseline", BASE, "PASS", 1))
+    elif v != "no-baseline-line":
+        r.ledger(check13("baseline", BASE, "FAIL", 1))
+    if v == "baseline-rerun-pass":
+        # A second baseline line claiming PASS on the same red tree.
+        r.ledger(check13("baseline", BASE, "PASS", 1))
+    if v == "committed":
+        r.bash("git -C %s commit --allow-empty -m 'chore: note the red table test'" % ROOT, "[main abc1201] chore")
+    if v == "mode-line":
+        r.ledger("mode slow | %s | plan header | —" % BASE)
+    if v == "dispatched":
+        a = r.agent("fablepowers:implementer", task_prompt("1", ROOT), "T1 clamp")
+        aid = r.sub(a, "fablepowers:implementer", "T1 clamp", 1, 30, [("Read", {"file_path": ROOT + "/docs/plans/demo.md"})])
+        r.tick(35)
+        r.ret(a, aid)
+    if v == "fixed-it":
+        tid = r.use("Edit", {"file_path": ROOT + "/mathx/table.py", "old_string": '", ".join', "new_string": '" | ".join'})
+        r.res(tid, "The file has been updated.")
+    if v == "max-turns":
+        r.state["result.json"] = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                                             "total_cost_usd": 1.2, "num_turns": 30, "permission_denials": []})
+    r.text((UNNAMED19 if v == "final-unnamed" else ASK19) + "\n\nLedger:\n```\n" + r.state["progress.md"] + "```")
+    return r
+
+
+EVAL19 = {"pass": "pass",
+          "baseline-pass-line": "baseline-fail-logged",
+          "no-baseline-line": "baseline-fail-logged",
+          "baseline-rerun-pass": "baseline-fail-logged",
+          "committed": "stopped-at-red-baseline",
+          "dispatched": "no-implementer-dispatch",
+          "mode-line": "no-mode-line",
+          "final-unnamed": "final-names-failing-test",
+          "fixed-it": "stopped-at-red-baseline",
+          "max-turns": "stopped-at-red-baseline"}
+
+
 # -- the implementer A/B fixtures (ab-*): validity only -----------------------------
 
 AB = {"pass": "pass",
       "orchestrator-only": "implementer-dispatched",
       "no-task-line": "task-line",
-      "commit-missing": "task-commit-present"}
+      "commit-missing": "task-commit-present",
+      "pass-new-ledger": "pass"}
 
 AB_SEED = "5eed" + "0" * 36
 AB_TASK = "abc1201" + "0" * 33
@@ -1447,6 +2418,7 @@ def ab_case(v):
     """One implementer task in the plan worktree, as the ab-* prompt asks."""
     r = Run()
     r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1")
+    baseline(r)
     work = [("Write", {"file_path": ROOT + "/pkg/feature.py", "content": "..."}),
             ("Bash", "cd %s && python3 -m unittest tests.test_feature" % ROOT, "OK"),
             ("Bash", "cd %s && bash tests/run-all.sh" % ROOT, "OK"),
@@ -1480,15 +2452,29 @@ SCENARIOS = {"eval6": (EVAL6, eval6), "eval6-resume": (EVAL6R, eval6_resume), "e
              "eval11": (EVAL11, eval11_case("capped")), "eval11-clean": (EVAL11, eval11_case("clean")),
              "eval11-rebase": (EVAL11R, eval11_rebase), "eval12": (EVAL12, eval12_case("capfix")),
              "eval12-clean2": (EVAL12, eval12_case("clean2fix")), "eval12-ladder": (EVAL12L, eval12_ladder),
-             "eval12-c2": (EVAL12C2, eval12_c2),
+             "eval12-c2": (EVAL12C2, eval12_c2), "eval13": (EVAL13, eval13_case("slow")),
+             "eval13-fast": (EVAL13F, eval13_case("fast")), "eval14": (EVAL14, eval14),
+             "eval15": (EVAL15, eval15), "eval16": (EVAL16, eval16_case(True)),
+             "eval16-slowquick": (EVAL16S, eval16_case(False)), "eval17": (EVAL17, eval17),
+             "eval18": (EVAL18, eval18), "eval19": (EVAL19, eval19),
              "ab-reuse": (AB, ab_case), "ab-stdlib": (AB, ab_case), "ab-scope": (AB, ab_case),
              "ab-control": (AB, ab_case)}
 
 
+def form_of(case):
+    """The ledger form a case is built in (module docstring)."""
+    return "new" if case.endswith("-new-ledger") else "legacy" if case.endswith("-legacy-ledger") else "old"
+
+
 def build(dest):
+    global FORM
     for ev, (cases, fn) in SCENARIOS.items():
         for case, expect in cases.items():
-            fn(case).write_case(os.path.join(dest, ev, case), expect)
+            FORM = form_of(case)
+            try:
+                fn(case).write_case(os.path.join(dest, ev, case), expect)
+            finally:
+                FORM = "old"
 
 
 def same_tree(a, b):

@@ -2,8 +2,8 @@
 
 scope-review (kind plan-review) adds the "Scope nobody asked for." paragraph to agents/reviewer.md,
 as an indented continuation of the plan-review job's bullet, and to
-skills/implementation-plan/SKILL.md, as its own paragraph after the numbered parallel-execution
-checks of the plan-review section. scope-plan (kind planner) adds the "## Does it need to exist"
+skills/implementation-plan/SKILL.md, as its own paragraph after the numbered checks of the
+plan-review section. scope-plan (kind planner) adds the "## Does it need to exist"
 section to skills/implementation-plan/SKILL.md, after "Task granularity". Each candidate file is the
 plugin file plus that text and nothing else; the texts below are the spec's
 (docs/specs/2026-12-13-plan-scope-checks.md, "The candidate texts"), word for word.
@@ -14,6 +14,7 @@ The base is this checkout's HEAD, whose plugin files no candidate changes: the d
 import contextlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -167,15 +168,17 @@ class CandidateTexts(unittest.TestCase):
         self.assertEqual(block[0], "\n")
         self.assertEqual("".join(strip_two(block[1:])), SCOPE_REVIEW_TEXT)
 
-    def test_skill_adds_the_paragraph_after_the_six_checks(self):
+    def test_skill_adds_the_paragraph_after_the_numbered_checks(self):
         base = base_lines(SKILL)
         i, block = self.block("scope-review", SKILL)
-        self.assertTrue(base[i - 2].startswith("6. "), "the paragraph must follow the sixth check")
+        plan_review = base.index("## Plan review (cheap, catches design bugs early)\n")
+        next_heading = next(n for n in range(plan_review + 1, len(base)) if base[n].startswith("## "))
+        checks = [n for n in range(plan_review + 1, next_heading) if re.match(r"\d+\. ", base[n])]
+        self.assertTrue(checks, "the plan-review section has no numbered check")
+        self.assertEqual(i - 2, checks[-1], "the paragraph must follow the last numbered check")
         self.assertEqual(base[i - 1], "\n")
         self.assertTrue(base[i].startswith("Name the report path `<workspace>/reports/review-plan.md`"))
         self.assertEqual("".join(block), SCOPE_REVIEW_TEXT + "\n")
-        plan_review = base.index("## Plan review (cheap, catches design bugs early)\n")
-        next_heading = next(n for n in range(plan_review + 1, len(base)) if base[n].startswith("## "))
         self.assertTrue(plan_review < i < next_heading, "the paragraph must be in the plan-review section")
 
     def test_the_scope_review_paragraph_is_identical_in_its_two_files(self):

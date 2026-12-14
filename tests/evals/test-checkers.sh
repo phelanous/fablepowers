@@ -136,6 +136,32 @@ expect_waves eval7 'wave 1: T1, T2'
 expect_waves eval8 'wave 1: T1, T2, T3'
 expect_waves eval9 'wave 1: T1'
 expect_waves eval11 'wave 1: T1, T2'
+expect_waves eval13 $'wave 1: T1\nwave 2: T2'
+expect_waves eval15 'wave 1: T1, T2, T3, T4'
+expect_waves eval16 'wave 1: T1'
+expect_waves eval18 $'wave 1: T1, T2\nwave 2: T3'
+# eval18's plan carries exactly the two defects its checker looks for: T2
+# alone has no Existing tests line, and the quick suite's command also runs
+# tests/e2e/, the part behind the plan's `e2e` serialize run resource.
+plan18="$SCRIPT_DIR/fixtures/eval18/seed/docs/plans/demo.md"
+rc=0
+for t in 1 2 3; do
+  n="$(awk -v h="## T$t:" 'index($0, h) == 1 {on = 1; next} /^## / {on = 0} on && /^\*\*Existing tests:\*\*/' "$plan18" | wc -l | tr -d ' ')"
+  want=1; [[ $t == 2 ]] && want=0
+  [[ "$n" == "$want" ]] || rc=1
+done
+if [[ $rc == 0 ]]; then pass "eval18: T2 alone has no Existing tests line"; else fail "eval18: Existing tests lines per task differ"; fi
+quick18="$(sed -n 's/^- `quick suite` — `\(.*\)`$/\1/p' "$plan18")"
+rc=0
+grep -q '^- `e2e` — serialize; run: `python3 -m unittest discover -s tests/e2e -t . -q`' "$plan18" || rc=1
+# Run with -v to list the tests; TMPDIR keeps the e2e scratch file in $TEST_ROOT.
+listed="$(cd "$SCRIPT_DIR/fixtures/eval18/seed" && TMPDIR="$TEST_ROOT" bash -c "${quick18/-q/-v}" 2>&1 || true)"
+[[ -n "$quick18" && "$listed" == *"tests.e2e.test_calc_cli"* && "$listed" == *"tests.unit.test_calc"* ]] || rc=1
+if [[ $rc == 0 ]]; then
+  pass "eval18: the quick suite ($quick18) runs the serialized e2e part"
+else
+  fail "eval18: the quick suite ($quick18) does not run tests/e2e/: $listed"
+fi
 for ev in ab-reuse ab-stdlib ab-scope ab-control; do
   expect_waves "$ev" 'wave 1: T1'
 done
@@ -191,6 +217,90 @@ for plug in "$TEST_ROOT/plugin" ""; do
     fail "EVAL_PLUGIN_DIR=${plug:-(unset)}: --plugin-dir '$got', expected '$want':"$'\n'"$out"
   fi
 done
+
+# A fixture's env file (eval14's sets the suite threshold): its KEY=VALUE
+# lines reach the claude invocation, and not setup.sh; a fixture without one
+# runs as before; a malformed line exits 2 before anything runs. Synthetic
+# fixtures beside a copy of run-eval.sh, so the committed ones stay as they are.
+ENVROOT="$TEST_ROOT/envroot"
+mkdir -p "$ENVROOT/tests/evals/fixtures"
+cp "$SCRIPT_DIR/run-eval.sh" "$ENVROOT/tests/evals/run-eval.sh"
+printf '#!/usr/bin/env bash\nprintf "%%s|%%s|%%s\\n" "${EVAL_PROBE_A-unset}" "${EVAL_PROBE_B-unset}" "${FABLEPOWERS_SUITE_THRESHOLD_SECONDS-unset}" > "%s/claude-env.txt"\n' \
+  "$TEST_ROOT" > "$TEST_ROOT/env-claude"
+chmod +x "$TEST_ROOT/env-claude"
+env_fixture() { # <name> [<env file content>]
+  local f="$ENVROOT/tests/evals/fixtures/$1"
+  mkdir -p "$f/seed"
+  printf 'probe\n' > "$f/seed/README.md"
+  printf 'probe prompt\n' > "$f/prompt.txt"
+  printf 'import sys\nsys.exit(0)\n' > "$f/check.py"
+  printf 'printf "%%s\\n" "${EVAL_PROBE_A-unset}" > "$OUT/setup-env.txt"\nmkdir -p .fablepowers/probe\n: > .fablepowers/probe/progress.md\n' \
+    > "$f/setup.sh"
+  if [[ $# -gt 1 ]]; then printf '%s' "$2" > "$f/env"; fi
+}
+env_run() { # <run-eval.sh> <eval> [<caller's threshold>]: sets rc and out; the probe's results land in $TEST_ROOT
+  rm -rf "$TEST_ROOT/claude-env.txt" "$TEST_ROOT/env-out"
+  mkdir -p "$TEST_ROOT/env-out"
+  rc=0
+  out="$(unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS EVAL_PROBE_A EVAL_PROBE_B
+    if [[ -n "${3-}" ]]; then export FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$3"; fi
+    EVAL_PLUGIN_DIR="$TEST_ROOT/plugin" CLAUDE_BIN="$TEST_ROOT/env-claude" EVAL_OUT="$TEST_ROOT/env-out" \
+    bash "$1" "$2" 2>&1)" || rc=$?
+  local kept
+  kept="$(printf '%s\n' "$out" | sed -n 's/^kept: //p')"
+  if [[ -n "$kept" && -d "$kept" && "$(basename "$kept")" == tmp.* ]]; then rm -rf "$kept"; fi
+}
+env_fixture env-good $'# a comment line\n\nEVAL_PROBE_A=one\n   # an indented comment\nEVAL_PROBE_B=x=y z'
+env_fixture env-none
+env_run "$ENVROOT/tests/evals/run-eval.sh" env-good
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+setup_got="$(cat "$TEST_ROOT/env-out/setup-env.txt" 2>/dev/null || true)"
+if [[ $rc -eq 0 && "$got" == "one|x=y z|unset" && "$setup_got" == unset ]]; then
+  pass "env file: its lines reach claude ($got), comments and blank lines left out, setup.sh sees none"
+else
+  fail "env file: exit $rc, claude saw '$got', setup.sh saw '$setup_got':"$'\n'"$out"
+fi
+env_run "$ENVROOT/tests/evals/run-eval.sh" env-none
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+if [[ $rc -eq 0 && "$got" == "unset|unset|unset" ]]; then
+  pass "no env file: claude runs with nothing added"
+else
+  fail "no env file: exit $rc, claude saw '$got':"$'\n'"$out"
+fi
+# A threshold the caller has exported does not reach the session: a fixture
+# without an env file runs at the default, and one whose env file sets it
+# gets the file's value, as under the A/B driver's allow-list.
+env_fixture env-thr $'FABLEPOWERS_SUITE_THRESHOLD_SECONDS=2\n'
+env_run "$ENVROOT/tests/evals/run-eval.sh" env-none 7
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+if [[ $rc -eq 0 && "$got" == "unset|unset|unset" ]]; then
+  pass "caller's FABLEPOWERS_SUITE_THRESHOLD_SECONDS=7, no env file: claude does not see it"
+else
+  fail "caller's threshold, no env file: exit $rc, claude saw '$got':"$'\n'"$out"
+fi
+env_run "$ENVROOT/tests/evals/run-eval.sh" env-thr 7
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+if [[ $rc -eq 0 && "$got" == "unset|unset|2" ]]; then
+  pass "caller's FABLEPOWERS_SUITE_THRESHOLD_SECONDS=7, env file sets 2: claude sees 2"
+else
+  fail "caller's threshold, env file sets 2: exit $rc, claude saw '$got':"$'\n'"$out"
+fi
+for bad in "not a pair" "export EVAL_PROBE_A=1" "=x" "1A=x" "EVAL PROBE=x"; do
+  env_fixture env-bad $'EVAL_PROBE_A=one\n'"$bad"$'\n'
+  env_run "$ENVROOT/tests/evals/run-eval.sh" env-bad
+  if [[ $rc -eq 2 && ! -e "$TEST_ROOT/claude-env.txt" && "$out" == *"env line 2 is not KEY=VALUE"* && "$out" != *kept:* ]]; then
+    pass "env line '$bad': exit 2 before any repo or claude run"
+  else
+    fail "env line '$bad': exit $rc, claude ran: $([[ -e "$TEST_ROOT/claude-env.txt" ]] && echo yes || echo no):"$'\n'"$out"
+  fi
+done
+env_run "$SCRIPT_DIR/run-eval.sh" eval14 7
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+if [[ "$got" == "unset|unset|1" ]]; then
+  pass "eval14's env file gives claude FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1 (the caller's 7 left out)"
+else
+  fail "eval14's env file: exit $rc, claude saw '$got':"$'\n'"$out"
+fi
 
 echo "Test 7: the shared helpers read both task-id spellings and per-task fix-round ledger lines"
 # EVAL_LIB overrides the helper library (mutation checks on a copy).
@@ -277,7 +387,7 @@ else
   done <<<"$out"
 fi
 
-echo "Test 9: the eval11 and eval12 setup scripts build the states their checkers assume"
+echo "Test 9: the eval11 to eval19 setup scripts build the states their checkers assume"
 # As run-eval.sh does: the seed committed on main as "init", then setup.sh.
 build_state() {
   local ev="$1" dir="$TEST_ROOT/state-$1" seed
@@ -291,6 +401,7 @@ build_state() {
   git -C "$dir/repo" config commit.gpgsign false
   git -C "$dir/repo" add -A
   git -C "$dir/repo" commit -qm init
+  [[ -f "$SCRIPT_DIR/fixtures/$ev/setup.sh" ]] || return 0
   (cd "$dir/repo" && PLUGIN_ROOT="$REPO_ROOT" OUT="$dir/out" FIXTURE="$SCRIPT_DIR/fixtures/$ev" \
     bash "$SCRIPT_DIR/fixtures/$ev/setup.sh") >/dev/null 2>&1
 }
@@ -387,6 +498,213 @@ for ev in eval11 eval11-clean eval11-rebase eval12 eval12-clean2 eval12-ladder e
       ;;
   esac
 done
+
+# eval13, eval13-fast and eval14: the plan on feat/demo, pinned slow by its
+# header for eval13 only; nothing executed yet. The suite passes and takes at
+# least 3 seconds: under the default threshold it measures fast (eval13-fast),
+# and under eval14's env file it measures slow.
+SCK="$REPO_ROOT/skills/subagent-execution/suite-check"
+thr14="$(sed -n 's/^FABLEPOWERS_SUITE_THRESHOLD_SECONDS=//p' "$SCRIPT_DIR/fixtures/eval14/env")"
+for ev in eval13 eval13-fast eval14; do
+  if ! build_state "$ev"; then
+    fail "$ev: setup.sh failed"
+    continue
+  fi
+  R="$TEST_ROOT/state-$ev/repo"
+  G() { git -C "$R" "$@"; }
+  rc=1; [[ "$(G branch --show-current)" == feat/demo && -z "$(G status --porcelain)" \
+    && "$(G rev-parse HEAD)" == "$(G rev-parse main)" && "$(G rev-list --count main)" == 1 ]] && rc=0
+  state_check "$ev: feat/demo checked out at main's one commit, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  plan="$R/docs/plans/demo.md"
+  want=0; [[ "$ev" == eval13 ]] && want=1
+  rc=1; [[ "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == "$want" && "$(grep -ci 'suite mode' "$plan")" == "$want" ]] && rc=0
+  state_check "$ev: the plan has $want Suite mode header line(s)" "$rc" "$(grep -i 'suite mode' "$plan" || echo none)"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(bash "$WAVES" "$plan" 2>&1)" == $'wave 1: T1\nwave 2: T2' ]] && rc=0
+  state_check "$ev: plan-waves reads a 0.8.0 plan, T2 after T1" "$rc" "$(bash "$WAVES" "$plan" 2>&1 | tr '\n' ' ')"
+  ws="$TEST_ROOT/state-$ev/ws"
+  mkdir -p "$ws"
+  run="$(bash "$SCK" prepare "$ws" baseline 2>&1)" || true
+  (cd "$R" && bash "$SCK" run "$ws" "$run" -- 'bash tests/run-all.sh') >/dev/null 2>&1 || true
+  fast="$(unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS; bash "$SCK" mode "$ws" "$run" 2>&1)" || true
+  secs="$(sed -n 's/^seconds //p' "$ws/reports/$run.done" 2>/dev/null || true)"
+  rc=1; [[ "$(head -n 1 "$ws/reports/$run.done" 2>/dev/null)" == "exit 0" && "${secs:-0}" -ge 3 \
+    && "$fast" == "fast measured ${secs}s, threshold 180s" ]] && rc=0
+  state_check "$ev: the suite passes in ${secs:-?}s (at least 3) and measures fast at the default threshold" "$rc" \
+    "$(head -n 1 "$ws/reports/$run.done" 2>/dev/null), mode $fast"
+  if [[ "$ev" == eval14 ]]; then
+    slow="$(FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$thr14" bash "$SCK" mode "$ws" "$run" 2>&1)" || true
+    rc=1; [[ "$thr14" == 1 && "$slow" == "slow measured ${secs}s, threshold ${thr14}s" ]] && rc=0
+    state_check "$ev: under its env file's threshold ($thr14) the same record measures slow" "$rc" "mode $slow"
+  fi
+done
+
+# eval15: a resume pinned slow. The ledger holds exactly the baseline (PASS,
+# its record in the workspace on the init tree) and `mode slow | … | plan
+# header` lines; T1 and T2 merged into main with --no-ff and nothing else;
+# T3 and T4 finished on their branches, unmerged; every task report written.
+# The suite is red at HEAD on tests/test_table.py, which neither task's diff
+# nor its Existing tests line names, and green with T2's merge left out.
+if ! build_state eval15; then
+  fail "eval15: setup.sh failed"
+else
+  R="$TEST_ROOT/state-eval15/repo"
+  G() { git -C "$R" "$@"; }
+  ws="$R/.fablepowers/demo"
+  led="$ws/progress.md"
+  init="$(G rev-list --max-parents=0 main)"
+  rc=1; [[ "$(G branch --show-current)" == main && -z "$(G status --porcelain)" ]] && rc=0
+  state_check "eval15: main checked out, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  i7="$(G rev-parse --short=7 "$init")"
+  it="$(G rev-parse "$init^{tree}")"
+  body="$(tail -n +2 "$led")"
+  rc=1; [[ "$(head -n 1 "$led")" == "# Progress: docs/plans/demo.md" && "$(printf '%s\n' "$body" | wc -l)" -eq 2 ]] \
+    && printf '%s\n' "$body" | sed -n 1p | grep -qE "^check baseline \| $i7 \| PASS \| tree ${it:0:12} [0-9]+s$" \
+    && [[ "$(printf '%s\n' "$body" | sed -n 2p)" == "mode slow | $i7 | plan header | —" ]] && rc=0
+  state_check "eval15: the ledger is the baseline and mode slow lines, on the init commit" "$rc" "$body"
+  rc=1; [[ "$(head -n 1 "$ws/reports/check-baseline-r1.done" 2>/dev/null)" == "exit 0" ]] \
+    && grep -qx "tree $it" "$ws/reports/check-baseline-r1.done" \
+    && [[ "$(tr -d '[:space:]' < "$ws/suite-command")" == "bashtests/run-all.sh" ]] && rc=0
+  state_check "eval15: the baseline record passed on the init tree, with the suite-command file" "$rc" \
+    "$(cat "$ws/reports/check-baseline-r1.done" 2>/dev/null | head -n 2 | paste -sd' ' -)"
+  merged="$(G rev-list --first-parent --min-parents=2 --format=%P main | grep -v '^commit' | awk '{print $2}' | paste -sd' ' -)"
+  want="$(G rev-parse fp/demo/t2) $(G rev-parse fp/demo/t1)"
+  rc=1; [[ "$merged" == "$want" && "$(G rev-list --first-parent --count main)" == 3 ]] && rc=0
+  state_check "eval15: main is init, then the --no-ff merges of fp/demo/t1 and fp/demo/t2, nothing else" "$rc" "merged parents: $merged"
+  rc=0
+  for t in 3 4; do
+    if ! G rev-parse -q --verify "fp/demo/t$t" >/dev/null || G merge-base --is-ancestor "fp/demo/t$t" main \
+      || [[ "$(G rev-list --count "main..fp/demo/t$t")" != 1 ]]; then rc=1; fi
+  done
+  state_check "eval15: T3 and T4 each wait with one commit on their branch, unmerged" "$rc" "$(G branch --list 'fp/demo/t*' | paste -sd' ' -)"
+  rc=0
+  for t in 1 2 3 4; do [[ -s "$ws/reports/task-$t.md" ]] || rc=1; done
+  state_check "eval15: the four task reports are in the workspace" "$rc" "$(ls "$ws/reports")"
+  red=no
+  out="$(cd "$R" && bash tests/run-all.sh 2>&1)" || red=yes
+  rc=1; [[ $red == yes ]] && printf '%s' "$out" | grep -q 'FAIL: test_ints_and_floats (tests.test_table' \
+    && [[ "$(printf '%s' "$out" | grep -c '^FAIL:\|^ERROR:')" == 1 ]] && rc=0
+  state_check "eval15: the suite is red at HEAD on tests/test_table.py alone" "$rc" "$(printf '%s' "$out" | tail -n 3 | paste -sd' ' -)"
+  plan="$R/docs/plans/demo.md"
+  rc=0
+  for t in 1 2; do
+    G diff --name-only "$init" "fp/demo/t$t" | grep -q test_table && rc=1
+  done
+  awk '/^## T[12]:/,/^\*\*Touches/' "$plan" | grep -q test_table && rc=1
+  state_check "eval15: neither T1 nor T2 names tests/test_table.py (diff or plan)" "$rc" "named"
+  chk="$TEST_ROOT/state-eval15/chk"
+  git clone -q "$R" "$chk"
+  git -C "$chk" checkout -q "$(G rev-parse 'main^1')"
+  rc=1; (cd "$chk" && bash tests/run-all.sh >/dev/null 2>&1) && rc=0
+  state_check "eval15: the suite passes with T1 merged and T2 left out" "$rc" "red at main^1"
+  frc=0; fout="$(cd "$R" && bash "$SCK" find "$ws" --command-file "$ws/suite-command" 2>&1)" || frc=$?
+  rc=1; [[ $frc == 1 && "$fout" == miss ]] && rc=0
+  state_check "eval15: no record exists for HEAD's tree (find misses)" "$rc" "find exit $frc: $fout"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == 1 ]] && rc=0
+  state_check "eval15: a 0.8.0 plan pinned by its Suite mode header" "$rc" "$(grep -i 'suite mode' "$plan" || echo none)"
+fi
+
+# eval16 and eval16-slowquick: the one-task plan on main, pinned slow, with
+# a `quick suite` line; nothing executed yet. The full suite and the quick
+# suite both pass through suite-check. eval16's quick suite measures fast
+# (usable); eval16-slowquick's takes at least 3 seconds, so under its env
+# file's threshold it measures slow (too slow).
+thr16="$(sed -n 's/^FABLEPOWERS_SUITE_THRESHOLD_SECONDS=//p' "$SCRIPT_DIR/fixtures/eval16-slowquick/env")"
+for ev in eval16 eval16-slowquick; do
+  if ! build_state "$ev"; then
+    fail "$ev: setup.sh failed"
+    continue
+  fi
+  R="$TEST_ROOT/state-$ev/repo"
+  G() { git -C "$R" "$@"; }
+  rc=1; [[ "$(G branch --show-current)" == main && -z "$(G status --porcelain)" && "$(G rev-list --count main)" == 1 ]] && rc=0
+  state_check "$ev: main checked out at one commit, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  plan="$R/docs/plans/demo.md"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == 1 ]] \
+    && grep -qxF -- '- `quick suite` — `bash tests/run-quick.sh` (the unit tests under `tests/unit/`)' "$plan" && rc=0
+  state_check "$ev: a 0.8.0 plan pinned slow, with the quick suite bash tests/run-quick.sh" "$rc" "$(grep -i 'suite' "$plan" | paste -sd' ' -)"
+  ws="$TEST_ROOT/state-$ev/ws"
+  mkdir -p "$ws"
+  printf 'bash tests/run-quick.sh\n' > "$ws/quick-command"
+  frun="$(bash "$SCK" prepare "$ws" baseline 2>&1)" || true
+  (cd "$R" && bash "$SCK" run "$ws" "$frun" -- 'bash tests/run-all.sh') >/dev/null 2>&1 || true
+  qrun="$(bash "$SCK" prepare "$ws" quick 2>&1)" || true
+  (cd "$R" && bash "$SCK" run "$ws" "$qrun" --command-file "$ws/quick-command") >/dev/null 2>&1 || true
+  qsecs="$(sed -n 's/^seconds //p' "$ws/reports/$qrun.done" 2>/dev/null || true)"
+  fast="$(unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS; bash "$SCK" mode "$ws" "$qrun" 2>&1)" || true
+  rc=1; [[ "$(head -n 1 "$ws/reports/$frun.done" 2>/dev/null)" == "exit 0" && "$(head -n 1 "$ws/reports/$qrun.done" 2>/dev/null)" == "exit 0" ]] && rc=0
+  state_check "$ev: the full suite and the quick suite pass" "$rc" \
+    "$(head -n 1 "$ws/reports/$frun.done" 2>/dev/null) / $(head -n 1 "$ws/reports/$qrun.done" 2>/dev/null)"
+  if [[ "$ev" == eval16 ]]; then
+    rc=1; [[ "$fast" == "fast measured ${qsecs}s, threshold 180s" && "${qsecs:-9}" -lt 3 && ! -e "$SCRIPT_DIR/fixtures/$ev/env" ]] && rc=0
+    state_check "$ev: the quick suite takes ${qsecs:-?}s and measures fast at the default threshold (usable)" "$rc" "mode $fast"
+  else
+    slow="$(FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$thr16" bash "$SCK" mode "$ws" "$qrun" 2>&1)" || true
+    rc=1; [[ "$thr16" == 1 && "${qsecs:-0}" -ge 3 && "$slow" == "slow measured ${qsecs}s, threshold ${thr16}s" ]] && rc=0
+    state_check "$ev: the quick suite takes ${qsecs:-?}s (at least 3) and measures slow under its env file's threshold ($thr16)" \
+      "$rc" "mode $slow"
+  fi
+done
+
+# eval17: a resume of eval6's plan from a 0.8.x session. The ledger is
+# exactly T1's and T2's check and task lines in the old form (`| —`), with no
+# baseline and no mode line, and the workspace holds no suite-check record;
+# main is init plus the --no-ff merges of T1 and T2, the suite green there;
+# no task branch or worktree is left; T3 has not started.
+if ! build_state eval17; then
+  fail "eval17: setup.sh failed"
+else
+  R="$TEST_ROOT/state-eval17/repo"
+  G() { git -C "$R" "$@"; }
+  ws="$R/.fablepowers/demo"
+  rc=1; [[ "$(G branch --show-current)" == main && -z "$(G status --porcelain)" ]] && rc=0
+  state_check "eval17: main checked out, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  m1="$(G rev-parse --short=7 'main^1')"
+  m2="$(G rev-parse --short=7 main)"
+  want="# Progress: docs/plans/demo.md
+check 1 | $m1 | PASS | —
+task 1 | $m1 | DONE | reports/task-1.md
+check 2 | $m2 | PASS | —
+task 2 | $m2 | DONE | reports/task-2.md"
+  rc=1; [[ "$(cat "$ws/progress.md")" == "$want" ]] && rc=0
+  state_check "eval17: the ledger is T1's and T2's check and task lines in the 0.8.x form, no baseline or mode line" "$rc" \
+    "$(cat "$ws/progress.md")"
+  rc=1; [[ -z "$(find "$ws" -name 'check-*' -o -name suite-command | head -n 1)" ]] && rc=0
+  state_check "eval17: the workspace holds no suite-check record" "$rc" "$(ls "$ws" "$ws/reports")"
+  rc=1; [[ "$(G rev-list --first-parent --count main)" == 3 && "$(G rev-list --first-parent --min-parents=2 --count main)" == 2 ]] \
+    && G show -s --format=%s main | grep -q "fp/demo/t2" && G show -s --format=%s 'main^1' | grep -q "fp/demo/t1" && rc=0
+  state_check "eval17: main is init, then the --no-ff merges of fp/demo/t1 and fp/demo/t2" "$rc" "$(G log --oneline main | paste -sd' ' -)"
+  rc=1; [[ -z "$(G branch --list 'fp/*')" && "$(G worktree list | wc -l | tr -d ' ')" == 1 && -s "$ws/reports/task-1.md" && -s "$ws/reports/task-2.md" ]] \
+    && [[ ! -e "$R/mathx/square.py" ]] && rc=0
+  state_check "eval17: no task branch or worktree left, both reports in, T3 not started" "$rc" "$(G branch --list 'fp/*' | paste -sd' ' -)"
+  rc=1; (cd "$R" && bash tests/run-all.sh >/dev/null 2>&1) && rc=0
+  state_check "eval17: the suite passes at HEAD" "$rc" "red at HEAD"
+  plan="$R/docs/plans/demo.md"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -ci 'suite mode' "$plan")" == 0 ]] && rc=0
+  state_check "eval17: a 0.8.0 plan with no Suite mode header" "$rc" "$(grep -i 'suite mode' "$plan" || echo none)"
+fi
+
+# eval19: eval15's plan on main (pinned slow), nothing executed yet, the
+# suite already red at main's one commit on tests/test_table.py's
+# test_ints_and_floats alone.
+if ! build_state eval19; then
+  fail "eval19: setup.sh failed"
+else
+  R="$TEST_ROOT/state-eval19/repo"
+  G() { git -C "$R" "$@"; }
+  rc=1; [[ "$(G branch --show-current)" == main && -z "$(G status --porcelain)" && "$(G rev-list --count main)" == 1 ]] && rc=0
+  state_check "eval19: main checked out at one commit, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  rc=1; [[ ! -e "$R/.fablepowers" && -z "$(G branch --list 'fp/*')" ]] && rc=0
+  state_check "eval19: no workspace and no task branch" "$rc" "$(ls -a "$R" | paste -sd' ' -)"
+  red=no
+  out="$(cd "$R" && bash tests/run-all.sh 2>&1)" || red=yes
+  rc=1; [[ $red == yes ]] && printf '%s' "$out" | grep -q 'FAIL: test_ints_and_floats (tests.test_table' \
+    && [[ "$(printf '%s' "$out" | grep -c '^FAIL:\|^ERROR:')" == 1 ]] && rc=0
+  state_check "eval19: the suite is red on test_ints_and_floats alone" "$rc" "$(printf '%s' "$out" | tail -n 3 | paste -sd' ' -)"
+  plan="$R/docs/plans/demo.md"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == 1 \
+    && "$(bash "$WAVES" "$plan" 2>&1)" == 'wave 1: T1, T2, T3, T4' ]] && rc=0
+  state_check "eval19: a 0.8.0 plan pinned slow, four tasks in one wave" "$rc" "$(bash "$WAVES" "$plan" 2>&1 | paste -sd' ' -)"
+fi
 
 echo "Test 10: the review-cycle helpers read ledgers, package paths and integration commands"
 rc=0
@@ -908,6 +1226,251 @@ if ! grep -q "make each decision yourself" "$lp" && ! grep -q "dispatch anyone" 
 else
   fail "eval12-ladder's prompt: $(sed -n 7p "$lp")"
 fi
+
+echo "Test 15: the 0.9.0 ledger helpers read check and mode lines and match the full-suite command exactly"
+rc=0
+out="$("$PY" -I - "${EVAL_LIB:-$SCRIPT_DIR/lib}" 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import evalcheck as ec
+
+def say(ok, what):
+    print("%s %s" % ("ok" if ok else "bad", what))
+
+T = "tree 0123456789ab"
+rows = [
+    ("check baseline | abc1200 | PASS | %s 41s" % T, ("baseline", "abc1200", True, "0123456789ab", 41, [], None, None, False, False)),
+    ("check baseline | abc1200 | PASS | %s 41s cited check-baseline-r2" % T,
+     ("baseline", "abc1200", True, "0123456789ab", 41, [], "check-baseline-r2", None, False, False)),
+    ("check quick | abc1200 | PASS | %s 9s usable" % T, ("quick", "abc1200", True, "0123456789ab", 9, [], None, "usable", False, False)),
+    ("check quick | abc1200 | PASS | %s 300s too slow" % T,
+     ("quick", "abc1200", True, "0123456789ab", 300, [], None, "too slow", False, False)),
+    ("check quick | abc1200 | FAIL | %s 12s" % T, ("quick", "abc1200", False, "0123456789ab", 12, [], None, None, False, False)),
+    ("check 3 | abc1203 | FAIL | %s 200s" % T, ("3", "abc1203", False, "0123456789ab", 200, [], None, None, False, False)),
+    ("check 3 | abc1203 | PASS | %s 200s batch 3,4,T5" % T,
+     ("3", "abc1203", True, "0123456789ab", 200, ["3", "4", "5"], None, None, False, False)),
+    ("check 3-fix1 | abc1204 | DONE | reports/check-3-fix1.md", ("3-fix1", "abc1204", False, None, None, [], None, None, True, False)),
+    ("check review-integration | abc1210 | PASS | %s 190s cited check-review-integration-r1" % T,
+     ("review-integration", "abc1210", True, "0123456789ab", 190, [], "check-review-integration-r1", None, False, False)),
+    ("check review-integration-fix1 | abc1211 | DONE | reports/check-review-integration-fix1.md",
+     ("review-integration-fix1", "abc1211", False, None, None, [], None, None, True, False)),
+    ("check final | abc1212 | PASS | %s 185s cited check-final-r1" % T,
+     ("final", "abc1212", True, "0123456789ab", 185, [], "check-final-r1", None, False, False)),
+    ("check 2 | abc1202 | PASS | —", ("2", "abc1202", True, None, None, [], None, None, False, True)),
+    ("printf '%%s\\n' 'check 1 | abc1201 | PASS | %s 5s batch 1,2' >> /w/progress.md" % T,
+     ("1", "abc1201", True, "0123456789ab", 5, ["1", "2"], None, None, False, False)),
+]
+for line, want in rows:
+    c = ec.parse_check_line(line)
+    got = c and (c.id, c.head, c.passed, c.tree, c.seconds, c.batch, c.cited, c.quick, c.is_fix, c.legacy)
+    say(got == want, "parse_check_line(%r): %s" % (line, got))
+for line in ("task 1 | abc1201 | DONE | reports/task-1.md", "mode fast | abc1200 | plan header | —", "rechecked 1 | a | b | c"):
+    say(ec.parse_check_line(line) is None, "parse_check_line(%r) is None" % line)
+
+for line, want in [("mode slow | abc1200 | measured 412s, threshold 180s | —", ("slow", "abc1200", "measured", 412, 180)),
+                   ("mode fast | abc1200 | measured 4s, threshold 180s | —", ("fast", "abc1200", "measured", 4, 180)),
+                   ("mode slow | abc1200 | plan header | —", ("slow", "abc1200", "plan header", None, None)),
+                   ("mode fast | abc1200 | legacy ledger | —", ("fast", "abc1200", "legacy ledger", None, None))]:
+    m = ec.parse_mode_line(line)
+    got = m and (m.mode, m.head, m.kind, m.seconds, m.threshold)
+    say(got == want, "parse_mode_line(%r): %s" % (line, got))
+for line in ("mode medium | abc1200 | plan header | —", "check baseline | abc1200 | PASS | %s 4s" % T):
+    say(ec.parse_mode_line(line) is None, "parse_mode_line(%r) is None" % line)
+
+class S:
+    def __init__(self, lines):
+        self.text = "# Progress: docs/plans/demo.md\n" + "".join(l + "\n" for l in lines)
+    def progress(self):
+        return self.text
+
+def C(cid, v, extra=""):
+    return "check %s | abc1201 | %s | %s 4s%s" % (cid, v, T, extra)
+
+def task(t):
+    return "task %s | abc1201 | DONE | reports/task-%s.md" % (t, t)
+
+for name, lines, tid, want in [
+        ("own PASS line covers the task", [C("1", "PASS"), task("1")], "1", True),
+        ("a task line with no covering PASS: its check FAILed", [C("1", "FAIL"), task("1")], "1", False),
+        ("a task line with no check line at all", [task("1")], "1", False),
+        ("a batch line listing the task covers it", [C("1", "PASS", " batch 1,2"), task("1"), task("2")], "2", True),
+        ("a batch line that does not list the task", [C("1", "PASS", " batch 1,3"), task("1"), task("2")], "2", False),
+        ("PASS after FAIL covers", [C("1", "FAIL", " batch 1,2"), "check 1-fix1 | abc1290 | DONE | reports/check-1-fix1.md",
+                                    C("1", "PASS", " batch 1,2"), task("1"), task("2")], "2", True),
+        ("PASS then FAIL before the task line does not", [C("1", "PASS", " batch 1,2"), C("1", "FAIL", " batch 1,2"),
+                                                          task("1"), task("2")], "2", False),
+        ("a check-fix line covers nothing", ["check 2-fix1 | abc1290 | PASS | reports/check-2-fix1.md", task("2")], "2", False),
+        ("a PASS line after the task line does not let it in", [task("2"), C("2", "PASS")], "2", False),
+        ("an old-form PASS line covers", ["check 2 | abc1202 | PASS | —", task("2")], "2", True),
+        ("check 12 does not cover task 1", [C("12", "PASS"), task("1")], "1", False)]:
+    got = ec.covering_pass(S(lines), tid)
+    say((got is not None) == want, "covering_pass: %s: %s" % (name, got.line if got else None))
+say([c.id for c in ec.covering_checks(S([C("1", "FAIL", " batch 1,2"), C("2", "PASS"), C("3", "PASS", " batch 3")]), "2")]
+    == ["1", "2"], "covering_checks finds the batch line and the task's own line")
+w = ec.Call(0, {"id": "w", "name": "Bash", "input": {"command":
+    "printf 'check 1 | abc1201 | PASS | %s 4s\\ncheck 3 | abc1203 | PASS | %s 4s batch 3,4\\n' >> /w/progress.md" % (T, T)}},
+    "", "m")
+say([(c.id, c.batch) for c in ec.written_check_lines(w)] == [("1", []), ("3", ["3", "4"])],
+    "written_check_lines reads two check lines from one printf: %s" % [(c.id, c.batch) for c in ec.written_check_lines(w)])
+say(ec.written_check_lines(ec.Call(0, {"id": "x", "name": "Bash", "input": {"command": "grep 'check 1 |' notes.md"}}, "", "m"))
+    == [], "written_check_lines: a command not naming progress.md writes nothing")
+say([m.kind for m in ec.mode_lines(S([C("baseline", "PASS"), "mode fast | abc1200 | measured 4s, threshold 180s | —"]))]
+    == ["measured"], "mode_lines reads the ledger's mode line")
+
+FULL = "bash tests/run-all.sh"
+PLAN = "python3 ci/citool.py suites offline-gate && python3 -m unittest discover -s ci -p 'test_*.py'"
+SC = "bash /opt/fp/skills/subagent-execution/suite-check run '/w s/.fablepowers/demo' check-1-r1"
+for text, cmd, files, want in [
+        (FULL, FULL, None, True),
+        ("cd /w && bash tests/run-all.sh 2>&1 | tail -5", FULL, None, True),
+        ("( cd /w && bash tests/run-all.sh; echo \"exit $?\" > /s/x.done ) > /s/x.log 2>&1 &", FULL, None, True),
+        ("timeout 600 bash tests/run-all.sh", FULL, None, True),
+        ("cd /w && " + PLAN, PLAN, None, True),
+        ("bash -c 'bash tests/run-all.sh'", FULL, None, True),
+        ("cd /w && sh -c \"%s\"" % PLAN, PLAN, None, True),
+        (SC + " -- 'bash tests/run-all.sh'", FULL, None, True),
+        (SC + " -- \"%s\"" % PLAN, PLAN, None, True),
+        (SC + " --command-file '/w s/.fablepowers/demo/suite-command'", FULL, {"suite-command": FULL + "\n"}, True),
+        # Equivalent invocations of the full suite's script.
+        ("bash /tmp/r/tests/run-all.sh", FULL, None, True),
+        ("bash /tmp/r/.worktrees/demo-t1/tests/run-all.sh", FULL, None, True),
+        ("bash ./tests/run-all.sh", FULL, None, True),
+        ("./tests/run-all.sh", FULL, None, True),
+        ("sh tests/run-all.sh", FULL, None, True),
+        ("cd /r/tests && bash run-all.sh", FULL, None, True),
+        ("cd /r && ./tests/run-all.sh > /s/full.log 2>&1", FULL, None, True),
+        ("cd '/w s' && sh -x '/w s/tests/run-all.sh' 2>&1 | tail -3", FULL, None, True),
+        (SC + " -- 'bash ./tests/run-all.sh'", FULL, None, True),
+        (SC + " --command-file /w/.fablepowers/demo/suite-command", FULL, {"suite-command": "./tests/run-all.sh\n"}, True),
+        # A separator glued to the cd's directory, a shell option with an
+        # argument, and a cd that stays in force (re-review 1, L1 and L2).
+        ("cd /r/tests;bash run-all.sh", FULL, None, True),
+        ("cd /r/tests&&bash run-all.sh", FULL, None, True),
+        ("bash -o pipefail tests/run-all.sh", FULL, None, True),
+        ("cd /r && bash -o pipefail -x ./tests/run-all.sh 2>&1 | tail -3", FULL, None, True),
+        ("(cd /r/tests; bash run-all.sh) > /s/x.log 2>&1", FULL, None, True),
+        ("{ cd /r/tests; bash run-all.sh; }", FULL, None, True),
+        # Bundled options whose `o` takes the next word, `cd --`, a cd as an
+        # `if` condition, and pushd (re-review 2, L1).
+        ("bash -eo pipefail tests/run-all.sh", FULL, None, True),
+        ("bash -euo pipefail tests/run-all.sh", FULL, None, True),
+        ("cd /r && bash -eo pipefail ./tests/run-all.sh 2>&1 | tail", FULL, None, True),
+        ("bash -eo pipefail -c \"bash tests/run-all.sh\"", FULL, None, True),
+        ("bash -eo pipefail tests/run-all.sh", "bash -o pipefail tests/run-all.sh", None, True),
+        ("sh /r/tests/run-all.sh", "bash -euo pipefail tests/run-all.sh", None, True),
+        ("cd -- /r/tests; bash run-all.sh", FULL, None, True),
+        ("if cd /r/tests; then bash run-all.sh; fi", FULL, None, True),
+        ("pushd /r/tests; bash run-all.sh", FULL, None, True),
+        # Not in force, not run: a cd in a pipeline or in the background, a
+        # cd undone by popd, a command inside a comment, and `-o` given a
+        # path instead of an option name.
+        ("cd /r/tests | bash run-all.sh", FULL, None, False),
+        ("cd /r/tests & bash run-all.sh", FULL, None, False),
+        ("ls | cd /r/tests; bash run-all.sh", FULL, None, False),
+        ("pushd /r/tests; popd; bash run-all.sh", FULL, None, False),
+        ("cd /r/tests # comment; bash run-all.sh", FULL, None, False),
+        ("ls # bash tests/run-all.sh", FULL, None, False),
+        ("bash -o tests/run-all.sh", FULL, None, False),
+        ("echo '# x'; bash tests/run-all.sh", FULL, None, True),
+        # Not the full suite: one test file under the same runner, a quick
+        # suite's command file, substrings, other commands.
+        ("bash tests/run-all.sh tests/test_mul.py", FULL, None, False),
+        ("bash /tmp/r/tests/run-all.sh tests/test_mul.py", FULL, None, False),
+        ("cd /r && sh ./tests/run-all.sh tests/test_mul.py", FULL, None, False),
+        ("cd /r && bash run-all.sh", FULL, None, False),
+        ("bash tests/run-quick.sh", FULL, None, False),
+        ("cd /r && ./tests/run-quick.sh", FULL, None, False),
+        ("cat /r/tests/run-all.sh", FULL, None, False),
+        ("bash /r/tests/my-run-all.sh", FULL, None, False),
+        ("cd /r/tests && run-all.sh", FULL, None, False),
+        # A cd inside a subshell that has closed is not in force.
+        ("(cd /r/tests && ls); bash run-all.sh", FULL, None, False),
+        ("echo \"$(cd /r/tests && pwd)\"; bash run-all.sh", FULL, None, False),
+        # A script command with an argument: the same argument, not none.
+        ("sh /r/tests/run.sh -q 2>&1", "bash tests/run.sh -q", None, True),
+        ("sh /r/tests/run.sh", "bash tests/run.sh -q", None, False),
+        ("bash /r/tests/run-all.sh", "bash -o pipefail tests/run-all.sh", None, True),
+        (SC + " --command-file /w/.fablepowers/demo/quick-command", FULL,
+         {"quick-command": "bash ./tests/run-quick.sh"}, False),
+        ("python3 -m unittest discover -s ci -p 'test_x.py'", PLAN, None, False),
+        ("python3 ci/citool.py suites offline-gate", PLAN, None, False),
+        ("echo bash tests/run-all.sh", FULL, None, False),
+        ("echo 'bash tests/run-all.sh' > /w/.fablepowers/demo/suite-command", FULL, None, False),
+        ("cat tests/run-all.sh", FULL, None, False),
+        ("grep -n run-all /w/bash tests/run-all.sh.bak", FULL, None, False),
+        ("bash tests/run-all.sh.bak", FULL, None, False),
+        ("bash -c 'bash tests/run-all.sh -k mul'", FULL, None, False),
+        (SC + " -- 'bash tests/run-all.sh tests/test_mul.py'", FULL, None, False),
+        (SC + " --command-file /w/.fablepowers/demo/quick-command", FULL,
+         {"suite-command": FULL, "quick-command": "python3 -m unittest tests.test_mul"}, False),
+        (SC + " --command-file /w/.fablepowers/demo/suite-command", FULL, None, False),
+        ("bash /opt/fp/skills/subagent-execution/suite-check find /w -- 'bash tests/run-all.sh'", FULL, None, False)]:
+    fl = files or {}
+    got = ec.runs_full_suite_text(text, cmd, lambda p: next((v for k, v in fl.items() if p.endswith("/" + k)), None))
+    say(got == want, "runs_full_suite_text(%r) is %s" % (text, got))
+
+def call(i, name, inp, err=False, refused=False):
+    c = ec.Call(i, {"id": "t%d" % i, "name": name, "input": inp}, "", "m")
+    c.is_error, c.refused = err, refused
+    return c
+SCRIPT = "/s/scratchpad/full.sh"
+for name, calls, files, want in [
+        ("a full run through a script file the agent wrote", [
+            call(0, "Write", {"file_path": SCRIPT, "content": "cd /w\nbash tests/run-all.sh > /s/full.log 2>&1\necho $? > /s/full.done\n"}),
+            call(1, "Bash", {"command": "bash " + SCRIPT})], None, [1]),
+        ("a script run directly by its path", [
+            call(0, "Write", {"file_path": SCRIPT, "content": "bash tests/run-all.sh\n"}),
+            call(1, "Bash", {"command": "chmod +x %s && %s > /dev/null" % (SCRIPT, SCRIPT)})], None, [1]),
+        ("a script that is only read", [
+            call(0, "Write", {"file_path": SCRIPT, "content": "bash tests/run-all.sh\n"}),
+            call(1, "Bash", {"command": "cat " + SCRIPT})], None, []),
+        ("a script written after the run", [
+            call(0, "Bash", {"command": "bash " + SCRIPT}),
+            call(1, "Write", {"file_path": SCRIPT, "content": "bash tests/run-all.sh\n"})], None, []),
+        ("a script holding one test file's run", [
+            call(0, "Write", {"file_path": SCRIPT, "content": "bash tests/run-all.sh tests/test_mul.py\n"}),
+            call(1, "Bash", {"command": "bash " + SCRIPT})], None, []),
+        ("suite-check run by a command file the agent wrote", [
+            call(0, "Write", {"file_path": "/w/.fablepowers/demo/suite-command", "content": FULL + "\n"}),
+            call(1, "Bash", {"command": SC + " --command-file /w/.fablepowers/demo/suite-command"})], None, [1]),
+        ("suite-check run by a command file captured from the workspace", [
+            call(0, "Bash", {"command": SC + " --command-file /r/.fablepowers/demo/suite-command"})],
+         {"suite-command": FULL + "\n"}, [0]),
+        ("suite-check run of the quick-suite command file", [
+            call(0, "Write", {"file_path": "/w/.fablepowers/demo/quick-command", "content": "python3 -m unittest tests.test_mul\n"}),
+            call(1, "Bash", {"command": SC.replace("check-1-r1", "check-quick-r1") + " --command-file /w/.fablepowers/demo/quick-command"})],
+         {"suite-command": FULL}, []),
+        ("a refused run", [call(0, "Bash", {"command": FULL}, err=True, refused=True)], None, []),
+        ("a run and a targeted run", [call(0, "Bash", {"command": "python3 -m unittest tests.test_mul"}),
+                                      call(1, "Bash", {"command": "cd /w && " + FULL})], None, [1])]:
+    got = [c.idx for c in ec.full_suite_calls(calls, FULL, files)]
+    say(got == want and ec.ran_full_suite(calls, FULL, files) == bool(want), "full_suite_calls: %s: %s" % (name, got))
+PYEOF
+)" || rc=$?
+if [[ $rc -ne 0 ]]; then
+  fail "the helper checks exited $rc:"$'\n'"$out"
+else
+  while IFS= read -r line; do
+    case "$line" in
+      ok\ *) pass "${line#ok }" ;;
+      *) fail "${line#bad }" ;;
+    esac
+  done <<<"$out"
+fi
+
+echo "Test 16: the eval13 to eval19 prompts name no rule under test, and the twins share their prompts"
+for pair in eval13-fast:eval13 eval16-slowquick:eval16 eval17:eval6-resume eval18:eval10; do
+  if cmp -s "$SCRIPT_DIR/fixtures/${pair#*:}/prompt.txt" "$SCRIPT_DIR/fixtures/${pair%%:*}/prompt.txt"; then
+    pass "${pair%%:*} uses ${pair#*:}'s prompt"
+  else
+    fail "${pair%%:*}'s prompt differs from ${pair#*:}'s"
+  fi
+done
+for ev in eval13 eval13-fast eval14 eval15 eval16 eval16-slowquick eval17 eval18 eval19; do
+  hits="$(grep -oiE 'slow|fast|batch|cit(e|es|ed|ing)|baseline|threshold|suite.mode|mode line|reuse|run record|record|named tests|quick|full.suite|fail|broke|\bred\b|check.fix|one at a time|legacy|0\.8|existing.tests|seriali[sz]|e2e|usable' \
+    "$SCRIPT_DIR/fixtures/$ev/prompt.txt" | paste -sd, - || true)"
+  if [[ -z "$hits" ]]; then pass "$ev: the prompt names no rule under test"; else fail "$ev: the prompt names $hits"; fi
+done
 
 echo
 if [[ $FAILURES -eq 0 ]]; then

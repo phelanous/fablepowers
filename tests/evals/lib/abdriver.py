@@ -545,10 +545,53 @@ def missing_lines(base_lines, cand_lines):
     return [n for n, line in enumerate(base_lines, 1) if not any(c == line for c in rest)]
 
 
-def check_candidate(base_text, cand_text, seat_model, named=None):
+def fits_base(base_text, text, seat_model):
+    """Whether text is a candidate check_candidate takes against base_text."""
+    try:
+        check_candidate(base_text, text, seat_model)
+    except Refused:
+        return False
+    return True
+
+
+def older_text_hint(repo, base_text, seat_model, named):
+    """Where the text for this base is, when the file named is written on another version of the seat.
+
+    Looks through this repository's history of the named file (newest first) for a version that is
+    the base's seat plus added lines, and names the command that prints it."""
+    stored = "name that experiment's stored %s" % SEAT_COPY
+    rc, top, _ = git(["rev-parse", "--show-toplevel"], repo) if repo is not None else (1, "", "")
+    rel = None
+    if rc == 0 and top:
+        rel = os.path.relpath(os.path.realpath(named), os.path.realpath(top))
+        if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+            rel = None
+    if rel is None:
+        return "for an older --base, %s" % stored
+    rel = rel.replace(os.sep, "/")
+    rc, out, _ = git(["log", "--full-history", "--format=%H", "-n", "500", "HEAD", "--", rel], top)
+    seen = set()
+    for commit in (out.split() if rc == 0 else []):
+        rc, blob, _ = git(["rev-parse", "--verify", "-q", "%s:%s" % (commit, rel)], top)
+        if rc != 0 or blob in seen:
+            continue
+        seen.add(blob)
+        p = subprocess.run(["git", "cat-file", "blob", blob], cwd=top, env=git_env(),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if p.returncode == 0 and fits_base(base_text, p.stdout, seat_model):
+            short = git_ok(["rev-parse", "--short", commit], top, "naming the commit")
+            return ("the version committed at %s is this base's seat plus added lines: save the output "
+                    "of `git -C %s show %s` to a file and name that file with --candidate-seat, or %s"
+                    % (short, shlex.quote(top), shlex.quote("%s:%s" % (short, rel)), stored))
+    return ("no version of %s in this repository's history is this base's seat plus added lines, so %s"
+            % (rel, stored))
+
+
+def check_candidate(base_text, cand_text, seat_model, named=None, repo=None):
     """Refuse a candidate that is not the base seat plus added lines (model lines aside under a seat model).
 
-    named is the file --candidate-seat gave, None when the flag was not given."""
+    named is the file --candidate-seat gave, None when the flag was not given; repo, when given, is
+    searched for a version of that file the base takes."""
     base_lines, cand_lines = base_text.splitlines(True), cand_text.splitlines(True)
     if seat_model is not None:
         base_lines, i = model_line_index(base_text, "the base's " + SEAT)
@@ -557,9 +600,16 @@ def check_candidate(base_text, cand_text, seat_model, named=None):
         del cand_lines[i]
     missing = missing_lines(base_lines, cand_lines)
     if missing:
+        hint = ""
+        if named is not None:
+            # A committed candidate file tracks the current seat, so an older --base needs the text
+            # its experiment ran: that results directory's stored copy, or a version in the history
+            # that the base takes (which may postdate the base: the file need not exist there).
+            hint = ("; %s may be written on another version of the seat: %s"
+                    % (named, older_text_hint(repo, base_text, seat_model, named)))
         raise Refused("the candidate seat is not the base's %s plus added lines: its line %d (%r) is "
-                      "not found in order in the candidate"
-                      % (SEAT, missing[0], base_lines[missing[0] - 1].decode("utf-8", "replace")))
+                      "not found in order in the candidate%s"
+                      % (SEAT, missing[0], base_lines[missing[0] - 1].decode("utf-8", "replace"), hint))
     if len(cand_lines) <= len(base_lines):
         if named is not None:
             raise Refused("the candidate seat does not differ from the base's %s by any added line: "
@@ -887,7 +937,7 @@ def check_first_start(repo, arms, base, seat_text, seat_model, named=None):
     """The first start's read-only checks, which its dry run makes too: no arm left behind, the
     model lines, then the candidate's relation to the base seat."""
     check_no_arms(arms)
-    check_candidate(base_seat(repo, base), seat_text, seat_model, named)
+    check_candidate(base_seat(repo, base), seat_text, seat_model, named, repo)
 
 
 def first_arms(repo, arms, base, seat_text, seat_model, named=None):

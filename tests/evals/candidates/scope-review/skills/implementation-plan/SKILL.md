@@ -18,6 +18,7 @@ Past-session evidence: code-level plans made implementers transcriptionists and 
 - Public contracts: signatures, types, schemas, API shapes — exact where the seam matters, omitted where it doesn't
 - Invariants and constraints the implementation must preserve (these are what reviews check)
 - **Test obligations:** the observable behaviors that must have a test which fails when the behavior is broken (from the spec's "how we'll know it works")
+- **Existing tests:** exactly one `**Existing tests:** …` line: the existing test files that exercise the code the task touches, or `none`. Test obligations name behaviors; this line names files. In slow mode (see Header) these files, plus every test file the task adds or changes, are the task's **named tests**: what its implementer runs in place of the full suite. `plan-waves` does not validate this line, so older plans stay valid; plan review does.
 - **Depends on:** exactly one `**Depends on:** …` line (see Dependencies and waves)
 - **Touches:** exactly one `**Touches:** …` line (see Parallel safety section)
 
@@ -51,10 +52,15 @@ A `serialize` line is one of two kinds, and its name says which. A **file-conten
 
 The section always includes a `worktree env` line, because a fresh task worktree holds only tracked files: no installed dependencies, `.env` or local config. Write `worktree env — isolate: <setup step or shared path>` (for example "`npm ci` in each worktree" or "symlink `.venv` from the plan worktree"), or `worktree env — none needed` when the suite runs on tracked files alone. While writing it, check that the full-suite command doesn't descend into `.worktrees/`: task worktrees sit inside the plan worktree, and its own check runs while they exist. `.worktrees/` is ignored by git, but a runner or linter that globs `**` without honouring `.gitignore` (default vitest, ESLint flat config, `tsc` with `include: ["**/*"]`) collects other tasks' half-written files. If it would, the plan names the exclusion (`--exclude '.worktrees/**'`, or the project config's ignore list) in the command it gives. pytest and unittest discovery skip dot directories already.
 
-Every implementer runs a full suite before it commits, whatever its task touches, so the full suite's **run resources** bind every task:
+Every implementer runs tests before it commits, whatever its task touches: in fast mode a full suite, in slow mode its named tests plus the quick suite or the affected command when the plan has one (see Header and the lines below). Either way those runs use the full suite's **run resources**, so the run resources bind every task:
 
 - An `isolate` run resource is assigned to every task worktree, not only to the tasks that touch it: each worktree gets its own instance (its own test DB, its own port offset). Write its line accordingly ("test DB per task worktree; the orchestrator assigns port 55440+n to every worktree").
-- A plan whose full suite uses a `serialize` run resource also gives a `pre-commit suite — <command>` line: the full suite without any serialized part, for example `pre-commit suite — pytest -m 'not e2e and not db'`. Each `serialize` run resource the suite uses names how to run its part: `e2e — serialize; run: pytest -m e2e`. Every implementer runs the pre-commit suite before it commits, and a task whose Touches line names a `serialize` run resource also runs that resource's part, while it holds it. So no implementer runs a serialized part it doesn't hold, however many there are: with `e2e` and `test-db` both serialized, a task touching `e2e` runs the pre-commit suite and the e2e part, never the test-db part. The post-merge check still runs the true full suite holding every run resource, so every serialized part runs once per merge. The pre-commit suite and the parts together make up the full suite. The `pre-commit suite` line names a command, not a resource: no Touches line names it. It must not descend into `.worktrees/` either. A `serialize` run resource the suite doesn't use (a CLI login that only a manual step needs) needs no `run:` and no `pre-commit suite` line; say that on its line.
+- A plan whose full suite uses a `serialize` run resource also gives a `pre-commit suite — <command>` line: the full suite without any serialized part, for example `pre-commit suite — pytest -m 'not e2e and not db'`. Each `serialize` run resource the suite uses names how to run its part: `e2e — serialize; run: pytest -m e2e`. In fast mode every implementer runs the pre-commit suite before it commits, and a task whose Touches line names a `serialize` run resource also runs that resource's part, while it holds it. In slow mode no implementer runs a resource's whole `run:` part: it runs a named test that needs a `serialize` run resource only while it holds that resource, so a task whose `**Existing tests:**` files need one names it on its Touches line. So in either mode no implementer runs a serialized part it doesn't hold, however many there are: with `e2e` and `test-db` both serialized, a fast-mode task touching `e2e` runs the pre-commit suite and the e2e part, never the test-db part. The post-merge check still runs the true full suite holding every run resource, so every serialized part runs once per check (in fast mode one check per merge, in slow mode one per batch). The pre-commit suite and the parts together make up the full suite. The `pre-commit suite` line names a command, not a resource: no Touches line names it. It must not descend into `.worktrees/` either. A `serialize` run resource the suite doesn't use (a CLI login that only a manual step needs) needs no `run:` and no `pre-commit suite` line; say that on its line.
+
+Two optional lines tell slow-mode implementers what to run besides their named tests. Like `pre-commit suite`, they name commands, not resources: no Touches line names them.
+
+- `quick suite — <command>`: a fast, broad subset of the suite, for example `quick suite — pytest tests/unit`. When the plan has none, its `pre-commit suite` line is the quick-suite candidate. A quick suite contains no serialized part and does not descend into `.worktrees/`. The orchestrator times it once, and implementers run it only when that run passes within the threshold (`fablepowers:subagent-execution`).
+- `affected tests — <command>`: a command that runs the tests a tool derives from the changed files, with `{base}` standing for the base commit, for example `affected tests — npx jest --changedSince={base}`. The dispatch fills `{base}` in. Name one only when the project already has the tool. Never add a dependency for this; the plan's text may suggest one.
 
 Every task has exactly one `**Touches:**` line, starting in column 0, naming resources from this section, or `none`. Tasks that share a `serialize` resource never run at the same time.
 
@@ -64,14 +70,18 @@ After the tasks, a **Review Focus** section: up to five inputs or failure modes 
 
 ## Plan review (cheap, catches design bugs early)
 
-Before executing, dispatch **one `fablepowers:reviewer`** (fresh context) to review the plan against the spec: contradictions, missing behaviors, contract mismatches between tasks, test obligations that don't actually pin the spec's behaviors, and whether the Review Focus section holds the spec-implied inputs most likely to bite — each assigned to an owning task. The reviewer also makes six parallel-execution checks, each failure a finding:
+Before executing, dispatch **one `fablepowers:reviewer`** (fresh context) to review the plan against the spec: contradictions, missing behaviors, contract mismatches between tasks, test obligations that don't actually pin the spec's behaviors, and whether the Review Focus section holds the spec-implied inputs most likely to bite — each assigned to an owning task. The reviewer also makes ten checks, each failure a finding: six on parallel execution (1–6) and four on what slow-mode implementers run (7–10):
 
 1. Every task has exactly one Depends on line and one Touches line.
 2. No dependency that a shared contract could replace: a task that needs only another task's type, schema, enum or API shape should depend on a pinned contract, not on that task.
 3. The Parallel safety section covers the resources the tasks touch, including the `worktree env` line, and every Touches entry names a resource listed there.
-4. The plan passes `plan-waves`: the reviewer runs `bash "<subagent-execution base dir>/plan-waves" <plan>` itself (from this skill's directory, `../subagent-execution/plan-waves`) and reports a non-zero exit as a finding, quoting its `plan-waves: <kind>: …` stderr lines.
+4. The plan passes `plan-waves`: the reviewer runs `bash "<subagent-execution base dir>/plan-waves" <plan>` itself (from this skill's directory, `../subagent-execution/plan-waves`) and reports a non-zero exit as a finding, quoting its `plan-waves: <kind>: …` stderr lines. The dispatch tells it to call `plan-waves` as written: literal paths, one script call per command, no shell variables and no `$?` (`fablepowers:subagent-execution`, Workspace and ledger: Calling the bundled scripts).
 5. A plan with a `serialize` run resource that the full suite uses names a `pre-commit suite` command that leaves every serialized part out, and each such resource's line names its part's `run:` command; together they make up the full suite. With more than one, no part's command also runs another resource's part. Every `isolate` run resource is assigned to every task worktree.
 6. The full-suite command, and the pre-commit suite when there is one, don't descend into `.worktrees/` (see the `worktree env` paragraph).
+7. Every task has an `**Existing tests:**` line.
+8. A task whose `**Existing tests:**` files need a `serialize` run resource names that resource on its Touches line.
+9. A quick suite contains no serialized part and does not descend into `.worktrees/`.
+10. An affected command uses only a tool the project already has.
 
 **Scope nobody asked for.** For every task, option, config knob, flag and
 abstraction in the plan, find the line of the spec that needs it. One with
@@ -80,7 +90,7 @@ cheap to add, is a finding: name it and say what dropping it saves (the
 task, its test obligations, its review). Rate it should-fix. What the spec
 asks for is never this finding, however optional it looks.
 
-Name the report path `<workspace>/reports/review-plan.md` in the dispatch (workspace: `<toplevel>/.fablepowers/<plan-basename-without-.md>/`, created by `bash "<implementation-plan base dir>/../integration-review/review-package" --init <plan>`). Fix findings, then proceed to `fablepowers:subagent-execution`. This replaces per-task spec review — do it once, up front, where it's cheap.
+Name the report path `<workspace>/reports/review-plan.md` in the dispatch (workspace: `<toplevel>/.fablepowers/<plan-basename-without-.md>/`, created by `bash "<implementation-plan base dir>/../integration-review/review-package" --init <plan>`, called the same way). Fix findings, then proceed to `fablepowers:subagent-execution`. This replaces per-task spec review — do it once, up front, where it's cheap.
 
 ## Header
 
@@ -92,6 +102,9 @@ Name the report path `<workspace>/reports/review-plan.md` in the dispatch (works
 **Architecture:** 2–3 sentences
 **Implementer:** implementer | strict-implementer (default for tasks; a task may override with "Implementer: strict-implementer"; older plans' `opus` / `sonnet-strict` mean the same seats)
 **Max parallel:** 4 (optional; the default is 4)
+**Suite mode:** fast | slow (optional; omit it to let the measured baseline decide)
 ```
 
 **Max parallel** caps the implementer dispatches in flight at once: task implementers, merge fixes and check fixes all count; reviewers and spec-checks don't. Lower it when the machine or the shared resources can't take four.
+
+**Suite mode** pins the mode, `fast` or `slow`. Without it the orchestrator measures the full suite once on the plan branch before the first dispatch and picks slow mode when it takes longer than the threshold (`fablepowers:subagent-execution`). In fast mode every implementer runs the full suite before it commits; in slow mode none does: each runs its named tests plus the quick suite or the affected command when the plan has one, and the orchestrator's checks run the full suite. With the header line the baseline still runs, to prove the suite green.

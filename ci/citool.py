@@ -199,6 +199,7 @@ FORMS = {
     "tests/analysis/test-fixture-privacy.sh": FixtureScan(),
     "tests/scripts/test-session-timeline.sh": Bracket("All tests passed"),
     "tests/subagent-execution/test-plan-waves.sh": Bracket("All plan-waves tests passed."),
+    "tests/subagent-execution/test-suite-check.sh": Bracket("All suite-check tests passed."),
     "tests/evals/test-checkers.sh": Bracket("All eval checker tests passed."),
     "tests/evals/test-ab.sh": Bracket("All A/B tests passed."),
 }

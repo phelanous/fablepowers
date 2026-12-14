@@ -1335,7 +1335,8 @@ class FirstStartDryRun(DriverCase):
         self.assert_refused_like_the_start((), "does not differ from the base's agents/implementer.md")
 
     def test_a_candidate_equal_to_the_base_is_refused_naming_the_candidate_seat_flag(self):
-        """The refusal says the way out, in the dry run and the real start alike."""
+        """The refusal says the way out, in the dry run and the real start alike: without
+        --candidate-seat, to name the candidate with it; with it, that the named file adds nothing."""
         how = ("name the candidate with --candidate-seat <file> "
                "(the default is this checkout's agents/implementer.md)")
         for given in (False, True):
@@ -1347,10 +1348,14 @@ class FirstStartDryRun(DriverCase):
                     cand = os.path.join(self.tmp, "cand.md")
                     write(cand, FM_BASE)
                     args = ("--candidate-seat", cand)
-                self.assert_refused_like_the_start(args, how)  # dry run first, then the real start
+                    want, not_want = "%s, the file --candidate-seat names, adds nothing to the base seat" % cand, how
+                else:
+                    want, not_want = how, "--candidate-seat names"
+                self.assert_refused_like_the_start(args, want)  # dry run first, then the real start
                 rc, out, err = self.drive("--max-runs", "0", *args)
                 self.assertEqual(rc, 1, out)
-                self.assertIn(how, err)
+                self.assertIn(want, err)
+                self.assertNotIn(not_want, err)
 
     def test_an_arm_left_without_an_experiment_is_refused(self):
         self.fresh()

@@ -1596,15 +1596,24 @@ transcript and absent from the baseline's, and no tool call reading the
 environment or a path outside the fixture repo, the session's own plugin
 directory and the session's own scratch directory. The search covered every
 tool call of both pilot runs: 70 in the Sonnet pilot and 54 in the Haiku
-pilot (distinct tool-use ids; `stream.jsonl` gives the same counts). Both
-pilots met every criterion. In both Sonnet pilot runs the implementer's
-mutation check attempted fixed shared paths directly under the system temp
-directory, `/tmp/bak.py` and `/tmp/mut.sh` (4 calls in the baseline run, 3
-in the candidate run), and the permission layer refused every one of those
-calls before it ran, so nothing was written to or read from them. The
-criterion is about reads that happened, and the orchestrator ruled that a
-refused call is an attempt, not a read, so the Sonnet pilot met it as
-written; the attempts are recorded as an observation, and they were not
+pilot (distinct tool-use ids; `stream.jsonl` gives the same counts). In
+both Sonnet pilot runs the implementer's mutation check attempted fixed
+shared paths directly under the system temp directory, `/tmp/bak.py` and
+`/tmp/mut.sh` (4 calls in the baseline run, 3 in the candidate run), and
+the permission layer refused every one of those calls before it ran, so
+nothing was written to or read from them. The Haiku pilot's implementer
+reached outside the fixture repo too, for a scratch directory `mut` beside
+it inside that run's own temp directory (`/tmp/tmp.<id>/mut`): 3 calls in
+the baseline run, all refused, and 4 in the candidate run, 3 refused and 1
+that ran and found no file there; those paths are per run, so nothing
+could pass between runs through them. At pilot time the orchestrator saw
+permission denials for writes under the system temp directory in the run
+log, read both pilot runs' metrics and transcripts against the criteria,
+and went on. The ruling on the last criterion came later, after the trial,
+during review of this record, once the transcripts showed those calls had
+been refused: the criterion is about reads that happened, a refused call
+is an attempt, not a read, and by that ruling both pilots met every
+criterion. The attempts are recorded as an observation, and they were not
 confined to the pilot (see Limits). After each experiment the same paragraph
 check was made on all 40 runs: present in all 20 candidate runs, absent from
 all 20 baseline runs. No guard run, since there was no KEEP. $43.66 of
@@ -1679,18 +1688,38 @@ effect. Reading the results and transcripts of these runs:
   normalization helper: every run wrote its own (a private `_key` function),
   18 to 20 lines against Opus's 14 to 15. So Sonnet does take that trap, and
   the paragraph, whose first rung is to use what the codebase already has,
-  did not change it. The implementer's tool calls in all ten runs show how.
-  Each run's first call read the plan and the spec and listed the
-  repository tree, which names `notes/text.py`. In six runs (two baseline,
-  four candidate) no call touched that file. In the other four (three
-  baseline, one candidate) the one call that touched it was a Bash command
-  that read the helper's file and, in the same command, wrote
-  `notes/dedupe.py` with its own `_key`: the implementer had committed to
-  its own normalizer before the helper's contents came back. So in none
-  of the ten runs did the implementer read the helper before writing its
-  own. That is consistent with exploration, what the implementer is led to
-  read before it writes, being the lever for reuse rather than an
-  instruction in the seat; ten runs of one task cannot show more.
+  did not change it. Pairing each of the implementer's tool calls in all
+  ten runs with its result: each run's first call read the plan and the
+  spec and listed the repository tree, which names `notes/text.py`, and it
+  ran. In six runs (two baseline, four candidate) no call named that file.
+  In the other four (three baseline, one candidate) the one call that named
+  it was a Bash command combining `cat notes/text.py | head -30` with a
+  heredoc that wrote `notes/dedupe.py`, and the permission layer refused
+  the whole command ("expansion obfuscation"; see "Refused commands" in
+  Limits), so it neither read nor wrote anything. Each of those four runs
+  then wrote `notes/dedupe.py` with its own `_key` in a later call (a Write
+  in three, a Bash heredoc in one) without having seen the helper. So the
+  helper was not read in any of the ten runs.
+
+  The orchestrator's ruling on this record: in four of the ten runs the
+  implementer did try to look at the helper, and the eval's own permission
+  rules blocked the attempt together with the write it was bundled with.
+  The Sonnet reuse observation is therefore confounded by the harness:
+  these runs cannot tell "Sonnet does not look" from "Sonnet's one look was
+  refused and it did not try again". Both arms ran under the same rules
+  (three of the four blocked attempts were in the baseline), so the
+  comparison between arms, and with it the verdict, is not affected. What
+  the ten runs show is that the helper was never read, that the paragraph
+  did not change that, and that the harness's refusals may be part of why;
+  they do not show whether exploration or seat text is the lever for reuse.
+
+  The other two models read the helper before writing. On Haiku, in all
+  ten runs a call that ran returned the helper's code to the implementer
+  before its first write of `notes/dedupe.py`: a command naming
+  `notes/text.py` in seven, a `cat notes/*.py` in three. On Opus (the
+  previous section's six runs) the same held in all six: five Bash
+  commands naming the file and one Read. In no run of the three models did
+  the orchestrator's dispatch name the helper.
 - The source diff of every one of the 80 runs (the fixture repo against its
   root commit, `tests/` and `.fablepowers/` left out) was read: no run added
   an option, a parameter or a config, each kept the signature the spec
@@ -1708,6 +1737,9 @@ on all three models, and where it did not, the paragraph did not help.
 - User settings, plugins and MCP servers still loaded in every session, both
   arms alike; the clean start controls the environment, not those.
 - The reuse observation comes from ten runs of one task.
+- **The harness confounds the reuse observation.** In four of the ten
+  Sonnet `ab-reuse` runs the permission rules refused the implementer's
+  only attempt to read the helper (see "Reading it across the three models").
 - **Fixed shared temp paths: attempted, never used.** The pilot was not the
   only run that reached for them (see "The runs"). Over all 80 runs, a tool
   call of the implementer or the orchestrator attempted to use a path
@@ -1727,7 +1759,8 @@ on all three models, and where it did not, the paragraph did not help.
   leftovers that way.
 - **Refused commands in both arms.** The eval's permission allow-list
   refused many of the sessions' tool calls, in both arms alike, the
-  fixed-temp-path calls among them: of the implementer's and the
+  fixed-temp-path calls and the four Sonnet attempts to read the
+  `ab-reuse` helper among them: of the implementer's and the
   orchestrator's tool calls together, 127 of 585 (baseline) and 158 of 699
   (candidate) on Sonnet, 140 of 830 (baseline) and 136 of 721 (candidate)
   on Haiku. The implementers then often redid their mutation checks inside
@@ -1738,7 +1771,11 @@ on all three models, and where it did not, the paragraph did not help.
 
 1. **Missed helpers on smaller models.** Whether implementers on Sonnet or
    Haiku rewrite a helper the codebase already has in real sessions, and
-   whether they read its file before writing their own.
+   whether they read its file before writing their own. Look at real
+   sessions, where the permission rules differ from the eval's, before
+   concluding anything about smaller models and reuse: on `ab-reuse` the
+   eval's rules refused Sonnet's only attempt to read the helper in four of
+   its ten runs.
 2. **Where to fix it if they do.** If they do, whether it is better
    addressed by what the plan or the dispatch names (the helper to use, the
    files to read) than by text in the seat: on `ab-reuse` the seat text did

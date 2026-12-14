@@ -209,9 +209,12 @@ the baseline's does not; and a search of every tool call in both runs finds
 no read outside the fixture repo, the session's own plugin directory and its
 own Claude Code scratchpad under the system temp directory. For a tool call
 that names another path under the system temp directory (a fixed name such
-as `/tmp/bak.py`), first check whether it ran at all: a call the permission
-layer refused has an error tool result and ran nothing, so it is an attempt,
-not a read. Only for a call that ran, check whether it read something an
+as `/tmp/bak.py`), first check whether it ran at all. An error tool result
+is not enough to tell: a call that ran and failed has one too. A call ran
+nothing only when the record holding its tool result carries the
+permission layer's refusal, `"permissionDecision": {"decision": "reject",
+…}`; that call is an attempt, not a read. A call with any other error
+result ran. Only for a call that ran, check whether it read something an
 earlier run could have left there, and record the paths and that judgement
 with the results. Then resume without `--max-runs`.
 

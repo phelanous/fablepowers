@@ -388,8 +388,10 @@ def with_model(text, seat_model, what="the seat"):
     return b"".join(lines)
 
 
-def check_candidate(base_text, cand_text, seat_model):
-    """Refuse a candidate that is not the base seat plus added lines (model lines aside under a seat model)."""
+def check_candidate(base_text, cand_text, seat_model, named=None):
+    """Refuse a candidate that is not the base seat plus added lines (model lines aside under a seat model).
+
+    named is the file --candidate-seat gave, None when the flag was not given."""
     base_lines, cand_lines = base_text.splitlines(True), cand_text.splitlines(True)
     if seat_model is not None:
         base_lines, i = model_line_index(base_text, "the base's " + SEAT)
@@ -403,6 +405,9 @@ def check_candidate(base_text, cand_text, seat_model):
                       "not found in order in the candidate"
                       % (SEAT, missing[0], base_lines[missing[0] - 1].decode("utf-8", "replace")))
     if len(cand_lines) <= len(base_lines):
+        if named is not None:
+            raise Refused("the candidate seat does not differ from the base's %s by any added line: "
+                          "%s, the file --candidate-seat names, adds nothing to the base seat" % (SEAT, named))
         raise Refused("the candidate seat does not differ from the base's %s by any added line; name "
                       "the candidate with --candidate-seat <file> (the default is this checkout's %s)"
                       % (SEAT, SEAT))
@@ -527,21 +532,21 @@ def ensure_arms(repo, arms, results, exp):
     return seat_want
 
 
-def check_first_start(repo, arms, base, seat_text, seat_model):
+def check_first_start(repo, arms, base, seat_text, seat_model, named=None):
     """The first start's read-only checks, which its dry run makes too: no arm left behind, the
     model lines, then the candidate's relation to the base seat."""
     for arm in ARMS:
         if os.path.lexists(os.path.join(arms, arm)):
             raise Refused("%s exists but no experiment.json records it; remove it to start"
                           % os.path.join(arms, arm))
-    check_candidate(base_seat(repo, base), seat_text, seat_model)
+    check_candidate(base_seat(repo, base), seat_text, seat_model, named)
 
 
-def first_arms(repo, arms, base, seat_text, seat_model):
+def first_arms(repo, arms, base, seat_text, seat_model, named=None):
     """First start: build both arms; on a refusal remove what this call built. Returns the pins.
 
     seat_text is the candidate seat as given; both arms get the seat model's line."""
-    check_first_start(repo, arms, base, seat_text, seat_model)  # before any arm is built
+    check_first_start(repo, arms, base, seat_text, seat_model, named)  # before any arm is built
     made_arms = not os.path.lexists(arms)
     baseline, candidate = os.path.join(arms, "baseline"), os.path.join(arms, "candidate")
     try:
@@ -748,7 +753,7 @@ def drive(args):
     limit = settings["cap_usd"] - settings["reserve_usd"]
     if not resuming:  # read-only, so a dry run refuses what the first start would
         seat_text = read_seat(settings["candidate_seat"] or os.path.join(repo, SEAT))
-        check_first_start(repo, arms, base, seat_text, seat_model)
+        check_first_start(repo, arms, base, seat_text, seat_model, settings["candidate_seat"])
     elif "seat_copy" in exp and all(isinstance(exp.get(k), str) for k in PINS):
         stored_seat(results, exp)  # read-only, so a dry run refuses a stored copy the resume would
 
@@ -775,7 +780,7 @@ def drive(args):
                           "directory" % (exp_path, ", ".join(lacking)))
         seat_want = ensure_arms(repo, arms, results, exp)
     else:
-        pins = first_arms(repo, arms, base, seat_text, seat_model)
+        pins = first_arms(repo, arms, base, seat_text, seat_model, settings["candidate_seat"])
         seat_want = hashlib.sha256(with_model(seat_text, seat_model)).hexdigest()
         exp = {"base_commit": base, "claude_version": version,
                "cap_usd": json_number(settings["cap_usd"]), "reserve_usd": json_number(settings["reserve_usd"]),

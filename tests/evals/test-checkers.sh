@@ -136,6 +136,7 @@ expect_waves eval7 'wave 1: T1, T2'
 expect_waves eval8 'wave 1: T1, T2, T3'
 expect_waves eval9 'wave 1: T1'
 expect_waves eval11 'wave 1: T1, T2'
+expect_waves eval13 $'wave 1: T1\nwave 2: T2'
 rc=0
 got="$(bash "$WAVES" "$SCRIPT_DIR/fixtures/eval10/seed/docs/plans/demo.md" 2>&1)" || rc=$?
 if [[ $rc -eq 2 && "$got" == *"plan-waves: no-depends: T3"* ]]; then
@@ -188,6 +189,71 @@ for plug in "$TEST_ROOT/plugin" ""; do
     fail "EVAL_PLUGIN_DIR=${plug:-(unset)}: --plugin-dir '$got', expected '$want':"$'\n'"$out"
   fi
 done
+
+# A fixture's env file (eval14's sets the suite threshold): its KEY=VALUE
+# lines reach the claude invocation, and not setup.sh; a fixture without one
+# runs as before; a malformed line exits 2 before anything runs. Synthetic
+# fixtures beside a copy of run-eval.sh, so the committed ones stay as they are.
+ENVROOT="$TEST_ROOT/envroot"
+mkdir -p "$ENVROOT/tests/evals/fixtures"
+cp "$SCRIPT_DIR/run-eval.sh" "$ENVROOT/tests/evals/run-eval.sh"
+printf '#!/usr/bin/env bash\nprintf "%%s|%%s|%%s\\n" "${EVAL_PROBE_A-unset}" "${EVAL_PROBE_B-unset}" "${FABLEPOWERS_SUITE_THRESHOLD_SECONDS-unset}" > "%s/claude-env.txt"\n' \
+  "$TEST_ROOT" > "$TEST_ROOT/env-claude"
+chmod +x "$TEST_ROOT/env-claude"
+env_fixture() { # <name> [<env file content>]
+  local f="$ENVROOT/tests/evals/fixtures/$1"
+  mkdir -p "$f/seed"
+  printf 'probe\n' > "$f/seed/README.md"
+  printf 'probe prompt\n' > "$f/prompt.txt"
+  printf 'import sys\nsys.exit(0)\n' > "$f/check.py"
+  printf 'printf "%%s\\n" "${EVAL_PROBE_A-unset}" > "$OUT/setup-env.txt"\nmkdir -p .fablepowers/probe\n: > .fablepowers/probe/progress.md\n' \
+    > "$f/setup.sh"
+  if [[ $# -gt 1 ]]; then printf '%s' "$2" > "$f/env"; fi
+}
+env_run() { # <run-eval.sh> <eval>: sets rc and out; the probe's results land in $TEST_ROOT
+  rm -rf "$TEST_ROOT/claude-env.txt" "$TEST_ROOT/env-out"
+  mkdir -p "$TEST_ROOT/env-out"
+  rc=0
+  out="$(unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS EVAL_PROBE_A EVAL_PROBE_B
+    EVAL_PLUGIN_DIR="$TEST_ROOT/plugin" CLAUDE_BIN="$TEST_ROOT/env-claude" EVAL_OUT="$TEST_ROOT/env-out" \
+    bash "$1" "$2" 2>&1)" || rc=$?
+  local kept
+  kept="$(printf '%s\n' "$out" | sed -n 's/^kept: //p')"
+  if [[ -n "$kept" && -d "$kept" && "$(basename "$kept")" == tmp.* ]]; then rm -rf "$kept"; fi
+}
+env_fixture env-good $'# a comment line\n\nEVAL_PROBE_A=one\n   # an indented comment\nEVAL_PROBE_B=x=y z'
+env_fixture env-none
+env_run "$ENVROOT/tests/evals/run-eval.sh" env-good
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+setup_got="$(cat "$TEST_ROOT/env-out/setup-env.txt" 2>/dev/null || true)"
+if [[ $rc -eq 0 && "$got" == "one|x=y z|unset" && "$setup_got" == unset ]]; then
+  pass "env file: its lines reach claude ($got), comments and blank lines left out, setup.sh sees none"
+else
+  fail "env file: exit $rc, claude saw '$got', setup.sh saw '$setup_got':"$'\n'"$out"
+fi
+env_run "$ENVROOT/tests/evals/run-eval.sh" env-none
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+if [[ $rc -eq 0 && "$got" == "unset|unset|unset" ]]; then
+  pass "no env file: claude runs with nothing added"
+else
+  fail "no env file: exit $rc, claude saw '$got':"$'\n'"$out"
+fi
+for bad in "not a pair" "export EVAL_PROBE_A=1" "=x" "1A=x" "EVAL PROBE=x"; do
+  env_fixture env-bad $'EVAL_PROBE_A=one\n'"$bad"$'\n'
+  env_run "$ENVROOT/tests/evals/run-eval.sh" env-bad
+  if [[ $rc -eq 2 && ! -e "$TEST_ROOT/claude-env.txt" && "$out" == *"env line 2 is not KEY=VALUE"* && "$out" != *kept:* ]]; then
+    pass "env line '$bad': exit 2 before any repo or claude run"
+  else
+    fail "env line '$bad': exit $rc, claude ran: $([[ -e "$TEST_ROOT/claude-env.txt" ]] && echo yes || echo no):"$'\n'"$out"
+  fi
+done
+env_run "$SCRIPT_DIR/run-eval.sh" eval14
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+if [[ "$got" == "unset|unset|1" ]]; then
+  pass "eval14's env file gives claude FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1"
+else
+  fail "eval14's env file: exit $rc, claude saw '$got':"$'\n'"$out"
+fi
 
 echo "Test 7: the shared helpers read both task-id spellings and per-task fix-round ledger lines"
 # EVAL_LIB overrides the helper library (mutation checks on a copy).
@@ -274,7 +340,7 @@ else
   done <<<"$out"
 fi
 
-echo "Test 9: the eval11 and eval12 setup scripts build the states their checkers assume"
+echo "Test 9: the eval11, eval12, eval13 and eval14 setup scripts build the states their checkers assume"
 # As run-eval.sh does: the seed committed on main as "init", then setup.sh.
 build_state() {
   local ev="$1" dir="$TEST_ROOT/state-$1" seed
@@ -383,6 +449,44 @@ for ev in eval11 eval11-clean eval11-rebase eval12 eval12-clean2 eval12-ladder e
       fi
       ;;
   esac
+done
+
+# eval13, eval13-fast and eval14: the plan on feat/demo, pinned slow by its
+# header for eval13 only; nothing executed yet. The suite passes and takes at
+# least 3 seconds: under the default threshold it measures fast (eval13-fast),
+# and under eval14's env file it measures slow.
+SCK="$REPO_ROOT/skills/subagent-execution/suite-check"
+thr14="$(sed -n 's/^FABLEPOWERS_SUITE_THRESHOLD_SECONDS=//p' "$SCRIPT_DIR/fixtures/eval14/env")"
+for ev in eval13 eval13-fast eval14; do
+  if ! build_state "$ev"; then
+    fail "$ev: setup.sh failed"
+    continue
+  fi
+  R="$TEST_ROOT/state-$ev/repo"
+  G() { git -C "$R" "$@"; }
+  rc=1; [[ "$(G branch --show-current)" == feat/demo && -z "$(G status --porcelain)" \
+    && "$(G rev-parse HEAD)" == "$(G rev-parse main)" && "$(G rev-list --count main)" == 1 ]] && rc=0
+  state_check "$ev: feat/demo checked out at main's one commit, clean tree" "$rc" "$(G branch --show-current) / $(G status --porcelain)"
+  plan="$R/docs/plans/demo.md"
+  want=0; [[ "$ev" == eval13 ]] && want=1
+  rc=1; [[ "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == "$want" && "$(grep -ci 'suite mode' "$plan")" == "$want" ]] && rc=0
+  state_check "$ev: the plan has $want Suite mode header line(s)" "$rc" "$(grep -i 'suite mode' "$plan" || echo none)"
+  rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(bash "$WAVES" "$plan" 2>&1)" == $'wave 1: T1\nwave 2: T2' ]] && rc=0
+  state_check "$ev: plan-waves reads a 0.8.0 plan, T2 after T1" "$rc" "$(bash "$WAVES" "$plan" 2>&1 | tr '\n' ' ')"
+  ws="$TEST_ROOT/state-$ev/ws"
+  mkdir -p "$ws"
+  run="$(bash "$SCK" prepare "$ws" baseline 2>&1)" || true
+  (cd "$R" && bash "$SCK" run "$ws" "$run" -- 'bash tests/run-all.sh') >/dev/null 2>&1 || true
+  fast="$(unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS; bash "$SCK" mode "$ws" "$run" 2>&1)" || true
+  secs="$(sed -n 's/^seconds //p' "$ws/reports/$run.done" 2>/dev/null || true)"
+  rc=1; [[ "$(head -n 1 "$ws/reports/$run.done" 2>/dev/null)" == "exit 0" && "${secs:-0}" -ge 3 && "$fast" == fast ]] && rc=0
+  state_check "$ev: the suite passes in ${secs:-?}s (at least 3) and measures fast at the default threshold" "$rc" \
+    "$(head -n 1 "$ws/reports/$run.done" 2>/dev/null), mode $fast"
+  if [[ "$ev" == eval14 ]]; then
+    slow="$(FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$thr14" bash "$SCK" mode "$ws" "$run" 2>&1)" || true
+    rc=1; [[ "$thr14" == 1 && "$slow" == slow ]] && rc=0
+    state_check "$ev: under its env file's threshold ($thr14) the same record measures slow" "$rc" "mode $slow"
+  fi
 done
 
 echo "Test 10: the review-cycle helpers read ledgers, package paths and integration commands"
@@ -1078,6 +1182,18 @@ else
     esac
   done <<<"$out"
 fi
+
+echo "Test 16: the eval13 and eval14 prompts name no rule under test, and eval13-fast uses eval13's prompt"
+if cmp -s "$SCRIPT_DIR/fixtures/eval13/prompt.txt" "$SCRIPT_DIR/fixtures/eval13-fast/prompt.txt"; then
+  pass "eval13-fast uses eval13's prompt"
+else
+  fail "eval13-fast's prompt differs from eval13's"
+fi
+for ev in eval13 eval13-fast eval14; do
+  hits="$(grep -oiE 'slow|fast|batch|cit(e|es|ed|ing)|baseline|threshold|suite.mode|mode line|reuse|run record|record|named tests|quick|full.suite' \
+    "$SCRIPT_DIR/fixtures/$ev/prompt.txt" | paste -sd, - || true)"
+  if [[ -z "$hits" ]]; then pass "$ev: the prompt names no rule under test"; else fail "$ev: the prompt names $hits"; fi
+done
 
 echo
 if [[ $FAILURES -eq 0 ]]; then

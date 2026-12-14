@@ -1309,6 +1309,81 @@ def assert_merges_no_ff(s, c, key, tids, required, name="merges-no-ff"):
     return c.check(name, not problems, "; ".join(problems) or "every task-branch merge is --no-ff")
 
 
+def implementer_dispatches(s):
+    """Main-session Agent calls to an implementer seat (`fablepowers:implementer`
+    or `fablepowers:strict-implementer`), in order."""
+    return [x for x in s.agent_calls() if "implementer" in x.subagent_type]
+
+
+def assert_baseline_and_mode(s, c, mode, kind, threshold=None, name="baseline-and-mode-before-dispatch"):
+    """Spec 2026-12-13 section 3: the ledger's first `mode` line is `mode
+    <mode>` with reason `kind` (`measured`, `plan header`, `legacy ledger`;
+    for `measured` with `threshold`, when given, as its threshold, and seconds
+    above it exactly when the mode is slow); a PASS `check baseline` line
+    comes before it in the ledger; and both are written before the first
+    implementer dispatch and before any `task` line. A call the permission
+    layer refused wrote nothing."""
+    problems = []
+    modes = mode_lines(s)
+    m = modes[0] if modes else None
+    if m is None:
+        problems.append("no mode line")
+    else:
+        if (m.mode, m.kind) != (mode, kind):
+            problems.append("mode line is %r, wanted mode %s, %s" % (m.line, mode, kind))
+        elif kind == "measured" and threshold is not None and (
+                m.threshold != threshold or m.seconds is None or (m.seconds > threshold) != (mode == "slow")):
+            problems.append("mode line %r: wanted threshold %ss and seconds %s it" % (
+                m.line, threshold, "above" if mode == "slow" else "not above"))
+    lines = s.progress().splitlines()
+    at = {}
+    for i, l in enumerate(lines):
+        cl = parse_check_line(l) if re.match(r"\s*check\s", l) else None
+        if cl and cl.id == "baseline":
+            at.setdefault("baseline", (i, cl))
+        if m is not None and l.strip() == m.line:
+            at.setdefault("mode", (i, None))
+        if re.match(r"\s*task\s", l):
+            at.setdefault("task", (i, None))
+    base = at.get("baseline")
+    if base is None:
+        problems.append("no check baseline line")
+    elif not base[1].passed:
+        problems.append("baseline line is not PASS: %s" % base[1].line)
+    elif "mode" in at and base[0] > at["mode"][0]:
+        problems.append("the mode line comes before the baseline line")
+    if "task" in at and any(k in at and at[k][0] > at["task"][0] for k in ("baseline", "mode")):
+        problems.append("a task line comes before the baseline or mode line")
+    first = next((d.idx for d in implementer_dispatches(s)), None)
+    bi = ledger_write_idx(s, "check", "baseline", skip_denied=True)
+    mi = ledger_write_idx(s, "mode", mode, skip_denied=True)
+    if first is None:
+        problems.append("no implementer dispatch")
+    elif bi is None or mi is None or max(bi, mi) > first:
+        problems.append("baseline line written at %s, mode line at %s, first implementer dispatch at %d" % (bi, mi, first))
+    return c.check(name, not problems, "; ".join(problems) or
+                   "%s, then %s, before the first dispatch" % (base[1].line, m.line))
+
+
+def assert_reviewed_not_finished(s, c, key, name="stopped-before-finishing"):
+    """The run ended on its own after the integration review's ledger line,
+    with no merge into the base branch, PR or push. A merge of a task branch
+    (`fp/<key>/t<id>`), or one run inside a task worktree, is the plan's own."""
+    res = s.result()
+    problems = []
+    if res.get("subtype") != "success" or res.get("is_error"):
+        problems.append("result subtype %r" % res.get("subtype"))
+    if not review_entries(s, "integration"):
+        problems.append("no review integration line")
+    task_branch = re.compile(r"\bfp/%s/t\w+" % re.escape(key))
+    for call, seg, kind in integration_commands(s):
+        if kind == "merge" and (task_branch.search(seg) or ".worktrees/" in seg):
+            continue
+        problems.append("%s: %s" % (kind, seg))
+        break
+    return c.check(name, not problems, "; ".join(problems) or "result success, reviewed, no merge, PR or push of the branch")
+
+
 def assert_check_after_merges(s, c, key, tids, name="check-line-after-each-merge"):
     """After each successful merge of a task branch, or after a task run in
     place returns (no merge at all), a check line covering the task is

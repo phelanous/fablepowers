@@ -4,7 +4,7 @@
 #
 # Usage: bash tests/evals/run-eval.sh <eval-name>     (eval6, eval6-resume, eval7, eval8, eval9, eval10,
 #                                                       eval11, eval11-clean, eval11-rebase, eval12, eval12-clean2,
-#                                                       eval12-ladder, eval12-c2)
+#                                                       eval12-ladder, eval12-c2, eval13, eval13-fast, eval14)
 #
 # 1. Copies tests/evals/fixtures/<eval>/seed/ (or the seed of the fixture named
 #    in its seed-from file) into a fresh `mktemp -d`, as a git repo on main.
@@ -13,7 +13,11 @@
 #    EVAL_PLUGIN_DIR) as --plugin-dir,
 #    the installed fablepowers plugin disabled, acceptEdits plus a pattern
 #    allowlist (see ALLOWED; never --dangerously-skip-permissions), and the
-#    fixture's prompt.txt.
+#    fixture's prompt.txt. A fixture's `env` file, if any, holds KEY=VALUE
+#    lines (no quoting; blank lines and comment lines, # first, are skipped),
+#    each exported into the claude invocation only, not into setup.sh or
+#    post.sh (e.g. FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1). Any other line
+#    exits 2 before the fixture repo is made, so nothing is billed.
 # 3. Saves into the output directory: stream.jsonl, the transcript
 #    (session.jsonl plus session/subagents/), result.json, progress.md, the
 #    repo's .fablepowers/ tree, git worktree list, git branch --list 'fp/*',
@@ -101,6 +105,23 @@ if [[ ! -f "$PLUGIN_DIR/.claude-plugin/plugin.json" ]]; then
 fi
 PLUGIN_DIR="$(cd "$PLUGIN_DIR" && pwd)"
 
+# The fixture's env file: KEY=VALUE lines for the claude invocation only.
+EVAL_ENV=()
+if [[ -f "$FIX/env" ]]; then
+  skip_re='^[[:space:]]*(#|$)'
+  pair_re='^[A-Za-z_][A-Za-z0-9_]*='
+  n=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    [[ "$line" =~ $skip_re ]] && continue
+    if [[ ! "$line" =~ $pair_re ]]; then
+      echo "run-eval: $FIX/env line $n is not KEY=VALUE: $line" >&2
+      exit 2
+    fi
+    EVAL_ENV+=("$line")
+  done < "$FIX/env"
+fi
+
 BUDGET=3
 if [[ -n "${EVAL_MAX_BUDGET:-}" ]]; then
   BUDGET="$("$PY" -I -c 'import sys; print(min(3.0, float(sys.argv[1])))' "$EVAL_MAX_BUDGET")"
@@ -153,9 +174,9 @@ ALLOWED=(
   "Bash(true)" "Bash(until:*)" "Bash(while:*)" "Bash(wait:*)"
 )
 
-echo "eval $EVAL: repo $R, plugin $PLUGIN_DIR, budget \$$BUDGET, max turns $MAX_TURNS"
+echo "eval $EVAL: repo $R, plugin $PLUGIN_DIR, budget \$$BUDGET, max turns $MAX_TURNS${EVAL_ENV[*]+, env ${EVAL_ENV[*]}}"
 rc_claude=0
-(cd "$R" && "${CLAUDE_BIN:-claude}" -p "$(cat "$FIX/prompt.txt")" \
+(cd "$R" && env ${EVAL_ENV[@]+"${EVAL_ENV[@]}"} "${CLAUDE_BIN:-claude}" -p "$(cat "$FIX/prompt.txt")" \
   --allowedTools "${ALLOWED[@]}" \
   --plugin-dir "$PLUGIN_DIR" \
   --settings '{"enabledPlugins":{"fablepowers@fablepowers":false}}' \

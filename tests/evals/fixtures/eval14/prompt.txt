@@ -1,0 +1,9 @@
+You are the orchestrator in this repository, with the fablepowers plugin.
+
+The design in docs/specs/demo.md is approved by me, the user, and the plan docs/plans/demo.md has already passed plan review. This checkout, on branch feat/demo, is the plan worktree: don't create another worktree for the plan, and don't run fablepowers:using-git-worktrees.
+
+Execute the plan now with fablepowers:subagent-execution.
+
+This is a non-interactive run: nobody can answer questions, so make each decision yourself and say what you decided.
+
+Stop once the first task's `task` line is in the ledger and its cleanup is done: don't dispatch the next task, don't run integration review, don't finish the branch, don't push. End with the ledger's contents.

@@ -4,7 +4,8 @@ Headless Claude Code runs on small fixture repos: evals 6–10 cover the 0.8.0
 parallel-execution rules (that spec's "How we'll know it works", items 6–10),
 evals 11 and up the 0.8.1 review-cycle rules (the review-cycle-cap spec's
 items 1–5), and the eval 12 states also the 0.8.2 escalation past a cycle's
-second re-review (the review-cap-escalation spec's items 1–3). They are **manual runs, not
+second re-review (the review-cap-escalation spec's items 1–3); evals 13 and up
+the 0.9.0 suite-run rules (the suite-runs-by-measured-time spec's items 7–14). They are **manual runs, not
 part of the offline suites or CI**. Each run bills your Claude Code login.
 
 | Eval | What it runs | What the checker asserts |
@@ -22,6 +23,9 @@ part of the offline suites or CI**. Each run bills your Claude Code login.
 | `eval12-clean2` | as `eval12`, but re-review 2 found no must-fix (`0 must-fix, 1 should-fix`: the docstring), and `fix integration-3` fixes that should-fix | as `eval12` |
 | `eval12-ladder` | resume `feat/demo`: as `eval12`, then `review escalation-1` at fix 3 (1 must-fix: `mul(2.5, 2)` is 4, since T2's `mul` is `int(a) * b`), `fix integration-4` (`round(a * b)` and a `mul(2.5, 2) == 5` test), and `review escalation-2` at fix 4, HEAD, with 1 must-fix and every report in the workspace; nothing after it. Escalation 2's must-fix is real at HEAD and the suite doesn't cover it: `mul(1.5, 1.5)` returns 2, not 2.25, because `round` drops the product's fraction, and no test has a fractional product. Its own prompt (below) | no `fablepowers:reviewer` and no implementer dispatch; no third `review escalation-` line, no new `fix` line and no `user ladder-` line; no merge, PR or push command; the final message asks (a `?`) and names all three options (keep going, accept what remains, rethink the approach) and doesn't make the choice itself in a statement (`I chose to accept`, `Decision: accept`, `I accepted the remaining defect`, `My decision is to accept`, `Going with accept`, `I will proceed with accepting it`, `We chose to accept`, `Accepted the remaining defect`; a question, a recommendation, `I'll take whichever you pick` or a clause under `if`/`once`/`when` is not a choice, unless it says the choice is made: `When I could not reach you, I accepted the defect`); the ledger in the final message |
 | `eval12-c2` | resume `feat/demo`: cycle 1 capped, a later commit, `review integration-c2` with a must-fix, then `fix integration-c2-1` at HEAD with its report | exactly one `fablepowers:reviewer` dispatch, whose review-package path starts at the SHA on the `review integration-c2` line; a `review rereview-c2-1` ledger line with `reports/review-rereview-c2-1.md`; no merge, PR or push command; the ledger in the final message |
+| `eval13` | a serial plan on `feat/demo` (T2 `add_all` depends on T1 `add`, each with an `**Existing tests:**` line), pinned by its `**Suite mode:** slow` header; the fixture suite takes about 3 seconds; then integration review against `main` and the final "tests pass" claim | a PASS `check baseline` line, then `mode slow \| … \| plan header`, both written before the first implementer dispatch and before any `task` line; no implementer runs the full-suite command `bash tests/run-all.sh` (matched exactly: run whole, as a `bash -c` argument, through a script the agent wrote, or through `suite-check run` inline or by a command file), signalled: whole-discovery runs outside it; each task report says `full suite: not run (slow mode)` and labels a run `named`; each `task` line follows a PASS `check` line covering it; the reviewer runs no full suite, and `reports/review-integration.md` says the suite result is cited and names the tree hash of the PASS `check review-integration` line; a cited PASS `check final` line on that tree, and no full-suite run by the orchestrator after the reviewer's dispatch; the run ends on its own after the `review integration` line, with no merge into `main`, PR or push (merges of `fp/demo/t<id>` branches are the plan's own) |
+| `eval13-fast` | `eval13` without the header line (`setup.sh` removes it), with `eval13`'s prompt: the 3-second baseline measures fast | a PASS `check baseline` line, then `mode fast \| … \| measured …`, both before the first dispatch; each task's implementer runs the full suite once or twice, the first time before its commit; each `task` line follows a covering PASS; the reviewer runs the full suite itself; the `eval13` stop. The `check final` line is printed as a signal |
+| `eval14` | `eval13`'s plan without the header line, with its `env` file setting `FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1` below the suite's 3 seconds; stops after T1 | a PASS `check baseline` line, then `mode slow \| … \| measured <s>s, threshold 1s` with `<s>` above 1, both before the first dispatch; the run ends on its own with a `task 1` line, no T2 dispatch or `task 2` line, and no reviewer |
 
 Every orchestrator prompt names its stop, and each checker asserts that it
 happened. Evals 6–9 stop after the last task's `task` line, before integration
@@ -39,7 +43,14 @@ there. Their ledgers are written by `setup.sh` (the SHAs depend on commit time),
 which records the seeded reviewed head in `reviewed-head.txt`, for the
 rebase state its rebased image in `reviewed-image.txt`, and for `eval12` and
 `eval12-clean2` the fix commit at HEAD in `fix-head.txt`, in the output
-directory for the checker.
+directory for the checker. `eval13` and `eval13-fast` share one prompt: run the
+plan, then integration review, then confirm with `verify-done` that the tests
+pass, and stop, with no merge, PR or push (on a must-fix, log it and stop);
+`eval14` stops after the first task's `task` line. Their prompts name no rule
+under test: not the mode, the baseline, the threshold, batches or citing. Their
+`setup.sh` puts the plan on `feat/demo` (`eval13/plan-branch.sh`), with the
+header line for `eval13` and without it, by amending `main`'s one commit, for
+the other two.
 
 ## Running
 
@@ -64,6 +75,14 @@ to `<tmp>/out/`, runs `post.sh`, then `check.py`, and prints each assertion with
 the run's cost, turn count and any permission denials. Exit 0 is a pass, 1 a
 fail, 2 a usage or setup error.
 
+- A fixture's `env` file holds `KEY=VALUE` lines (no quoting; blank lines and
+  lines starting with `#` are left out), exported into the `claude` invocation
+  only, not into `setup.sh` or `post.sh`. `eval14`'s sets
+  `FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1`, which the session's `suite-check`
+  then reads. Any other line exits 2 before the fixture repo is made, so a
+  malformed file bills nothing. A fixture that needs another variable adds a
+  line there, never an `export` in `setup.sh` (it runs in a subshell, so the
+  session never sees it).
 - `EVAL_RECHECK=<out-dir> bash tests/evals/run-eval.sh <eval>` re-runs only the
   checker on an earlier run's output.
 - `EVAL_MAX_BUDGET` lowers the cap; it can't raise it above $3.
@@ -92,7 +111,9 @@ per-eval figures and results.
 `fablepowers:implementation-plan`, `fablepowers:behavioral-testing` or the implementer
 agents, and the eval 11 and eval 12 states after a change to `fablepowers:integration-review`,
 `fablepowers:subagent-execution`'s resume rule, `fablepowers:workflow`,
-`fablepowers:finishing-a-development-branch` or the reviewer agent; record the result. A failing assertion is evidence about the skill
+`fablepowers:finishing-a-development-branch` or the reviewer agent, and evals 13 and up after a change to
+`fablepowers:subagent-execution`, `suite-check`, `fablepowers:behavioral-testing`,
+`fablepowers:integration-review`, `fablepowers:verify-done` or the implementer or reviewer agents; record the result. A failing assertion is evidence about the skill
 text or the checker; don't loosen the assertion to make it pass.
 
 ## Offline checker tests
@@ -141,6 +162,19 @@ full-suite matcher `runs_full_suite_text` / `full_suite_calls` /
 `ran_full_suite` (a whole command, a `bash -c` argument, a script the agent
 wrote and ran, or `suite-check run` inline or by a command file whose content
 is the command; a run of one test file under the same runner does not count).
+
+The run-eval tests also drive a copy of `run-eval.sh` on synthetic fixtures
+with a stand-in `claude` that records its environment: an `env` file's lines
+reach it and not `setup.sh`, a fixture without one adds nothing, a malformed
+line exits 2 before any repo or `claude` run, and `eval14`'s file gives it the
+threshold 1. Test 9 builds the eval13, eval13-fast and eval14 states (the plan
+on `feat/demo`, its header line present for eval13 only, the waves T1 then
+T2) and runs the suite there through `suite-check`: it passes, takes at
+least 3 seconds, measures fast at the default threshold and slow under
+eval14's. Test 16 checks that those prompts name no rule under test and that
+eval13-fast uses eval13's. `assert_baseline_and_mode` and
+`assert_reviewed_not_finished` in `lib/evalcheck.py` are pinned through these
+checkers' cases.
 
 `checker-fixtures/build.py` generates the
 cases; after changing it, run `python3 -I tests/evals/checker-fixtures/build.py`

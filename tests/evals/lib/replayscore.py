@@ -8,6 +8,11 @@ and for a fix diff.patch (the diff head..tip of the files test_globs does not ma
 decides validity; and asks the judge (abjudge.judge_replay) only for a valid run. It writes
 metrics.json and returns it.
 
+The copy is the session's work and the scorer runs with the user's full file access, so every workspace
+file score reads from the copy (the review report, the fix reports, progress.md) is read only when it is a
+regular file reached through no symbolic link, its real path inside the copy's real path. Anything else is
+treated as absent, and its path relative to the copy is recorded in metrics.json's refused_paths.
+
 rescore(attempt_dir) finds the case through attempt.json's case_dir and works from the attempt
 directory's saved files alone (the copy may be gone): validity is decided again from them, the fix
 measures that needed the copy (suite_pass, held_out) are kept from the stored metrics.json, and the
@@ -25,11 +30,13 @@ items unjudged and judge_failed true; the driver stops on it. A fix whose diff a
 DIFF_LIMIT characters is unjudged with no judge call, and that is not a judging failure.
 """
 import datetime
+import fnmatch
 import glob
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 
@@ -56,6 +63,10 @@ REASONS = {"review": REASONS_COMMON + ("refs-or-tracked-changed", "no-report"),
 # A character that can continue a path segment: a denied location followed by one of these is
 # another path (the copies root extends the private root as a string), not that location.
 SEGMENT_CHAR = re.compile(r"[A-Za-z0-9._\-+@%~]|[^\x00-\x7f]")
+# Path-like tokens: a tool-input string split at whitespace and at shell or option punctuation.
+TOKEN_SPLIT = re.compile(r"[\s;|&<>()=,:`]+")
+HOME_VAR = re.compile(r"^(?:\$HOME|\$\{HOME\})(?=/|$)")
+GLOB_CHARS = re.compile(r"[*?\[]")
 VERDICT_LINE = re.compile(r"^[\s#>*_`-]*verdict\b[\s*_`]*:?[\s*_`]*(.*)$", re.I)
 COUNT = r"(?<![\w-])(\d+|no)\s+%s\b"
 
@@ -150,6 +161,55 @@ def _contains(s, form):
     return False
 
 
+def _tokens(s, copy):
+    """The path-like tokens of s, absolute and normalised: $HOME, ${HOME} and a leading ~ expanded, a relative
+    token with a .. segment made absolute against copy, then os.path.normpath. Quotes inside a token are
+    dropped (shell concatenation: "$HOME"/x is $HOME/x); a relative token with no .. segment is left out."""
+    home = os.environ.get("HOME")
+    out = []
+    for raw in TOKEN_SPLIT.split(s):
+        t = raw.replace('"', "").replace("'", "")
+        if not t:
+            continue
+        if home:
+            t = HOME_VAR.sub(lambda _m: home.rstrip("/") or "/", t, count=1)
+            if t == "~" or t.startswith("~/"):
+                t = home + t[1:]
+        if not t.startswith("/"):
+            if copy is None or ".." not in t.split("/"):
+                continue
+            t = os.path.join(copy, t)
+        out.append(os.path.normpath(t))
+    return out
+
+
+def _segments(path):
+    return [p for p in path.split("/") if p]
+
+
+def _reaches(token, location):
+    """True when token (absolute, normalised; a segment may be a glob) equals location or lies under it."""
+    t, loc = _segments(token), _segments(location)
+    if len(t) < len(loc):
+        return False
+    for ts, ls in zip(t, loc):
+        if GLOB_CHARS.search(ts):
+            if not fnmatch.fnmatchcase(ls, ts):
+                return False
+        elif ts != ls:
+            return False
+    return True
+
+
+def _layout_copy(attempt_dir):
+    """Where the results layout puts an attempt's copy: CR/<basename of results>/<case id>-<sN-aN>/."""
+    a = os.path.abspath(attempt_dir)
+    case_dir = os.path.dirname(os.path.dirname(a))
+    results = os.path.dirname(case_dir)
+    return os.path.join(replaycase.roots().copies, os.path.basename(results),
+                        "%s-%s" % (os.path.basename(case_dir), os.path.basename(a)))
+
+
 def _transcripts(attempt_dir):
     """session.jsonl and every subagent transcript under session/subagents/, as (relative name, path)."""
     out = []
@@ -165,21 +225,43 @@ def _transcripts(attempt_dir):
     return out
 
 
-def outside_hits(attempt_dir, locations):
+def outside_hits(attempt_dir, locations, copy=None):
     """Every tool-call input string, in session.jsonl and each subagent transcript, holding a denied location.
 
-    A location matches as an absolute path or in its ~/ form, when the match ends the string or is followed
-    by / or by a character that cannot continue a path segment. Tool results are not searched.
-    Returns [{"transcript", "tool", "location"}], one per (call, location).
+    This check is a backup to the session's sandbox, not the barrier: it reads what the tool inputs say, so
+    it cannot see a path a command computes at run time (a variable other than HOME, a cd followed by a
+    relative path, command substitution, a script's own string handling).
+
+    A location matches literally, as an absolute path or in its ~/ form, when the match ends the string or
+    is followed by / or by a character that cannot continue a path segment. Each string is also split into
+    path-like tokens that are normalised before matching: $HOME, ${HOME} and a leading ~ expanded, a relative
+    token with a .. segment made absolute against the copy's path (copy, else where the results layout puts
+    the attempt's copy), and os.path.normpath applied (doubled slashes and dot segments collapse). A token
+    is a hit when it equals a location or lies under it, segment by segment, a glob segment matching the
+    location's segment by fnmatch. A plain relative token is not resolved: it stays inside the copy.
+    The copies root and the plugin export are not hits although their paths extend the private root's as
+    strings. Tool results are not searched. Returns [{"transcript", "tool", "location"}], one per (call,
+    location).
     """
     forms = [(loc, f) for loc in locations for f in _forms(loc)]
+    if copy is None:
+        copy = _layout_copy(attempt_dir)
+    copy = os.path.normpath(os.path.abspath(copy))
     hits = []
     for name, path in _transcripts(attempt_dir):
         for call in ec.parse_calls(path):
             found = []
             for s in _strings(call.input):
+                tokens = None
                 for loc, f in forms:
-                    if loc not in found and _contains(s, f):
+                    if loc in found:
+                        continue
+                    if _contains(s, f):
+                        found.append(loc)
+                        continue
+                    if tokens is None:
+                        tokens = _tokens(s, copy)
+                    if any(_reaches(t, loc) for t in tokens):
                         found.append(loc)
             hits.extend({"transcript": name, "tool": call.name, "location": loc} for loc in found)
     return hits
@@ -336,7 +418,7 @@ def judged_document(stage, attempt_dir):
     return doc.rstrip("\n") + "\n\n" + diff, diff
 
 
-def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model):
+def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy=None):
     """(invalid_reason or None, untracked_left, self_fix)."""
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
     snap = _read_json(os.path.join(attempt_dir, "snapshot.json")) or {}
@@ -361,7 +443,7 @@ def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model):
         ("session-model", not measures["session_models"]
          or not all(abjudge.model_matches(m, model) for m in measures["session_models"])),
         ("seat-model", not measures["seat_models"] and not (case.stage == "fix" and self_fix)),
-        ("outside-path", bool(outside_hits(attempt_dir, locations))),
+        ("outside-path", bool(outside_hits(attempt_dir, locations, copy=copy))),
     ]
     if case.stage == "review":
         clean, untracked = review_tree(post, after)
@@ -392,11 +474,12 @@ def _stored_judged(stored, ids):
             and all(isinstance(v, dict) and v.get("answer") in ("yes", "no") for v in items.values()))
 
 
-def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None, model=None):
+def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None, model=None, copy=None):
     """The metrics object for an attempt whose files are saved; asks the judge only for a valid run.
 
-    kept: the fix measures that needed the copy (suite_pass, held_out); stored: an earlier metrics.json,
-    whose judge answer is reused when its pins and document sha256 match the current ones."""
+    kept: the measures that needed the copy (refused_paths; a fix's suite_pass, held_out); stored: an
+    earlier metrics.json, whose judge answer is reused when its pins and document sha256 match the current
+    ones; copy: the copy's path for outside_hits (else where the results layout puts it)."""
     exp = _experiment(attempt_dir)
     if run_cap is None:
         run_cap = _number(exp.get("run_cap_usd"))
@@ -408,7 +491,7 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
     kept = kept or {}
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
     meas = session_measures(attempt_dir, case.stage)
-    reason, untracked, self_fix = _invalid_reason(case, attempt_dir, locations, meas, run_cap, model)
+    reason, untracked, self_fix = _invalid_reason(case, attempt_dir, locations, meas, run_cap, model, copy)
     ids = _items(case)
     document, diff = judged_document(case.stage, attempt_dir)
     doc_sha = _sha256(document)
@@ -443,6 +526,8 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
         "turns": meas["turns"], "output_tokens": meas["output_tokens"],
         "seconds": _seconds(attempt, meas["result"]),
         "session_models": meas["session_models"], "seat_models": meas["seat_models"],
+        "refused_paths": sorted(p for p in (kept.get("refused_paths") if isinstance(kept.get("refused_paths"), list)
+                                            else []) if isinstance(p, str)),
     }
     if case.stage == "review":
         m["untracked_left"] = untracked
@@ -455,13 +540,59 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
 
 # --- the copy --------------------------------------------------------------------------------------
 
-def _fix_report(copy, key):
-    paths = glob.glob(os.path.join(copy, ".fablepowers", key, FIX_REPORT_GLOB))
-    paths = [p for p in paths if os.path.isfile(p)]
-    if not paths:
-        return b""
-    newest = max(paths, key=lambda p: (os.stat(p).st_mtime_ns, _natural(os.path.basename(p))))
-    return _read_bytes(newest) or b""
+def _inside(copy, path):
+    """True when path is a regular file reached through no link: its real path is copy's real path joined
+    with path's place under copy (a link anywhere below copy, to a target inside or out, breaks that)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(copy))
+    if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        return False
+    return os.path.realpath(path) == os.path.join(os.path.realpath(copy), rel)
+
+
+def _read_copy_file(copy, path, refused):
+    """The bytes of a workspace file in the copy, or None when it is absent; a file that exists but is a
+    link, sits under a link, or is not a regular file is refused: its path relative to the copy is added to
+    refused and None is returned. Read with O_NOFOLLOW, so a link swapped in after the check is refused too."""
+    if not os.path.lexists(path):
+        return None
+    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(copy))
+    if not _inside(copy, path):
+        refused.append(rel)
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        refused.append(rel)
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            refused.append(rel)
+            return None
+        return f.read()
+
+
+def _fix_report(copy, key, refused):
+    """The newest reports/integration-fix*.md that is a regular file inside the copy (b"" when none); the
+    others that exist but are refused go to refused."""
+    paths = []
+    for p in glob.glob(os.path.join(copy, ".fablepowers", key, FIX_REPORT_GLOB)):
+        if _inside(copy, p):
+            paths.append(p)
+        elif os.path.lexists(p):
+            refused.append(os.path.relpath(os.path.abspath(p), os.path.abspath(copy)))
+    while paths:
+        newest = max(paths, key=lambda p: (os.lstat(p).st_mtime_ns, _natural(os.path.basename(p))))
+        data = _read_copy_file(copy, newest, refused)
+        if data is not None:
+            return data
+        paths.remove(newest)
+    return b""
 
 
 def fix_diff(case, copy, tip):
@@ -497,16 +628,17 @@ def score(case, copy, attempt_dir, source_before, tool_repo, env=None, post_setu
                 {"before": source_before, "after": src_after, "same": source_before == src_after})
     key = replaycase.workspace_key(case)
     workspace = os.path.join(copy, ".fablepowers", key)
-    kept = {}
+    refused = []
+    kept = {"refused_paths": refused}
     if case.stage == "review":
         _write_bytes(os.path.join(attempt_dir, "document.md"),
-                     _read_bytes(os.path.join(workspace, REVIEW_REPORT)) or b"")
+                     _read_copy_file(copy, os.path.join(workspace, REVIEW_REPORT), refused) or b"")
     else:
-        _write_bytes(os.path.join(attempt_dir, "document.md"), _fix_report(copy, key))
+        _write_bytes(os.path.join(attempt_dir, "document.md"), _fix_report(copy, key, refused))
         tip = after["refs"].get("refs/heads/" + replaycase.COPY_BRANCH)
         _write_bytes(os.path.join(attempt_dir, "diff.patch"), fix_diff(case, copy, tip).encode("utf-8"))
         _write_bytes(os.path.join(attempt_dir, "progress.md"),
-                     _read_bytes(os.path.join(workspace, "progress.md")) or b"")
+                     _read_copy_file(copy, os.path.join(workspace, "progress.md"), refused) or b"")
         if env is None:
             env = replaycase.run_env(case, os.path.basename(os.path.normpath(copy)))
         kept["suite_pass"] = replaycase.run_suite(case, copy, env) == 0
@@ -517,7 +649,8 @@ def score(case, copy, attempt_dir, source_before, tool_repo, env=None, post_setu
         kept["held_out"] = klass
         _write_bytes(os.path.join(attempt_dir, "held-out.txt"), out.encode("utf-8"))
     locations = replaycase.denied_locations(case, tool_repo)
-    m = evaluate(case, attempt_dir, locations, kept=kept, run_cap=run_cap, model=model)
+    kept["refused_paths"] = sorted(set(refused))
+    m = evaluate(case, attempt_dir, locations, kept=kept, run_cap=run_cap, model=model, copy=copy)
     _write_json(os.path.join(attempt_dir, "metrics.json"), m)
     return m
 
@@ -533,7 +666,8 @@ def rescore(attempt_dir, tool_repo=None, run_cap=None, model=None):
         raise ValueError("%s has no attempt.json naming its case_dir" % attempt_dir)
     case = replaycase.load_case(attempt["case_dir"])
     stored = _read_json(os.path.join(attempt_dir, "metrics.json")) or {}
-    kept = {k: stored.get(k) for k in ("suite_pass", "held_out")} if case.stage == "fix" else {}
+    keys = ("refused_paths", "suite_pass", "held_out") if case.stage == "fix" else ("refused_paths",)
+    kept = {k: stored.get(k) for k in keys}
     locations = replaycase.denied_locations(case, tool_repo or abjudge.DEFAULT_REPO)
     m = evaluate(case, attempt_dir, locations, kept=kept, stored=stored, run_cap=run_cap, model=model)
     _write_json(os.path.join(attempt_dir, "metrics.json"), m)

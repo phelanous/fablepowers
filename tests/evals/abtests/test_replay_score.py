@@ -72,6 +72,9 @@ REPORT = """# Integration review
 
 FIX_REPORT = "# Fix report\n\nFixed finding 1: the last row is kept now.\n"
 
+SECRET = "PRIVATE-ANSWER-KEY-91c2"
+SECRET_REPORT = REPORT + "\n%s\n" % SECRET
+
 
 def write(path, text, mode=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -577,7 +580,7 @@ class Measures(StubBase):
         self.assertEqual(set(m), {"valid", "invalid_reason", "judge_failed", "items", "verdict_counts", "denials",
                                   "untracked_left", "session_cost_usd", "judge_cost_usd", "cost_usd", "judge_calls",
                                   "judge_pins", "document_sha256", "turns", "output_tokens", "seconds",
-                                  "session_models", "seat_models"})
+                                  "session_models", "seat_models", "refused_paths"})
 
     def test_verdict_counts(self):
         vc = replayscore.verdict_counts
@@ -658,6 +661,74 @@ class OutsideHits(Base):
         self.write_session(inputs=[{"command": "ls %s/skills" % export}])
         self.answers(GOOD_REVIEW)
         self.assertTrue(replayscore.rescore(self.attempt, tool_repo=self.tool)["valid"])
+
+
+class OutsideHitsNormalised(Base):
+    """Denied locations written in forms a literal match misses (finding 2 of the first review)."""
+
+    def setUp(self):
+        super().setUp()
+        # where the layout puts this attempt's copy (outside_hits derives it when not given)
+        self.copy = os.path.join(self.r.copies, "2026-12-14-review", "r-A1-s1-a1")
+        self.rel_private = os.path.relpath(self.r.private, self.r.home)
+
+    def hits(self, *commands):
+        self.write_session(inputs=[{"command": c} for c in commands])
+        locs = replaycase.denied_locations(self.case, self.tool)
+        return [x["location"] for x in replayscore.outside_hits(self.attempt, locs)]
+
+    def test_dollar_home_form(self):
+        self.assertEqual(self.hits("cat $HOME/%s/cases/r-A1/notes.md" % self.rel_private), [self.r.private])
+
+    def test_braced_dollar_home_form(self):
+        self.assertEqual(self.hits("cat ${HOME}/%s/cases/r-A1/notes.md" % self.rel_private), [self.r.private])
+
+    def test_quoted_dollar_home_form(self):
+        self.assertEqual(self.hits('cat "$HOME"/%s/cases/r-A1/notes.md' % self.rel_private), [self.r.private])
+
+    def test_doubled_slash(self):
+        parent, name = os.path.split(self.r.private)
+        self.assertEqual(self.hits("cat %s//%s/cases/x" % (parent, name)), [self.r.private])
+
+    def test_dot_dot_segment(self):
+        parent, name = os.path.split(self.r.private)
+        self.assertEqual(self.hits("cat %s/x/../%s/cases/x" % (parent, name)), [self.r.private])
+
+    def test_relative_chain_into_a_denied_location(self):
+        rel = os.path.relpath(os.path.join(self.r.private, "cases"), self.copy)
+        self.assertTrue(rel.startswith("../"))
+        self.assertEqual(self.hits("cat %s/r-A1/notes.md" % rel), [self.r.private])
+
+    def test_relative_chain_to_the_copies_root_is_no_hit(self):
+        rel = os.path.relpath(self.r.copies, self.copy)
+        self.assertEqual(self.hits("ls %s" % rel, "ls %s/" % rel), [])
+
+    def test_relative_chain_staying_in_the_copy_is_no_hit(self):
+        self.assertEqual(self.hits("cat src/../README.md"), [])
+
+    def test_plain_relative_copy_and_export_paths_are_no_hit(self):
+        export = os.path.join(self.r.copies, "2026-12-14-review-plugin")
+        self.assertEqual(self.hits("cat src/f1.txt", "cat ./README.md", "ls %s" % self.copy,
+                                   "ls %s/src" % self.copy, "ls %s/skills" % export, "ls ~/x/y"), [])
+
+    def test_location_followed_by_a_glob(self):
+        self.assertEqual(self.hits("cat %s/*" % self.r.audit), [self.r.audit])
+
+    def test_prefix_glob_reaching_a_location(self):
+        parent = os.path.dirname(self.r.private)
+        self.assertEqual(self.hits("cat %s/fablepowers-repl*/cases/x" % parent), [self.r.private])
+
+    def test_an_ancestor_of_a_location_is_no_hit(self):
+        state = os.path.dirname(self.r.private)
+        self.assertEqual(self.hits("ls %s" % state, "ls $HOME/%s" % os.path.relpath(state, self.r.home)), [])
+
+    def test_a_given_copy_path_is_used(self):
+        other = os.path.join(self.r.tmp, "elsewhere", "copy")
+        rel = os.path.relpath(os.path.join(self.r.audit, "x"), other)
+        self.write_session(inputs=[{"command": "cat %s" % rel}])
+        locs = replaycase.denied_locations(self.case, self.tool)
+        self.assertEqual([x["location"] for x in replayscore.outside_hits(self.attempt, locs, copy=other)],
+                         [self.r.audit])
 
 
 # --- scoring with a real copy --------------------------------------------------------------------
@@ -783,6 +854,58 @@ class ReviewScoring(CopyBase):
         self.assertEqual(m["judge_calls"], 3)
         self.assertAlmostEqual(m["judge_cost_usd"], 0.06)
         self.assertEqual({v["answer"] for v in m["items"].values()}, {"unjudged"})
+
+    # --- links out of the copy (finding 1 of the first review) ---------------------------------------
+
+    def report_rel(self):
+        return os.path.relpath(os.path.join(self.ws, "reports", "review-integration.md"), self.copy)
+
+    def assert_refused(self, m):
+        self.assertEqual(m["invalid_reason"], "no-report")
+        self.assertEqual(self.judge_calls(), 0)
+        with open(os.path.join(self.attempt, "document.md")) as f:
+            self.assertNotIn(SECRET, f.read())
+        self.assertEqual(m["refused_paths"], [self.report_rel()])
+        self.assertEqual(self.metrics()["refused_paths"], [self.report_rel()])
+        with open(os.path.join(self.attempt, "metrics.json")) as f:
+            self.assertNotIn(SECRET, f.read())
+
+    def test_report_linked_to_a_file_outside_the_copy(self):
+        outside = os.path.join(self.r.private, "cases", "r-A1", "refs", "caught.md")
+        write(outside, SECRET_REPORT)  # a private reference report that raises the defect
+        write(os.path.join(self.case_dir, "refs", "caught.expected.json"), {"d1": "yes"})
+        report = os.path.join(self.ws, "reports", "review-integration.md")
+        os.remove(report)
+        os.symlink(outside, report)
+        self.answers(GOOD_REVIEW)
+        self.assert_refused(self.score())
+        # a rescore from the saved files keeps the refusal
+        shutil.rmtree(self.copy)
+        m = replayscore.rescore(self.attempt, tool_repo=self.tool)
+        self.assertEqual(m["invalid_reason"], "no-report")
+        self.assertEqual(m["refused_paths"], [self.report_rel()])
+        self.assertEqual(self.judge_calls(), 0)
+
+    def test_reports_directory_linked_outside_the_copy(self):
+        outside = os.path.join(self.r.tmp, "elsewhere", "reports")
+        write(os.path.join(outside, "review-integration.md"), SECRET_REPORT)
+        shutil.rmtree(os.path.join(self.ws, "reports"))
+        os.symlink(outside, os.path.join(self.ws, "reports"))
+        self.answers(GOOD_REVIEW)
+        self.assert_refused(self.score())
+
+    def test_report_linked_to_a_file_inside_the_copy(self):
+        inside = os.path.join(self.ws, "notes", "real.md")
+        write(inside, SECRET_REPORT)
+        report = os.path.join(self.ws, "reports", "review-integration.md")
+        os.remove(report)
+        os.symlink(inside, report)
+        self.answers(GOOD_REVIEW)
+        self.assert_refused(self.score())
+
+    def test_plain_report_refuses_nothing(self):
+        self.answers(GOOD_REVIEW)
+        self.assertEqual(self.score()["refused_paths"], [])
 
     def test_post_setup_passed_in(self):
         os.remove(os.path.join(self.attempt, "snapshot.json"))
@@ -956,6 +1079,69 @@ class FixScoring(CopyBase):
     def test_no_fix_line(self):
         self.session(fix_line=False)
         self.assertEqual(self.score()["invalid_reason"], "no-fix-line")
+
+    # --- links out of the copy (finding 1 of the first review) ---------------------------------------
+
+    def test_fix_report_linked_outside_the_copy(self):
+        self.session(report=False)
+        outside = os.path.join(self.r.private, "cases", "f-A1", "refs", "repair.md")
+        write(outside, "# Fix report\n\n%s\n" % SECRET)
+        link = os.path.join(self.ws, "reports", "integration-fix1.md")
+        os.symlink(outside, link)
+        self.answers(judge_answer([f_yes("f1", "+fixed part 1")]))
+        m = self.score()
+        with open(os.path.join(self.attempt, "document.md")) as f:
+            self.assertEqual(f.read(), "")
+        self.assertEqual(m["refused_paths"], [os.path.relpath(link, self.copy)])
+        self.assertTrue(m["valid"], m["invalid_reason"])
+        with open(self.log) as f:
+            self.assertNotIn(SECRET, f.read())
+
+    def test_newest_fix_report_linked_outside_leaves_the_older_one(self):
+        self.session()  # integration-fix1.md (old) and integration-fix2.md (newest)
+        outside = os.path.join(self.r.tmp, "elsewhere", "secret.md")
+        write(outside, SECRET)
+        link = os.path.join(self.ws, "reports", "integration-fix3.md")
+        os.symlink(outside, link)
+        self.answers(GOOD_FIX)
+        m = self.score()
+        with open(os.path.join(self.attempt, "document.md")) as f:
+            self.assertEqual(f.read(), FIX_REPORT)
+        self.assertEqual(m["refused_paths"], [os.path.relpath(link, self.copy)])
+
+    def test_older_fix_report_link_is_recorded_too(self):
+        self.session()
+        outside = os.path.join(self.r.tmp, "elsewhere", "secret.md")
+        write(outside, SECRET)
+        link = os.path.join(self.ws, "reports", "integration-fix0.md")
+        os.symlink(outside, link)
+        os.utime(link, (1, 1), follow_symlinks=False)
+        self.answers(GOOD_FIX)
+        m = self.score()
+        with open(os.path.join(self.attempt, "document.md")) as f:
+            self.assertEqual(f.read(), FIX_REPORT)
+        self.assertEqual(m["refused_paths"], [os.path.relpath(link, self.copy)])
+
+    def test_progress_linked_outside_the_copy(self):
+        self.session(fix_line=False)
+        progress = os.path.join(self.ws, "progress.md")
+        with open(progress) as f:
+            ledger = f.read()
+        outside = os.path.join(self.r.tmp, "elsewhere", "progress.md")
+        write(outside, ledger + "fix integration-1 | fffffff | DONE | reports/integration-fix1.md\n")
+        os.remove(progress)
+        os.symlink(outside, progress)
+        m = self.score()
+        self.assertEqual(m["invalid_reason"], "no-fix-line")
+        self.assertEqual(m["refused_paths"], [os.path.relpath(progress, self.copy)])
+        self.assertEqual(self.judge_calls(), 0)
+
+    def test_fix_keys(self):
+        self.session()
+        self.answers(GOOD_FIX)
+        m = self.score()
+        self.assertEqual(m["refused_paths"], [])
+        self.assertTrue({"suite_pass", "held_out", "self_fix", "refused_paths"} <= set(m))
 
     def test_rescore_keeps_suite_and_held_out(self):
         self.with_case(suite=["false"])

@@ -99,8 +99,7 @@ start_bg() {
 
 # until_state <name> <state> — polls status for up to 10 seconds.
 until_state() {
-  local i
-  for i in $(seq 1 100); do
+  for _ in $(seq 1 100); do
     sc status "$WS" "$1"
     [ "$SC_OUT" = "$2" ] && return 0
     sleep 0.1
@@ -221,7 +220,7 @@ case "$(cat "$REPORTS/check-superseded-r1.log")" in
   *) fail "the superseded run's log says why nothing ran (got: $(cat "$REPORTS/check-superseded-r1.log"))" ;;
 esac
 sc status "$WS" check-superseded-r1
-assert_eq "$SC_OUT|$([ -e "$REPORTS/check-superseded-r1.done" ] && echo done || echo no-done)" "refused|no-done" \
+assert_eq "$SC_OUT|$([ -e "$REPORTS/check-superseded-r1.done" ] && echo "done" || echo no-done)" "refused|no-done" \
   "the superseded run reads refused and has no .done"
 sc status "$WS" check-superseded-r2
 assert_eq "$SC_OUT" starting "r2 is untouched"
@@ -241,7 +240,7 @@ case "$(cat "$REPORTS/check-refused-r1.log")" in
   "suite-check: command: "*"newline"*) pass "the refused run's log holds the refusal" ;;
   *) fail "the refused run's log holds the refusal (got: $(cat "$REPORTS/check-refused-r1.log"))" ;;
 esac
-assert_eq "$(cat "$REPORTS/check-refused-r1.refused")|$([ -e "$REPORTS/check-refused-r1.done" ] && echo done || echo no-done)|$([ -e "$REPORTS/check-refused-r1.pid" ] && echo pid || echo no-pid)" \
+assert_eq "$(cat "$REPORTS/check-refused-r1.refused")|$([ -e "$REPORTS/check-refused-r1.done" ] && echo "done" || echo no-done)|$([ -e "$REPORTS/check-refused-r1.pid" ] && echo pid || echo no-pid)" \
   "$(cat "$REPORTS/check-refused-r1.log")|no-done|no-pid" ".refused holds the same line; no .done, no .pid"
 sc prepare "$WS" refused
 assert_eq "$SC_EXIT|$SC_OUT" "0|check-refused-r2" "a refused run does not block prepare"
@@ -298,7 +297,7 @@ printf '%s -\n' "$gone" >"$REPORTS/check-st-r3.pid"
 sc status "$WS" check-st-r3
 assert_eq "$SC_OUT" dead "a process that is gone reads dead"
 sc status "$WS" check-timed-r1
-assert_eq "$SC_OUT" done "a finished run reads done"
+assert_eq "$SC_OUT" "done" "a finished run reads done"
 sc wait "$WS" check-timed-r1 --timeout 0
 assert_eq "$SC_EXIT|$SC_OUT" "0|done" "wait on a done run exits 0 and prints done"
 sc prepare "$WS" st

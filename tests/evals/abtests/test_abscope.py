@@ -746,6 +746,22 @@ class NoArm(unittest.TestCase):
         self.assertEqual(r.judge_calls(), 0)
         for name in ("document.md", "spec.md", "plan.md", "scope-state.json"):
             self.assertTrue(os.path.isfile(os.path.join(r.out, name)), name)
+        self.assertIn(": run state saved, no metrics written", r.stdout)
+
+    def test_with_the_repository_gone_it_says_nothing_was_saved(self):
+        r = Run(self, "planner").valid()
+        r.score(arm=None)
+        state = os.path.join(r.out, "scope-state.json")
+        with open(state) as f:
+            saved = f.read()
+        shutil.rmtree(r.repo)
+        r.score(arm=None)
+        self.assertIn("is not a git repository; deciding from the files saved", r.stdout)
+        self.assertIn(": nothing saved (the run state saved earlier is kept), no metrics written", r.stdout)
+        self.assertNotIn("run state saved,", r.stdout)
+        with open(state) as f:
+            self.assertEqual(f.read(), saved)
+        self.assertFalse(os.path.exists(os.path.join(r.out, "metrics.json")))
 
     def test_bad_slot_is_refused(self):
         r = Run(self, "planner").valid()

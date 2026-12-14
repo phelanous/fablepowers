@@ -27,9 +27,11 @@ answers in refs/<name>.expected.json) of the named fixtures, or of every
 fixture with an items.json, N times each; prints one line per mismatch and the
 total cost; writes its result as validate-<n>.json in --out, a directory
 outside every git work tree; stops before a judge call whose worst case could
-pass --cap, and at the first judging whose every call was rejected (a judge
-that cannot answer), printing the rejections; exits 0 only when every answer
-matched.
+pass --cap, and at the first judging whose every call was rejected for a
+judge-level reason (a judge that cannot answer: see REJECTIONS), printing the
+rejections; a judging rejected for a reason tied to the document (a quote not
+found, an item unanswered) is a mismatch and the round goes on; exits 0 only
+when every answer matched.
 """
 import argparse
 import glob
@@ -95,6 +97,69 @@ WS_RE = re.compile(r"\s+")
 
 class JudgeError(Exception):
     """A fixture, rubric or setting the judge cannot work with; the message names it."""
+
+
+# --- why an answer is rejected ----------------------------------------------------------------
+
+# Every reason an answer can be rejected for, with its level and its message. A "judge" reason
+# does not depend on the document being judged (the call, the start-up record, the model, the
+# cost, the shape of the answer as a whole): a judge rejected for it fails alike on every
+# reference. A "document" reason is tied to the document or to one item's answer (a quote, a
+# severity, an item answered, unanswered or not asked). validate stops a round only at a judging
+# whose every rejection is judge-level. A reason is raised only through reject(), so a new one
+# must be listed, and classified, here.
+JUDGE_LEVEL, DOCUMENT_LEVEL = "judge", "document"
+REJECTIONS = {
+    "stand-in-timeout": (JUDGE_LEVEL, "the stand-in judge timed out"),
+    "stand-in-no-start": (JUDGE_LEVEL, "the stand-in judge did not start: %s"),
+    "stand-in-no-parse": (JUDGE_LEVEL, "the answer does not parse (stand-in exit %d)"),
+    "stand-in-exit": (JUDGE_LEVEL, "the stand-in judge exited %d"),
+    "call-timeout": (JUDGE_LEVEL, "the judge call timed out"),
+    "call-no-start": (JUDGE_LEVEL, "the judge call did not start: %s"),
+    "call-no-result": (JUDGE_LEVEL, "the judge call wrote no result (exit %d)"),
+    "call-failed": (JUDGE_LEVEL, "the judge call failed: %s (exit %d)"),
+    "reply-no-parse": (JUDGE_LEVEL, "the answer does not parse"),
+    "no-cost": (JUDGE_LEVEL, "the answer records no cost (charged the cap, %s)"),
+    "not-object": (JUDGE_LEVEL, "the answer is not a JSON object"),
+    "lacks-field": (JUDGE_LEVEL, "the answer lacks %s"),
+    "cost-not-number": (JUDGE_LEVEL, "the answer's cost_usd is not a number"),
+    "model-not-text": (JUDGE_LEVEL, "the answer's model is not text"),
+    "other-count": (JUDGE_LEVEL, "other_count is not a whole number"),
+    "startup-not-object": (JUDGE_LEVEL, "the answer's startup is not an object"),
+    "startup-lacks-list": (JUDGE_LEVEL, "startup lacks a %s list"),
+    "answers-not-list": (JUDGE_LEVEL, "answers is not a list"),
+    "model-not-pinned": (JUDGE_LEVEL, "model %r is not the pinned %s"),
+    "startup-lists": (JUDGE_LEVEL, "startup lists %s: %s"),
+    "entry-not-object": (DOCUMENT_LEVEL, "an answer entry is not an object"),
+    "entry-lacks-field": (DOCUMENT_LEVEL, "an answer entry lacks %s"),
+    "not-asked": (DOCUMENT_LEVEL, "item %r was not asked"),
+    "answered-twice": (DOCUMENT_LEVEL, "item %s answered twice"),
+    "answer-not-bool": (DOCUMENT_LEVEL, "item %s: answer is not true or false"),
+    "quote-not-text": (DOCUMENT_LEVEL, "item %s: quote is not text or null"),
+    "bad-severity": (DOCUMENT_LEVEL, "item %s: severity %r is not one of %s"),
+    "unanswered": (DOCUMENT_LEVEL, "item %s unanswered"),
+    "yes-without-quote": (DOCUMENT_LEVEL, "item %s: a yes without a quote"),
+    "quote-not-found": (DOCUMENT_LEVEL, "item %s: quote not found in the document: %r"),
+    "yes-without-severity": (DOCUMENT_LEVEL, "item %s: a yes without a severity"),
+}
+
+
+class Rejection(str):
+    """A rejection reason: its message, with .key and .level from REJECTIONS."""
+
+
+def reject(key, *args):
+    level, template = REJECTIONS[key]
+    r = Rejection(template % args if args else template)
+    r.key, r.level = key, level
+    return r
+
+
+def is_judge_level(reason):
+    """True for a judge-level rejection; TypeError for a reason not made by reject()."""
+    if not isinstance(reason, Rejection) or reason.level not in (JUDGE_LEVEL, DOCUMENT_LEVEL):
+        raise TypeError("an unclassified rejection reason (add it to REJECTIONS): %r" % (reason,))
+    return reason.level == JUDGE_LEVEL
 
 
 # --- small helpers ------------------------------------------------------------------------
@@ -212,64 +277,64 @@ def build_request(kind, rubric, spec_text, document_text, plan_text, items):
 def check_answer(answer, kind, items, document_text, pinned_model):
     """None when the answer passes every mechanical check, else the first reason it fails."""
     if not isinstance(answer, dict):
-        return "the answer is not a JSON object"
+        return reject("not-object")
     for field in ("model", "cost_usd", "startup", "answers", "other_count"):
         if field not in answer:
-            return "the answer lacks %s" % field
+            return reject("lacks-field", field)
     if not is_number(answer["cost_usd"]):
-        return "the answer's cost_usd is not a number"
+        return reject("cost-not-number")
     if not isinstance(answer["model"], str):
-        return "the answer's model is not text"
+        return reject("model-not-text")
     other = answer["other_count"]
     if not isinstance(other, int) or isinstance(other, bool) or other < 0:
-        return "other_count is not a whole number"
+        return reject("other-count")
     startup = answer["startup"]
     if not isinstance(startup, dict):
-        return "the answer's startup is not an object"
+        return reject("startup-not-object")
     for field in ("tools", "plugins", "mcp_servers"):
         if not isinstance(startup.get(field), list):
-            return "startup lacks a %s list" % field
+            return reject("startup-lacks-list", field)
     if not isinstance(answer["answers"], list):
-        return "answers is not a list"
+        return reject("answers-not-list")
     asked = [it["id"] for it in items]
     got = {}
     for a in answer["answers"]:
         if not isinstance(a, dict):
-            return "an answer entry is not an object"
+            return reject("entry-not-object")
         for field in ("id", "answer", "quote", "severity"):
             if field not in a:
-                return "an answer entry lacks %s" % field
+                return reject("entry-lacks-field", field)
         if a["id"] not in asked:
-            return "item %r was not asked" % (a["id"],)
+            return reject("not-asked", a["id"])
         if a["id"] in got:
-            return "item %s answered twice" % a["id"]
+            return reject("answered-twice", a["id"])
         if not isinstance(a["answer"], bool):
-            return "item %s: answer is not true or false" % a["id"]
+            return reject("answer-not-bool", a["id"])
         if a["quote"] is not None and not isinstance(a["quote"], str):
-            return "item %s: quote is not text or null" % a["id"]
+            return reject("quote-not-text", a["id"])
         if a["severity"] is not None and a["severity"] not in SEVERITIES:
-            return "item %s: severity %r is not one of %s" % (a["id"], a["severity"], ", ".join(SEVERITIES))
+            return reject("bad-severity", a["id"], a["severity"], ", ".join(SEVERITIES))
         got[a["id"]] = a
     for i in asked:
         if i not in got:
-            return "item %s unanswered" % i
+            return reject("unanswered", i)
     if not model_matches(answer["model"], pinned_model):
-        return "model %r is not the pinned %s" % (answer["model"], pinned_model)
+        return reject("model-not-pinned", answer["model"], pinned_model)
     for field in ("tools", "plugins", "mcp_servers"):
         if startup[field]:
-            return "startup lists %s: %s" % (field, json.dumps(startup[field])[:200])
+            return reject("startup-lists", field, json.dumps(startup[field])[:200])
     doc = normalise(document_text)
     for i in asked:
         a = got[i]
         if not a["answer"]:
             continue
         if a["quote"] is None or not a["quote"].strip():
-            return "item %s: a yes without a quote" % i
+            return reject("yes-without-quote", i)
         q = normalise(a["quote"])
         if not q or q not in doc:
-            return "item %s: quote not found in the document: %r" % (i, a["quote"][:120])
+            return reject("quote-not-found", i, a["quote"][:120])
         if kind == "plan-review" and a["severity"] is None:
-            return "item %s: a yes without a severity" % i
+            return reject("yes-without-severity", i)
     return None
 
 
@@ -290,15 +355,15 @@ def call_stand_in(program, request):
         p = subprocess.run([program], input=json.dumps(request), stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, universal_newlines=True, timeout=CALL_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        return None, "the stand-in judge timed out"
+        return None, reject("stand-in-timeout")
     except OSError as e:
-        return None, "the stand-in judge did not start: %s" % e
+        return None, reject("stand-in-no-start", e)
     try:
         answer = json.loads(p.stdout)
     except ValueError:
-        return None, "the answer does not parse (stand-in exit %d)" % p.returncode
+        return None, reject("stand-in-no-parse", p.returncode)
     if p.returncode != 0:
-        return answer, "the stand-in judge exited %d" % p.returncode
+        return answer, reject("stand-in-exit", p.returncode)
     return answer, None
 
 
@@ -366,9 +431,9 @@ def call_real(request):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                                timeout=CALL_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            return None, "the judge call timed out"
+            return None, reject("call-timeout")
         except OSError as e:
-            return None, "the judge call did not start: %s" % e
+            return None, reject("call-no-start", e)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     init, models, result = read_stream(p.stdout)
@@ -384,16 +449,16 @@ def call_real(request):
     if init is not None:
         answer["startup"] = {k: init.get(k) for k in ("tools", "plugins", "mcp_servers")}
     if result is None:
-        return answer, "the judge call wrote no result (exit %d)" % p.returncode
+        return answer, reject("call-no-result", p.returncode)
     reply = parse_result_text(result.get("result"))
     if reply is not None:
         for k in ("answers", "other_count"):
             if k in reply:
                 answer[k] = reply[k]
     if result.get("is_error") or result.get("subtype") != "success" or p.returncode != 0:
-        return answer, "the judge call failed: %s (exit %d)" % (result.get("subtype"), p.returncode)
+        return answer, reject("call-failed", result.get("subtype"), p.returncode)
     if reply is None:
-        return answer, "the answer does not parse"
+        return answer, reject("reply-no-parse")
     return answer, None
 
 
@@ -406,13 +471,14 @@ def judge(fixture_dir, spec_text, document_text, plan_text=None):
     """Ask the judge about the fixture's items, at most MAX_CALLS times until an answer passes the checks.
 
     Returns {"ok", "answers" (id to {"answer", "quote", "severity"}) or None, "other_count",
-    "cost_usd" (every call), "calls", "model", "errors" (one line per rejected answer)}.
+    "cost_usd" (every call), "calls", "model", "errors" (one line per rejected answer),
+    "cannot_answer" (not ok and every rejection judge-level, per REJECTIONS)}.
     A call whose cost cannot be read is charged the per-call cap.
     """
     kind, items = load_items(fixture_dir)
     request = build_request(kind, read_text(os.path.join(DEFAULT_REPO, RUBRIC_REL)), spec_text,
                             document_text, plan_text, items)
-    total, errors, model = Fraction(0), [], None
+    total, errors, model, judge_level = Fraction(0), [], None, []
     for call in range(1, MAX_CALLS + 1):
         answer, reason = call_once(request)
         if isinstance(answer, dict) and is_number(answer.get("cost_usd")):
@@ -420,17 +486,19 @@ def judge(fixture_dir, spec_text, document_text, plan_text=None):
         else:
             total += CAP_USD
             if reason is None:
-                reason = "the answer records no cost (charged the cap, %s)" % float(CAP_USD)
+                reason = reject("no-cost", float(CAP_USD))
         if isinstance(answer, dict) and isinstance(answer.get("model"), str):
             model = answer["model"]
         if reason is None:
             reason = check_answer(answer, kind, items, document_text, MODEL)
         if reason is None:
             return {"ok": True, "answers": answers_by_id(answer, kind), "other_count": answer["other_count"],
-                    "cost_usd": float(total), "calls": call, "model": answer["model"], "errors": errors}
+                    "cost_usd": float(total), "calls": call, "model": answer["model"], "errors": errors,
+                    "cannot_answer": False}
+        judge_level.append(is_judge_level(reason))
         errors.append("call %d: %s" % (call, reason))
     return {"ok": False, "answers": None, "other_count": None, "cost_usd": float(total), "calls": MAX_CALLS,
-            "model": model, "errors": errors}
+            "model": model, "errors": errors, "cannot_answer": all(judge_level)}
 
 
 # --- validate -------------------------------------------------------------------------------
@@ -564,11 +632,14 @@ def validate(repo, out_dir, passes, cap, fixtures, stdout=sys.stdout):
             runs.append({"fixture": name, "reference": ref, "pass": n, "ok": r["ok"], "calls": r["calls"],
                          "cost_usd": r["cost_usd"], "model": r["model"], "answers": r["answers"],
                          "other_count": r["other_count"], "errors": r["errors"]})
-            if not r["ok"]:
-                # Every call was rejected: a judge that cannot answer fails the same way on every
-                # reference, so the round stops here rather than spend the rest of its cap on it.
+            if r["cannot_answer"]:
+                # Every call was rejected for a judge-level reason (REJECTIONS): a judge that cannot
+                # answer fails the same way on every reference, so the round stops here rather than
+                # spend the rest of its cap on it. A rejection tied to this document (a quote not
+                # found, say) leaves the judging a mismatch and the round goes on.
                 print("judge: stopping the round: no answer passed the mechanical checks in %d call(s) on %s "
-                      "%s pass %d; rejections:" % (r["calls"], name, ref, n), file=stdout)
+                      "%s pass %d, and no rejection was tied to the document; rejections:"
+                      % (r["calls"], name, ref, n), file=stdout)
                 for e in r["errors"]:
                     print("  " + e, file=stdout)
                 unanswered = True

@@ -502,7 +502,8 @@ def cmd_score(argv):
         if save_error:
             print("abscope: %s" % save_error, file=sys.stderr)
             return 1
-        print("abscope: no arm label (--arm or EVAL_ARM): run state saved, no metrics written, no judge called")
+        print("abscope: no arm label (--arm or EVAL_ARM): %s, no metrics written, no judge called"
+              % ("nothing saved (the run state saved earlier is kept)" if from_saved else "run state saved"))
         return 0
     labels["claude_version"] = os.environ.get("EVAL_CLAUDE_VERSION") or am.recorded_version(out) or "unknown"
     metrics = measure(out, fixture, labels, kind)

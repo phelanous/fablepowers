@@ -497,16 +497,22 @@ plan, for every `sp-*` fixture one missing a required item, and for
 times, prints one `MISMATCH` line per wrong answer and the total cost,
 writes `validate-<n>.json` into `--out` (outside every git work tree), stops
 before a judging that could pass `--cap` (it can make three calls at $0.25),
-stops at the first judging whose three calls were all rejected (a judge that
-cannot answer at all, for instance a start-up record that lists a plugin),
-printing the rejections, and exits 0 only when every answer matched. All
+stops at the first judging whose three calls were all rejected for reasons
+that do not depend on the document (a judge that cannot answer at all: the
+start-up record lists something, the model is not the pinned one, there is no
+result or no cost, or the answer does not parse), printing the rejections,
+and exits 0 only when every answer matched. A judging rejected for any reason
+tied to its document (a quote not found, a yes without a quote or severity,
+an item unanswered, answered twice or not asked) is a mismatch, printed with
+its rejections, and the round goes on to the next reference. All
 rounds together, and the smoke judging before them, are capped at $4.
 
 First a smoke judging: each reference of one fixture once, which shows
 whether the judge answers at all before a round is paid for. A judge that
 cannot answer stops it after one judging, at most $0.75; fix that before any
 round (a fix round, reviewed as the workflow requires). Its mismatches, if
-any, are read like a round's.
+any, are read like a round's. A rubric change made after it counts as one of
+the two corrections the rounds allow (below).
 
 ```sh
 python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 1 --cap 1.5 sr-knob
@@ -517,7 +523,9 @@ with `--cap` what is left of the $4: the command reads `spent_usd` from every
 earlier result file in `--out`, the smoke judging's included. When a round
 fails (a mismatch, the cap stopped it short, or the judge could not answer),
 correct the rubric (a fix round, reviewed as the workflow requires) and run
-the same command again, at most twice more:
+the same command again, at most twice more. A rubric change made after any
+live judging, the smoke judging included, counts as one of these two
+corrections, and the whole reference set is judged again after it:
 
 ```sh
 python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 2 --cap "$(python3 -I -c 'import json, sys; from decimal import Decimal as D; print(D(4) - sum(D(repr(json.load(open(p))[sys.argv[1]])) for p in sys.argv[2:]))' spent_usd $HOME/ab-results/judge/validate-*.json)"

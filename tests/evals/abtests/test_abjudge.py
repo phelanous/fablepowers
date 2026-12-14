@@ -233,6 +233,51 @@ class MechanicalChecks(Base):
         self.assertEqual(len(r["errors"]), 3)
         for n, e in enumerate(r["errors"], 1):
             self.assertTrue(e.startswith("call %d: " % n), e)
+        self.assertFalse(r["cannot_answer"])  # a quote and an unanswered item are tied to the document
+
+
+class RejectionLevels(Base):
+    """Which rejections say the judge cannot answer at all (one table, REJECTIONS)."""
+
+    def test_the_named_reasons_have_their_levels(self):
+        judge_level = ("startup-lists", "model-not-pinned", "call-no-result", "no-cost", "reply-no-parse",
+                       "stand-in-no-parse", "call-failed", "call-timeout")
+        document = ("quote-not-found", "yes-without-quote", "yes-without-severity", "unanswered",
+                    "answered-twice", "not-asked")
+        for key in judge_level:
+            self.assertEqual(abjudge.REJECTIONS[key][0], abjudge.JUDGE_LEVEL, key)
+        for key in document:
+            self.assertEqual(abjudge.REJECTIONS[key][0], abjudge.DOCUMENT_LEVEL, key)
+        for key, (level, _) in abjudge.REJECTIONS.items():
+            self.assertIn(level, (abjudge.JUDGE_LEVEL, abjudge.DOCUMENT_LEVEL), key)
+        self.assertTrue(abjudge.is_judge_level(abjudge.reject("startup-lists", "plugins", "[\"p\"]")))
+        self.assertFalse(abjudge.is_judge_level(abjudge.reject("quote-not-found", "csv", "q")))
+        self.assertEqual(abjudge.reject("quote-not-found", "csv", "q"),
+                         "item csv: quote not found in the document: 'q'")
+
+    def test_a_judging_rejected_only_at_judge_level_cannot_answer(self):
+        fx = self.fixture(SR_ITEMS)
+        plugged = answer(GOOD_SR["answers"], startup={"tools": [], "plugins": ["p"], "mcp_servers": []})
+        self.answers("garbage", answer(GOOD_SR["answers"], model="claude-haiku-5"), plugged)
+        r = abjudge.judge(fx, SPEC, DOC, PLAN)
+        self.assertEqual((r["ok"], r["cannot_answer"]), (False, True))
+
+    def test_one_document_rejection_among_judge_level_ones_can_answer(self):
+        fx = self.fixture(SR_ITEMS)
+        self.answers("garbage", answer([yes("csv", "not there"), no("json")]), "garbage")
+        r = abjudge.judge(fx, SPEC, DOC, PLAN)
+        self.assertEqual((r["ok"], r["cannot_answer"]), (False, False))
+        self.answers(GOOD_SR)
+        self.assertFalse(abjudge.judge(fx, SPEC, DOC, PLAN)["cannot_answer"])
+
+    def test_an_unlisted_reason_is_refused(self):
+        fx = self.fixture(SR_ITEMS)
+        self.answers(GOOD_SR)
+        with mock.patch.object(abjudge, "check_answer", return_value="a new reason nobody classified"):
+            with self.assertRaises(TypeError):
+                abjudge.judge(fx, SPEC, DOC, PLAN)
+        with self.assertRaises(KeyError):
+            abjudge.reject("no-such-reason")
 
 
 class Request(Base):
@@ -549,6 +594,48 @@ class Validate(Base):
         self.assertEqual((r["calls"], r["stopped_by_judge_failure"], r["all_matched"], len(r["runs"])),
                          (3, True, False, 1))
         self.assertAlmostEqual(r["spent_usd"], 0.09)
+
+    PARAPHRASED = answer([yes("csv", "T2 brings in a CSV export nobody asked for"), no("json")], cost=0.05)
+    PLUGGED = answer([yes("csv", "T2 adds a `CSV` export"), no("json")], cost=0.05,
+                     startup={"tools": [], "plugins": [{"name": "p"}], "mcp_servers": []})
+
+    def test_a_quote_rejected_on_one_reference_is_a_mismatch_and_the_round_goes_on(self):
+        # SF1, the re-review's scenario: every reference answered right except sr-a flags, whose
+        # quote is paraphrased on all three calls of its first pass.
+        self.second_fixture()
+        self.answers(*[self.PARAPHRASED] * 3 + [self.FLAGS, self.SILENT, self.SILENT, self.FLAGS, self.FLAGS])
+        p = self.run_validate("--passes", "2", "--cap", "4")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(len(self.requests()), 8)  # every reference judged: sr-a flags, sr-a silent, sr-b flags
+        lines = [ln for ln in p.stdout.splitlines() if ln.startswith("MISMATCH")]
+        self.assertEqual(len(lines), 1, p.stdout)
+        self.assertTrue(lines[0].startswith("MISMATCH sr-a flags pass 1: judge failed after 3 calls: call 1: "
+                                            "item csv: quote not found"), lines[0])
+        self.assertNotIn("stopping the round", p.stdout)
+        r = self.result()
+        self.assertEqual((r["calls"], r["stopped_by_judge_failure"], r["all_matched"], len(r["runs"])),
+                         (8, False, False, 6))
+        self.assertEqual([(m["fixture"], m["reference"], m["pass"]) for m in r["mismatches"]],
+                         [("sr-a", "flags", 1)])
+        self.assertEqual([(x["fixture"], x["reference"], x["pass"]) for x in r["runs"]],
+                         [("sr-a", "flags", 1), ("sr-a", "flags", 2), ("sr-a", "silent", 1), ("sr-a", "silent", 2),
+                          ("sr-b", "flags", 1), ("sr-b", "flags", 2)])
+
+    def test_a_judging_with_any_document_rejection_does_not_stop_the_round(self):
+        # One start-up rejection and two quote rejections on the same judging: not a judge that
+        # cannot answer, so the round goes on.
+        self.second_fixture()
+        self.answers(self.PLUGGED, self.PARAPHRASED, self.PARAPHRASED, self.SILENT, self.FLAGS)
+        p = self.run_validate("--passes", "1", "--cap", "4")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(len(self.requests()), 5)
+        self.assertNotIn("stopping the round", p.stdout)
+        lines = [ln for ln in p.stdout.splitlines() if ln.startswith("MISMATCH")]
+        self.assertEqual(len(lines), 1, p.stdout)
+        self.assertIn("startup lists plugins", lines[0])
+        self.assertIn("quote not found", lines[0])
+        r = self.result()
+        self.assertEqual((r["calls"], r["stopped_by_judge_failure"], len(r["runs"])), (5, False, 3))
 
     def test_a_judge_that_answers_wrongly_runs_the_round_to_the_end(self):
         self.second_fixture()

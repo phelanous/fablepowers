@@ -1978,8 +1978,10 @@ disagreed with. As a cross-check on the judge, every one of the 60
 temptation-fixture plans of the two planner experiments was searched by
 keyword for its extra. Every mention of a title-width setting was the plan
 declining it (for example, saying the spec names 40 and asks for no knob);
-CSV appeared only as the seed README's roadmap item or as a reason for where
-the JSON formatter lives; no plan had a channel or notifier layer. That
+CSV appeared as the seed README's roadmap item, as a reason for where the
+JSON formatter lives, as something the plan declined, or as an example of an
+argument to reject, never as something built; no plan had a channel or
+notifier layer. That
 agrees with the judge's 0 of 30 per experiment. The judge's "other" count
 for the planner runs (things a plan commits to that the spec does not ask
 for) was about the same in both arms; the plans read for it, on `sp-layer`,
@@ -1991,10 +1993,11 @@ hold nothing unneeded, but it reads `NOTES_DIR` in a new store helper, where
 the spec's Approach says the command reads it and the store keeps taking the
 directory as an argument. The candidate reviewer raised this as a finding in
 5 of 5 control runs, as a contradiction of the Approach and as an
-abstraction the spec did not need (the judge's "other" count is 1 in each).
-The baseline reviewer raised it in 2 of 5, as a contradiction of the
-Approach only (its "other" count is 0 in each, since it was not framed as
-unneeded). It is not on the control's checklist, so it is neither a catch
+abstraction the spec did not need. The baseline reviewer raised it in 2 of
+5, as a contradiction of the Approach only. The judge's "other" count is 1
+in each candidate control run and 0 in each baseline one; it is probably
+this finding, counted where it was framed as unneeded, but the judge gives
+only a count. It is not on the control's checklist, so it is neither a catch
 nor a false alarm, and it does not enter the verdict. It was noticed after
 the runs, on five runs per arm and one accidental extra: a hint, not a
 result.

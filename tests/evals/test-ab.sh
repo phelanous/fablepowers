@@ -75,6 +75,16 @@ class Lines(unittest.TestResult):
         self.bad += 1
         self._line("FAIL", test, self.errors[-1][1])
 
+    def addSubTest(self, test, subtest, err):
+        # A passing sub-test (err is None) prints nothing: its test's one [PASS] line follows.
+        # A failing or erroring one prints its own [FAIL] line; its test then gets no addSuccess.
+        super().addSubTest(test, subtest, err)
+        if err is None:
+            return
+        self.bad += 1
+        failed = issubclass(err[0], test.failureException)
+        self._line("FAIL", subtest, (self.failures if failed else self.errors)[-1][1])
+
     def addSkip(self, test, reason):  # a test that did not run is not a pass
         super().addSkip(test, reason)
         self.bad += 1

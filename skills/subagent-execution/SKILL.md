@@ -175,7 +175,7 @@ A plan runs in **fast mode** or **slow mode**, one mode per plan per machine. Th
 
 ### Fast mode
 
-As 0.8.2, plus the baseline and `mode` lines and the reuse rule for your own runs: every rule in this skill holds in fast mode, and the Slow mode section says what slow mode changes. Implementers run the full suite once before commit (plus once after a fix to that run), every merge gets its own check, and reviewers rerun the suite themselves. No batching, no pre-review check. A legacy ledger runs in fast mode with no baseline and no reuse.
+As before 0.9.0, plus the baseline and `mode` lines and the reuse rule for your own runs: every rule in this skill holds in fast mode, and the Slow mode section says what slow mode changes. Implementers run the full suite once before commit (plus once after a fix to that run), every merge gets its own check, and reviewers rerun the suite themselves. No batching, no pre-review check. A legacy ledger runs in fast mode with no baseline and no reuse.
 
 ### Slow mode
 

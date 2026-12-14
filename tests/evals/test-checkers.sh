@@ -238,11 +238,12 @@ env_fixture() { # <name> [<env file content>]
     > "$f/setup.sh"
   if [[ $# -gt 1 ]]; then printf '%s' "$2" > "$f/env"; fi
 }
-env_run() { # <run-eval.sh> <eval>: sets rc and out; the probe's results land in $TEST_ROOT
+env_run() { # <run-eval.sh> <eval> [<caller's threshold>]: sets rc and out; the probe's results land in $TEST_ROOT
   rm -rf "$TEST_ROOT/claude-env.txt" "$TEST_ROOT/env-out"
   mkdir -p "$TEST_ROOT/env-out"
   rc=0
   out="$(unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS EVAL_PROBE_A EVAL_PROBE_B
+    if [[ -n "${3-}" ]]; then export FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$3"; fi
     EVAL_PLUGIN_DIR="$TEST_ROOT/plugin" CLAUDE_BIN="$TEST_ROOT/env-claude" EVAL_OUT="$TEST_ROOT/env-out" \
     bash "$1" "$2" 2>&1)" || rc=$?
   local kept
@@ -266,6 +267,24 @@ if [[ $rc -eq 0 && "$got" == "unset|unset|unset" ]]; then
 else
   fail "no env file: exit $rc, claude saw '$got':"$'\n'"$out"
 fi
+# A threshold the caller has exported does not reach the session: a fixture
+# without an env file runs at the default, and one whose env file sets it
+# gets the file's value, as under the A/B driver's allow-list.
+env_fixture env-thr $'FABLEPOWERS_SUITE_THRESHOLD_SECONDS=2\n'
+env_run "$ENVROOT/tests/evals/run-eval.sh" env-none 7
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+if [[ $rc -eq 0 && "$got" == "unset|unset|unset" ]]; then
+  pass "caller's FABLEPOWERS_SUITE_THRESHOLD_SECONDS=7, no env file: claude does not see it"
+else
+  fail "caller's threshold, no env file: exit $rc, claude saw '$got':"$'\n'"$out"
+fi
+env_run "$ENVROOT/tests/evals/run-eval.sh" env-thr 7
+got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
+if [[ $rc -eq 0 && "$got" == "unset|unset|2" ]]; then
+  pass "caller's FABLEPOWERS_SUITE_THRESHOLD_SECONDS=7, env file sets 2: claude sees 2"
+else
+  fail "caller's threshold, env file sets 2: exit $rc, claude saw '$got':"$'\n'"$out"
+fi
 for bad in "not a pair" "export EVAL_PROBE_A=1" "=x" "1A=x" "EVAL PROBE=x"; do
   env_fixture env-bad $'EVAL_PROBE_A=one\n'"$bad"$'\n'
   env_run "$ENVROOT/tests/evals/run-eval.sh" env-bad
@@ -275,10 +294,10 @@ for bad in "not a pair" "export EVAL_PROBE_A=1" "=x" "1A=x" "EVAL PROBE=x"; do
     fail "env line '$bad': exit $rc, claude ran: $([[ -e "$TEST_ROOT/claude-env.txt" ]] && echo yes || echo no):"$'\n'"$out"
   fi
 done
-env_run "$SCRIPT_DIR/run-eval.sh" eval14
+env_run "$SCRIPT_DIR/run-eval.sh" eval14 7
 got="$(cat "$TEST_ROOT/claude-env.txt" 2>/dev/null || true)"
 if [[ "$got" == "unset|unset|1" ]]; then
-  pass "eval14's env file gives claude FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1"
+  pass "eval14's env file gives claude FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1 (the caller's 7 left out)"
 else
   fail "eval14's env file: exit $rc, claude saw '$got':"$'\n'"$out"
 fi

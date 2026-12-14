@@ -372,7 +372,7 @@ tree it ran on, its exit status, its time and whether the working tree was
 clean. A baseline that fails stops the plan: nothing is dispatched until the
 suite is green.
 
-- **Fast mode** (the baseline took 180 seconds or less): as in 0.8.2.
+- **Fast mode** (the baseline took 180 seconds or less): as before 0.9.0.
   Implementers run the full suite before they commit, every merge gets its
   own check, and reviewers rerun the suite themselves.
 - **Slow mode** (it took longer): no implementer runs the full suite. Each

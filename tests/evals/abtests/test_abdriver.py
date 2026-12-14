@@ -1277,6 +1277,8 @@ class CandidateSeat(DriverCase):
         rc, out, err = self.check(sonnet_cand)
         self.assertEqual(rc, 1, out)
         self.assertIn("its line 4 ('model: opus\\n') is not found in order in the candidate", err)
+        # Not named by --candidate-seat: no hint about a candidate file written on another seat.
+        self.assertNotIn("another version of the seat", err)
         self.assertFalse(os.path.exists(self.arms))
         rc, out, err = self.check(sonnet_cand, "--seat-model", "haiku")
         self.assertEqual(rc, 0, err)
@@ -1311,6 +1313,19 @@ class FirstStartDryRun(DriverCase):
         self.assertFalse(os.path.exists(self.results))
         self.assertFalse(os.path.exists(self.arms))
         self.assertEqual(self.runner_calls(), [])
+
+    def test_a_named_candidate_off_the_base_seat_is_refused_with_the_way_to_an_older_base(self):
+        # A committed candidate file rebuilt on a newer seat, run against an older --base.
+        lines = FM_BASE.splitlines(True)
+        newer = "".join(lines[:8] + ["a line the newer seat changed\n"] + lines[9:]) + "added\n"
+        self.fresh()
+        cand = os.path.join(self.tmp, "cand.md")
+        write(cand, newer)
+        self.assert_refused_like_the_start(
+            ("--candidate-seat", cand),
+            "is not found in order in the candidate; %s may be written on another version of the seat: "
+            "for an older --base, name that experiment's stored candidate-seat.md, or the file as of the "
+            "base (git show <base>:<file>)" % cand)
 
     def test_bad_seat_inputs_are_refused_by_the_dry_run_with_the_start_s_message(self):
         lines = FM_BASE.splitlines(True)

@@ -1834,7 +1834,7 @@ slow mode; `FABLEPOWERS_SUITE_THRESHOLD_SECONDS` moves the threshold, and a
 - before each review round the tree under review gets a recorded green run,
   and the reviewer cites it instead of rerunning the suite.
 
-Fast mode is 0.8.2 plus the baseline. In both modes the orchestrator asks
+Fast mode is the rule from before 0.9.0 plus the baseline. In both modes the orchestrator asks
 `suite-check find` before any full-suite run of its own and cites a passing
 record for the same tree, so `verify-done` and finishing no longer rerun a
 suite that already passed on the tree they are about to vouch for.
@@ -1848,7 +1848,7 @@ adds one check before its re-review. In fast mode the same plan costs about
 18: the baseline is one run more, and `verify-done` and finishing each cite
 a record instead of running.
 
-**Why a measured switch, not one rule for everyone.** Keeping 0.8.2's rule
+**Why a measured switch, not one rule for everyone.** Keeping the rule from before 0.9.0
 everywhere leaves slow suites paying about 20 runs a plan. Slow mode for
 everyone gives up, on projects whose suite takes seconds, a green full suite
 at every commit and a suite run by every reviewer, and saves them almost

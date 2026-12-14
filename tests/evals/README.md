@@ -99,7 +99,8 @@ fail, 2 a usage or setup error.
   lines starting with `#` are left out), exported into the `claude` invocation
   only, not into `setup.sh` or `post.sh`. `eval14`'s sets
   `FABLEPOWERS_SUITE_THRESHOLD_SECONDS=1`, which the session's `suite-check`
-  then reads. Any other line exits 2 before the fixture repo is made, so a
+  then reads. A threshold the caller exported never reaches the session, so a
+  fixture without the line runs at the default. Any other line exits 2 before the fixture repo is made, so a
   malformed file bills nothing. A fixture that needs another variable adds a
   line there, never an `export` in `setup.sh` (it runs in a subshell, so the
   session never sees it).
@@ -207,13 +208,23 @@ cannot read as one, or one holding a bad `runs` or `seat_model`, is a refusal
 (exit 2), not a verdict.
 
 The committed candidate of the small-model experiments is
-`tests/evals/candidates/smallest-complete-solution/implementer.md`: the seat
-with the "smallest complete solution" paragraph at the end of step 2, as
-tried on Opus. `abtests/test_abcandidate.py` holds it to the current seat
-plus that paragraph, word for word as `docs/rationale.md` quotes it, so it
-cannot drift from the seat. One experiment per model, each in its own results
-directory, with $38 of recorded cost and no reserve (the guard is paid
-separately):
+`tests/evals/candidates/smallest-complete-solution/implementer.md`: the
+current seat with the "smallest complete solution" paragraph at the end of
+step 2, as tried on Opus. `abtests/test_abcandidate.py` holds it to the
+current seat plus that paragraph, word for word as `docs/rationale.md`
+quotes it, so it cannot drift from the seat, and it changes whenever the
+seat does. Since 0.9.0 it is the 0.9.0 seat plus the paragraph. The recorded
+experiments below ran the 0.8.2 seat (base commit b4dbd63) plus the same
+paragraph: that text is `candidate-seat.md` in each experiment's results
+directory, and `git show f56363c:tests/evals/candidates/smallest-complete-solution/implementer.md`
+in this repository. To reproduce one, pass `--base b4dbd63` and that text
+as `--candidate-seat`; the committed file against that base is refused (the
+candidate is not the base seat plus added lines, and the refusal says where
+the older text is), and the committed file without `--base` runs the
+paragraph on the current seat, a different experiment. The guard below
+copies the same file, so a guard for an older base copies that older text.
+One experiment per model, each in its own results directory, with $38 of
+recorded cost and no reserve (the guard is paid separately):
 
 ```sh
 bash tests/evals/run-ab.sh <results-sonnet> --seat-model sonnet --runs 5 --cap 38 --reserve 0 \
@@ -300,9 +311,12 @@ line if you use one. The run is capped at $3, like any `run-eval.sh` run.
   `FABLEPOWERS_BASH`, the run's seven `EVAL_*` labels, and the names listed
   in `AB_PASS_ENV`; a name the caller does not have is simply absent, and
   nothing else of the caller's environment reaches the run. `run-eval.sh`
-  then launches `claude` without `OLDPWD`, `EVAL_*`, `CLAUDE_BIN` or
-  `AB_RUNNER` (`FABLEPOWERS_PYTHON` is kept: the plugin's approval gate and
-  plan-waves read it in the session). The driver's own git calls drop the
+  then launches `claude` without `OLDPWD`, `EVAL_*`, `CLAUDE_BIN`,
+  `AB_RUNNER` or `FABLEPOWERS_SUITE_THRESHOLD_SECONDS` (a fixture's `env`
+  file still sets that one; `FABLEPOWERS_PYTHON` is kept: the plugin's
+  approval gate and plan-waves read it in the session), so listing the
+  threshold in `AB_PASS_ENV` changes nothing, and a direct run of a fixture
+  gets the same threshold as an A/B run of it. The driver's own git calls drop the
   caller's git location variables (`GIT_DIR` and the rest), so an exported
   one cannot point them at another repository. An experiment may therefore
   be started from anywhere, a Claude Code session included: that session's
@@ -426,8 +440,9 @@ a run of one test file under the same runner).
 The run-eval tests also drive a copy of `run-eval.sh` on synthetic fixtures
 with a stand-in `claude` that records its environment: an `env` file's lines
 reach it and not `setup.sh`, a fixture without one adds nothing, a malformed
-line exits 2 before any repo or `claude` run, and `eval14`'s file gives it the
-threshold 1. Test 9 builds the eval13, eval13-fast and eval14 states (the plan
+line exits 2 before any repo or `claude` run, a threshold the caller exported
+reaches it only when the `env` file sets one (then the file's value), and
+`eval14`'s file gives it the threshold 1. Test 9 builds the eval13, eval13-fast and eval14 states (the plan
 on `feat/demo`, its header line present for eval13 only, the waves T1 then
 T2) and runs the suite there through `suite-check`: it passes, takes at
 least 3 seconds, measures fast at the default threshold and slow under

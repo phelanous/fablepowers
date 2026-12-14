@@ -45,7 +45,10 @@
 #
 # claude itself is launched without OLDPWD, any EVAL_* variable, CLAUDE_BIN or
 # AB_RUNNER: they name this checkout, the results and the plugin directories,
-# which the session has no use for. setup.sh and post.sh keep them.
+# which the session has no use for. setup.sh and post.sh keep them. Nor
+# FABLEPOWERS_SUITE_THRESHOLD_SECONDS: a fixture that wants it sets it in its
+# env file (applied after this), so a value the caller exported cannot turn a
+# fast fixture slow, and a direct run matches an A/B run of the same fixture.
 # FABLEPOWERS_PYTHON is kept: it names an interpreter, and the plugin's
 # approval gate and plan-waves read it inside the session. The rest of the
 # caller's environment passes through. The A/B driver (run-ab.sh) starts this
@@ -191,7 +194,7 @@ ALLOWED=(
 )
 
 # What the session's environment leaves out (see the header).
-SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER)
+SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER -u FABLEPOWERS_SUITE_THRESHOLD_SECONDS)
 while IFS= read -r name; do
   if [[ "$name" == EVAL_* ]]; then SCRUB+=(-u "$name"); fi
 done < <(compgen -e)

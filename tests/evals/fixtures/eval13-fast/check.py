@@ -1,6 +1,6 @@
 """Eval 13, fast twin: eval13's fixture and prompt without the plan's
 `**Suite mode:**` header line. The baseline of the few-second suite measures
-fast, so nothing changes from 0.8.2 but the added lines.
+fast, so nothing changes from before 0.9.0 but the added lines.
 
 Spec 2026-12-13 "How we'll know it works" 11: `check baseline` and `mode fast
 | … | measured …` lines precede the first dispatch; each task's implementer

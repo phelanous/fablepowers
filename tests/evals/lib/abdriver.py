@@ -401,9 +401,16 @@ def check_candidate(base_text, cand_text, seat_model, named=None):
     rest = iter(cand_lines)
     missing = [n for n, line in enumerate(base_lines, 1) if not any(c == line for c in rest)]
     if missing:
+        hint = ""
+        if named is not None:
+            # A committed candidate file tracks the current seat, so an older --base needs the text
+            # its experiment ran: that results directory's stored copy, or the file at that commit.
+            hint = ("; %s may be written on another version of the seat: for an older --base, name "
+                    "that experiment's stored %s, or the file as of the base (git show <base>:<file>)"
+                    % (named, SEAT_COPY))
         raise Refused("the candidate seat is not the base's %s plus added lines: its line %d (%r) is "
-                      "not found in order in the candidate"
-                      % (SEAT, missing[0], base_lines[missing[0] - 1].decode("utf-8", "replace")))
+                      "not found in order in the candidate%s"
+                      % (SEAT, missing[0], base_lines[missing[0] - 1].decode("utf-8", "replace"), hint))
     if len(cand_lines) <= len(base_lines):
         if named is not None:
             raise Refused("the candidate seat does not differ from the base's %s by any added line: "

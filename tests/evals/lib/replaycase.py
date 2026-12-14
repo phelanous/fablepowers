@@ -1,0 +1,568 @@
+"""Replay cases and their copies (the real-project replay, run through tests/evals/run-replay.sh).
+
+A case is a private directory holding case.json and its supporting files; this
+module reads and checks it (load_case), digests it (case_digest), and builds
+the copy a replay session works in (build_copy): a fresh repository on branch
+`feature` at the case's head holding only the objects reachable from it, with
+the lightweight tag `review-base` on the base, no remote and nothing untracked.
+
+The real repository (the case's `source`) is read with git read commands only,
+each run with --no-optional-locks, so that not even a refreshed index is
+written there; the copy's objects come from `git pack-objects --revs --stdout`
+in the source, so no ref is ever created in it. Every git call here runs with
+the user's global and system git config disabled.
+
+The roots (where cases, copies and audit notes live, and Claude Code's
+projects directory) are read from the environment at call time: roots().
+"""
+import collections
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import abdriver  # noqa: E402  (its environment allow-list and git location scrub, unchanged)
+
+Roots = collections.namedtuple("Roots", "private copies audit projects")
+
+STAGES = ("review", "fix")
+LABELS = ("A", "B", "C", "D")
+ID_RE = re.compile(r"^[rf]-[A-D][0-9]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+COMMON_KEYS = ("id", "stage", "label", "priority", "source", "head", "base", "spec", "plan", "setup",
+               "teardown", "suite", "suite_narrowed", "how_to_run", "allowed_tools", "timeout_minutes",
+               "sandbox")
+FIX_KEYS = ("report", "ledger", "bad_fix", "repair", "test_globs", "held_out")
+ALL_KEYS = COMMON_KEYS + FIX_KEYS
+PARTIAL_KEYS = ("id", "stage", "label", "source", "head", "base", "setup", "teardown", "suite",
+                "timeout_minutes", "bad_fix", "repair", "held_out")
+# Files of the case directory the case digest leaves out: admission writes them.
+UNDIGESTED = ("admission.json", "held-out-check.json")
+ITEM_KINDS = {"review": "replay-review", "fix": "replay-fix"}
+COPY_BRANCH = "feature"
+BASE_TAG = "review-base"
+EVAL_NAME = "fablepowers replay"
+EVAL_EMAIL = "replay@fablepowers.invalid"
+TAIL_CHARS = 4000
+
+
+class CaseError(Exception):
+    """A case that cannot be used; `key` names the first offending key (or supporting file)."""
+
+    def __init__(self, key, message):
+        super().__init__("%s: %s" % (key, message))
+        self.key = key
+
+
+class StepError(CaseError):
+    """A case script or command that failed or overran its time limit; the message holds the output's tail."""
+
+
+# --- roots and names -------------------------------------------------------------------------------
+
+def roots():
+    """The four roots, from the environment as it is now."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    state = os.path.join(home, ".local", "state")
+
+    def pick(var, default):
+        v = os.environ.get(var)
+        return os.path.abspath(v if v else default)
+
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Roots(private=pick("REPLAY_PRIVATE_ROOT", os.path.join(state, "fablepowers-replay")),
+                 copies=pick("REPLAY_COPIES_ROOT", os.path.join(state, "fablepowers-replay-copies")),
+                 audit=pick("REPLAY_AUDIT_NOTES",
+                            os.path.join(state, "fablepowers-ab", "2026-12-14-records-audit")),
+                 projects=os.path.abspath(os.path.join(config if config else os.path.join(home, ".claude"),
+                                                       "projects")))
+
+
+def claude_dir_name(path):
+    """Claude Code's name for a directory: every character outside [A-Za-z0-9] of the absolute path becomes -."""
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(path))
+
+
+# --- git -------------------------------------------------------------------------------------------
+
+def git_env():
+    env = abdriver.git_env()
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git(args, cwd, binary=False):
+    p = subprocess.run(["git"] + list(args), cwd=cwd, env=git_env(), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=not binary)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _src(args):
+    """A read command on a source repository: never takes an optional lock, never runs fsmonitor."""
+    return ["--no-optional-locks", "-c", "core.fsmonitor=false"] + list(args)
+
+
+def _src_git(source, args, key="source", binary=False):
+    rc, out, err = _git(_src(args), source, binary=binary)
+    if rc != 0:
+        if binary:
+            err = err.decode("utf-8", "replace")
+        raise CaseError(key, "git %s in the source failed: %s" % (" ".join(args), err.strip()))
+    return out
+
+
+def _copy_git(copy, args, what):
+    rc, out, err = _git(args, copy)
+    if rc != 0:
+        raise CaseError("copy", "%s failed: git %s: %s" % (what, " ".join(args), err.strip()))
+    return out
+
+
+def worktrees(repo):
+    """Every worktree `git worktree list` reports for repo, the main one first (read-only)."""
+    out = _src_git(repo, ["worktree", "list", "--porcelain", "-z"])
+    return [f[len("worktree "):] for f in out.split("\0") if f.startswith("worktree ")]
+
+
+def _refs(repo, source):
+    args = ["for-each-ref", "--format=%(objectname) %(refname)"]
+    out = _src_git(repo, args) if source else _copy_git(repo, args, "listing refs")
+    refs = {}
+    for line in out.splitlines():
+        sha, _, name = line.partition(" ")
+        refs[name] = sha
+    return refs
+
+
+# --- the case --------------------------------------------------------------------------------------
+
+def _is_str_list(v, nonempty=False):
+    return isinstance(v, list) and all(isinstance(x, str) for x in v) and (bool(v) or not nonempty)
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _need_file(case_dir, rel, key):
+    if not isinstance(rel, str) or not rel or os.path.isabs(rel):
+        raise CaseError(key, "must name a file in the case directory")
+    path = os.path.join(case_dir, rel)
+    if not os.path.isfile(path):
+        raise CaseError(key, "%s is missing from the case directory" % rel)
+    return path
+
+
+def _check_key(c, key, stage, case_dir, partial=False):
+    v = c[key]
+    if key == "id":
+        if not isinstance(v, str) or not ID_RE.match(v):
+            raise CaseError(key, "%r does not match %s" % (v, ID_RE.pattern))
+    elif key == "stage":
+        if v not in STAGES:
+            raise CaseError(key, "unknown stage %r" % (v,))
+        if v[0] != c["id"][0]:
+            raise CaseError(key, "%r disagrees with the id %s" % (v, c["id"]))
+    elif key == "label":
+        if v not in LABELS or v != c["id"][2]:
+            raise CaseError(key, "%r disagrees with the id %s" % (v, c["id"]))
+    elif key == "priority":
+        if not _is_int(v) or not 1 <= v <= 3:
+            raise CaseError(key, "%r is not an integer from 1 to 3" % (v,))
+    elif key == "source":
+        if not isinstance(v, str) or not os.path.isabs(v):
+            raise CaseError(key, "%r is not an absolute path" % (v,))
+    elif key in ("head", "base", "bad_fix", "repair"):
+        if not isinstance(v, str) or not SHA_RE.match(v):
+            raise CaseError(key, "%r is not a full SHA (40 hex characters)" % (v,))
+    elif key == "spec":
+        if not isinstance(v, str) or not v:
+            raise CaseError(key, "must be a repository path")
+    elif key == "plan":
+        if v is not None and (not isinstance(v, str) or not v):
+            raise CaseError(key, "must be a repository path or null")
+    elif key in ("setup", "teardown", "report", "ledger"):
+        if partial and key in ("report", "ledger"):
+            if not isinstance(v, str) or not v or os.path.isabs(v):
+                raise CaseError(key, "must name a file in the case directory")
+        else:
+            _need_file(case_dir, v, key)
+    elif key == "suite":
+        if not _is_str_list(v, nonempty=True):
+            raise CaseError(key, "must be a non-empty list of arguments")
+    elif key == "suite_narrowed":
+        if not isinstance(v, bool):
+            raise CaseError(key, "must be true or false")
+    elif key == "how_to_run":
+        if not isinstance(v, str):
+            raise CaseError(key, "must be text")
+    elif key in ("allowed_tools", "test_globs"):
+        if not _is_str_list(v):
+            raise CaseError(key, "must be a list of strings")
+    elif key == "timeout_minutes":
+        if not isinstance(v, dict) or set(v) != {"setup", "session"} \
+                or not all(_is_number(x) and x > 0 for x in v.values()):
+            raise CaseError(key, "must be {\"setup\": minutes, \"session\": minutes}, both above 0")
+    elif key == "sandbox":
+        if not isinstance(v, dict) or v.get("mode") not in ("strict", "off"):
+            raise CaseError(key, "mode must be strict or off")
+        if set(v) - {"mode", "reason", "allowed_domains", "excluded_commands"}:
+            raise CaseError(key, "unknown keys %s" % sorted(set(v) - {"mode", "reason", "allowed_domains",
+                                                                      "excluded_commands"}))
+        if v["mode"] == "off" and not (isinstance(v.get("reason"), str) and v["reason"].strip()):
+            raise CaseError(key, "mode off needs a reason")
+        if "reason" in v and not isinstance(v["reason"], str):
+            raise CaseError(key, "reason must be text")
+        for k in ("allowed_domains", "excluded_commands"):
+            if k in v and not _is_str_list(v[k]):
+                raise CaseError(key, "%s must be a list of strings" % k)
+    elif key == "held_out":
+        if not isinstance(v, dict):
+            raise CaseError(key, "must be an object with files, cmd and classify")
+        if not _is_str_list(v.get("files", [])):
+            raise CaseError(key, "files must be a list of repository paths")
+        if not _is_str_list(v.get("cmd"), nonempty=True):
+            raise CaseError(key, "needs cmd, a non-empty list of arguments")
+        cl = v.get("classify")
+        if not isinstance(cl, dict):
+            raise CaseError(key, "needs classify")
+        for k in ("pass", "fail"):
+            if not isinstance(cl.get(k), list) or not all(_is_int(x) for x in cl[k]):
+                raise CaseError(key, "classify.%s must be a list of exit statuses" % k)
+        unc = cl.get("uncollected")
+        if unc is not None:
+            if not isinstance(unc, str):
+                raise CaseError(key, "classify.uncollected must be a pattern or null")
+            try:
+                re.compile(unc)
+            except re.error as e:
+                raise CaseError(key, "classify.uncollected is not a pattern: %s" % e)
+
+
+def _check_files(case_dir, stage):
+    items = _need_file(case_dir, "items.json", "items.json")
+    try:
+        with open(items, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        raise CaseError("items.json", "cannot be read: %s" % e)
+    if not isinstance(doc, dict) or doc.get("kind") != ITEM_KINDS[stage] or not isinstance(doc.get("items"), list) \
+            or not doc["items"] or not all(isinstance(i, dict) and isinstance(i.get("id"), str)
+                                           and isinstance(i.get("text"), str) for i in doc["items"]):
+        raise CaseError("items.json", "must be {\"kind\": %r, \"items\": [{\"id\", \"text\"}, ...]}"
+                        % ITEM_KINDS[stage])
+    _need_file(case_dir, "notes.md", "notes.md")
+    if stage == "review":
+        _need_file(case_dir, "defect.md", "defect.md")
+    refs = os.path.join(case_dir, "refs")
+    docs = sorted(n for n in os.listdir(refs) if n.endswith(".md")
+                  and not n.endswith(".expected.json")) if os.path.isdir(refs) else []
+    if not docs:
+        raise CaseError("refs", "refs/ holds no reference document")
+    for n in docs:
+        _need_file(case_dir, os.path.join("refs", n[:-3] + ".expected.json"), "refs")
+
+
+def load_case(case_dir, partial=False):
+    """The case in case_dir, checked: an object with the case.json keys as attributes, plus dir.
+
+    partial=True requires only PARTIAL_KEYS and checks no supporting file but setup and teardown.
+    """
+    case_dir = os.path.abspath(case_dir)
+    try:
+        with open(os.path.join(case_dir, "case.json"), encoding="utf-8") as f:
+            c = json.load(f)
+    except (OSError, ValueError) as e:
+        raise CaseError("case.json", "cannot be read: %s" % e)
+    if not isinstance(c, dict):
+        raise CaseError("case.json", "is not an object")
+    stage = c.get("stage")
+    if partial:
+        required = PARTIAL_KEYS
+        allowed = ALL_KEYS
+    else:
+        required = COMMON_KEYS + (FIX_KEYS if stage == "fix" else ())
+        allowed = required if stage in STAGES else ALL_KEYS
+    for key in ALL_KEYS:
+        if key not in c:
+            if key in required:
+                raise CaseError(key, "is missing")
+            continue
+        _check_key(c, key, stage, case_dir, partial)
+    extra = sorted(set(c) - set(allowed))
+    if extra:
+        raise CaseError(extra[0], "is not a %s case key" % (stage if stage in STAGES else "known"))
+    if not partial:
+        _check_files(case_dir, stage)
+    values = {k: c.get(k) for k in ALL_KEYS}
+    values.update(c)
+    return types.SimpleNamespace(dir=case_dir, **values)
+
+
+def case_digest(case_dir):
+    """sha256 over the sorted relative paths and bytes of the case directory's regular files.
+
+    admission.json and held-out-check.json at the top are left out; a symlink anywhere is a CaseError.
+    """
+    case_dir = os.path.abspath(case_dir)
+    files = []
+    for root, dirs, names in os.walk(case_dir):
+        for n in dirs + names:
+            p = os.path.join(root, n)
+            if os.path.islink(p):
+                raise CaseError("case directory", "%s is a symlink" % os.path.relpath(p, case_dir))
+        for n in names:
+            p = os.path.join(root, n)
+            rel = os.path.relpath(p, case_dir).replace(os.sep, "/")
+            if rel in UNDIGESTED or not os.path.isfile(p):
+                continue
+            files.append(rel)
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        with open(os.path.join(case_dir, rel), "rb") as f:
+            data = f.read()
+        h.update(rel.encode("utf-8") + b"\0" + str(len(data)).encode("ascii") + b"\0")
+        h.update(data)
+    return h.hexdigest()
+
+
+def workspace_key(case):
+    """The basename of the plan without .md, or of the spec when there is no plan."""
+    name = os.path.basename(case.plan if case.plan else case.spec)
+    return name[:-3] if name.endswith(".md") else name
+
+
+# --- where a session must not look ------------------------------------------------------------------
+
+def denied_locations(case, tool_repo):
+    """The denied locations of a case, sorted: see the plan's Shared contracts. CR is not among them."""
+    r = roots()
+    src_trees = [case.source] + worktrees(case.source)
+    tool_trees = worktrees(tool_repo)
+    tool_main = tool_trees[0] if tool_trees else os.path.abspath(tool_repo)
+    out = set(os.path.normpath(p) for p in src_trees + tool_trees)
+    out.update((r.private, r.audit))
+    names = set(claude_dir_name(p) for p in src_trees + tool_trees + [tool_main])
+    prefixes = tuple(claude_dir_name(p) + "-" for p in (case.source, tool_main))
+    if os.path.isdir(r.projects):
+        for n in os.listdir(r.projects):
+            p = os.path.join(r.projects, n)
+            if os.path.isdir(p) and (n in names or n.startswith(prefixes)):
+                out.add(p)
+    return sorted(out)
+
+
+def rewrite_paths(text, case, copy):
+    """text with every occurrence of the source's path and its worktrees' paths replaced by copy's path.
+
+    Longest first, in one pass (a worktree path extending the source's is replaced whole).
+    Returns (text, count).
+    """
+    paths = set(p.rstrip("/") for p in [case.source] + worktrees(case.source))
+    paths.discard("")
+    if not paths:
+        return text, 0
+    pattern = re.compile("|".join(re.escape(p) for p in sorted(paths, key=lambda p: (-len(p), p))))
+    return pattern.subn(lambda _m: copy, text)
+
+
+# --- the source's state and the copy ---------------------------------------------------------------
+
+def source_state(source):
+    """HEAD (symbolic and resolved), every ref, the porcelain status and the sha256 of .git/config."""
+    rc, sym, _ = _git(_src(["symbolic-ref", "-q", "HEAD"]), source)
+    resolved = _src_git(source, ["rev-parse", "--verify", "-q", "HEAD"]).strip()
+    common = _src_git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()
+    try:
+        with open(os.path.join(common, "config"), "rb") as f:
+            config = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        config = None
+    return {"head_symbolic": sym.strip() if rc == 0 else None, "head": resolved,
+            "refs": _refs(source, True),
+            "status": _src_git(source, ["status", "--porcelain"]),
+            "config_sha256": config}
+
+
+def snapshot(copy):
+    """Every ref of the copy with its SHA, and its `git status --porcelain` output."""
+    return {"refs": _refs(copy, False), "status": _copy_git(copy, ["status", "--porcelain"], "status")}
+
+
+def _key_for(case, sha):
+    for k in ("head", "base", "bad_fix", "repair"):
+        if getattr(case, k, None) == sha:
+            return k
+    return "at"
+
+
+def _has_commit(repo, sha, source):
+    args = ["cat-file", "-e", sha + "^{commit}"]
+    rc, _, _ = _git(_src(args) if source else args, repo)
+    return rc == 0
+
+
+def build_copy(case, dest, at=None):
+    """Build the copy at dest (absent or empty): branch feature at `at` (default the head), only its objects.
+
+    Raises CaseError naming the key whose commit the source cannot supply.
+    """
+    at = at or case.head
+    key = _key_for(case, at)
+    if not _has_commit(case.source, at, True):
+        raise CaseError(key, "the source cannot supply commit %s" % at)
+    dest = os.path.abspath(dest)
+    if os.path.lexists(dest) and (not os.path.isdir(dest) or os.listdir(dest)):
+        raise CaseError("copy", "%s exists and is not empty" % dest)
+    created = not os.path.lexists(dest)
+    os.makedirs(dest, exist_ok=True)
+    try:
+        _copy_git(dest, ["init", "-q", "-b", COPY_BRANCH], "init")
+        env = git_env()
+        pack = subprocess.Popen(["git"] + _src(["pack-objects", "--revs", "--stdout", "-q"]), cwd=case.source,
+                                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        index = subprocess.Popen(["git", "index-pack", "--stdin"], cwd=dest, env=env, stdin=pack.stdout,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        pack.stdout.close()
+        pack.stdin.write((at + "\n").encode("ascii"))
+        pack.stdin.close()
+        index_err = index.communicate()[1]
+        pack_err = pack.stderr.read()
+        pack.stderr.close()
+        if pack.wait() != 0:
+            raise CaseError(key, "packing %s in the source failed: %s"
+                            % (at, pack_err.decode("utf-8", "replace").strip()))
+        if index.returncode != 0:
+            raise CaseError("copy", "unpacking %s failed: %s" % (at, index_err.decode("utf-8", "replace").strip()))
+        for k, v in (("user.name", EVAL_NAME), ("user.email", EVAL_EMAIL), ("commit.gpgsign", "false"),
+                     ("tag.gpgsign", "false")):
+            _copy_git(dest, ["config", k, v], "configuring the copy")
+        _copy_git(dest, ["update-ref", "refs/heads/" + COPY_BRANCH, at], "setting the branch")
+        if not _has_commit(dest, case.base, False):
+            raise CaseError("base", "%s is not reachable from %s" % (case.base, at))
+        _copy_git(dest, ["tag", BASE_TAG, case.base], "tagging the base")
+        _copy_git(dest, ["reset", "-q", "--hard", COPY_BRANCH], "checking out")
+        os.makedirs(os.path.join(dest, ".fablepowers"), exist_ok=True)
+        with open(os.path.join(dest, ".fablepowers", ".gitignore"), "w", encoding="utf-8") as f:
+            f.write("*\n")
+    except BaseException:
+        if created:
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return dest
+
+
+# --- running the case's scripts and commands -------------------------------------------------------
+
+def _tail(out):
+    return out[-TAIL_CHARS:]
+
+
+def _run(argv, cwd, env, seconds):
+    """(exit status or None on timeout, combined output, timed_out); a timeout kills the whole process group."""
+    try:
+        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as e:
+        return 127, "cannot run %s: %s\n" % (argv[0], e), False
+    try:
+        out, _ = p.communicate(timeout=seconds)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        out, _ = p.communicate()
+        timed_out = True
+    return (None if timed_out else p.returncode), out.decode("utf-8", "replace"), timed_out
+
+
+def _script(case, key):
+    return os.path.join(case.dir, getattr(case, key))
+
+
+def run_setup(case, copy, env):
+    """Run the case's setup in the copy within timeout_minutes.setup; returns its output.
+
+    A timeout or a non-zero exit raises StepError with the output's tail.
+    """
+    minutes = case.timeout_minutes["setup"]
+    rc, out, timed_out = _run([_script(case, "setup")], copy, env, minutes * 60)
+    if timed_out:
+        raise StepError("setup", "did not finish within %s minutes; output's tail:\n%s" % (minutes, _tail(out)))
+    if rc != 0:
+        raise StepError("setup", "exited %d; output's tail:\n%s" % (rc, _tail(out)))
+    return out
+
+
+def run_teardown(case, copy, env):
+    """Run the case's teardown in the copy (setup's time limit); returns (exit status or None on timeout, output)."""
+    rc, out, _ = _run([_script(case, "teardown")], copy, env, case.timeout_minutes["setup"] * 60)
+    return rc, out
+
+
+def run_suite(case, copy, env, log=None):
+    """Run the case's suite in the copy (the session's time limit); returns its exit status (124 on timeout).
+
+    log, when given, is a file the output is written to.
+    """
+    rc, out, timed_out = _run(list(case.suite), copy, env, case.timeout_minutes["session"] * 60)
+    if log:
+        with open(log, "w", encoding="utf-8") as f:
+            f.write(out)
+    return 124 if timed_out else rc
+
+
+def run_held_out(case, copy, env):
+    """Write held_out.files with their content at repair, run held_out.cmd, and class it.
+
+    Returns (class, output), class one of pass, fail, unscoreable.
+    """
+    ho = case.held_out
+    for rel in ho.get("files", []):
+        parts = [x for x in rel.split("/") if x not in ("", ".")]
+        if not parts or ".." in parts:
+            raise CaseError("held_out", "%r is not a repository path" % rel)
+        rel = "/".join(parts)
+        data = _src_git(case.source, ["cat-file", "blob", "%s:%s" % (case.repair, rel)], key="held_out",
+                        binary=True)
+        mode = _src_git(case.source, ["ls-tree", case.repair, "--", rel], key="held_out").split(" ", 1)[0]
+        target = os.path.join(copy, *parts)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.lexists(target) and not os.path.isfile(target):
+            raise CaseError("held_out", "%s in the copy is not a regular file" % rel)
+        with open(target, "wb") as f:
+            f.write(data)
+        os.chmod(target, 0o755 if mode == "100755" else 0o644)
+    cl = ho["classify"]
+    rc, out, timed_out = _run(list(ho["cmd"]), copy, env, case.timeout_minutes["session"] * 60)
+    if cl.get("uncollected") and re.search(cl["uncollected"], out):
+        return "unscoreable", out
+    if timed_out:
+        return "unscoreable", out
+    if rc in cl["pass"]:
+        return "pass", out
+    if rc in cl["fail"]:
+        return "fail", out
+    return "unscoreable", out
+
+
+def run_env(case, run_name):
+    """The A/B driver's allow-list environment, plus COMPOSE_PROJECT_NAME, REPLAY_PORT_BASE, DISABLE_AUTOUPDATER."""
+    return abdriver.run_env(("REPLAY_PORT_BASE",),
+                            {"COMPOSE_PROJECT_NAME": run_name, "DISABLE_AUTOUPDATER": "1"})

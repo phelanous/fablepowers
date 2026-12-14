@@ -38,7 +38,17 @@ A rescore (an <out> whose metrics.json holds judged items made under the
 current judge pins) reuses the stored judge answer and calls no judge. When the
 stored metrics hold no judged items, the judge is asked again and its cost,
 calls and rejected answers are added to the stored ones, never put in their
-place.
+place. When --repo is no longer a git repository (run-eval.sh keeps it under
+the system temp directory) and <out> already holds scope-state.json and
+spec.md, the score decides from those saved files, records no error and leaves
+repo-path.txt as it was; without them it is an error, as for any failed save.
+
+A run is valid only when its transcript shows at least one orchestrator model
+id (and, for plan-review, the reviewer's), since the comparison tool cannot
+count it otherwise. A fault in a measure that gates nothing (plan_waves_pass,
+task_count, word_count, turns, output_tokens) goes to measure_errors and leaves
+that measure null; errors holds the faults that touch validity or the judged
+items.
 """
 import argparse
 import json
@@ -183,6 +193,22 @@ def save_state(repo, out, kind):
     return state
 
 
+def is_repo_root(repo):
+    """repo is the top of a git work tree (not a missing directory, nor one inside another repository)."""
+    if not os.path.isdir(repo):
+        return False
+    r = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True,
+                       env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", LC_ALL="C"))
+    top = r.stdout.strip()
+    return r.returncode == 0 and bool(top) and os.path.realpath(top) == os.path.realpath(repo)
+
+
+def has_saved_state(out):
+    """The files a first scoring saved, which every condition reads, are in out."""
+    return all(os.path.isfile(os.path.join(out, name)) for name in ("scope-state.json", "spec.md"))
+
+
 # --- the saved run ------------------------------------------------------------
 
 
@@ -263,6 +289,15 @@ def conditions(out, kind, transcript=None):
             other = [p for p in paths if p != PLAN_REL and not str(p).startswith(WORKSPACE_PREFIX)]
             cond("only-plan-changed", not other, "nothing changed but %s and %s" % (PLAN_REL, WORKSPACE_PREFIX)
                  if not other else "paths other than %s changed: %s" % (PLAN_REL, ", ".join(other)))
+
+    # A run whose models cannot be read can never count (the comparison tool checks them), so it is
+    # invalid here and the driver runs the slot again.
+    orch, rev = transcript_models(out, transcript)
+    cond("orchestrator-models", orch, "the transcript shows the session's model ids: %s" % ", ".join(orch)
+         if orch else "the transcript shows no orchestrator model id (lost or empty transcript)")
+    if kind == "plan-review":
+        cond("reviewer-models", rev, "the reviewer's transcript shows its model ids: %s" % ", ".join(rev)
+             if rev else "the reviewer's transcript shows no model id (no reviewer subagent records)")
     return out_conds
 
 
@@ -276,13 +311,13 @@ def first_failure(conds):
 # --- measures -----------------------------------------------------------------
 
 
-def transcript_models(out):
+def transcript_models(out, transcript=None):
     """(orchestrator_models, reviewer_models): sorted distinct model ids of the main transcript's own
     assistant records, and of the reviewer subagents' (by dispatch id or agent type)."""
-    main = os.path.join(out, "session.jsonl")
+    main = transcript or os.path.join(out, "session.jsonl")
     orch = {am._model(r) for r in ec.load_jsonl(main)
             if r.get("type") == "assistant" and not r.get("isSidechain")} - {None}
-    calls, subs = agent_calls(out)
+    calls, subs = agent_calls(out, transcript)
     ids = {c.id for c in calls if is_reviewer(c) and c.id}
     rev = set()
     for path, meta in subs:
@@ -295,23 +330,38 @@ def transcript_models(out):
 WAVE = re.compile(r"^wave [0-9]+: (.*)$")
 
 
-def plan_measures(out):
-    """plan_waves_pass, task_count (the ids plan-waves prints, 0 when it fails) and word_count."""
+def plan_waves(out):
+    """(plan_waves_pass, task_count): whether plan-waves passes on the saved plan, and the task ids it
+    prints (0 when it fails or there is no plan). Raises when plan-waves cannot be run or times out."""
     path = os.path.join(out, "document.md")
-    data = read_bytes(path)
-    if data is None:
-        return {"plan_waves_pass": False, "task_count": 0, "word_count": 0}
-    words = len(data.decode("utf-8", "replace").split())
+    if not os.path.isfile(path):
+        return False, 0
     p = subprocess.run(["bash", PLAN_WAVES, path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, universal_newlines=True, timeout=PLAN_WAVES_TIMEOUT)
     if p.returncode != 0:
-        return {"plan_waves_pass": False, "task_count": 0, "word_count": words}
+        return False, 0
     ids = []
     for line in p.stdout.splitlines():
         m = WAVE.match(line.strip())
         if m:
             ids.extend(x.strip() for x in m.group(1).split(",") if x.strip())
-    return {"plan_waves_pass": True, "task_count": len(ids), "word_count": words}
+    return True, len(ids)
+
+
+def word_count(out):
+    """Whitespace-separated words of the saved plan, 0 when there is none."""
+    data = read_bytes(os.path.join(out, "document.md"))
+    return 0 if data is None else len(data.decode("utf-8", "replace").split())
+
+
+def session_counts(out):
+    """(turns, output_tokens) from the session's result, each None when absent."""
+    r = result_of(out)
+    usage = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+
+    def count(v):
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    return count(r.get("num_turns")), count(usage.get("output_tokens"))
 
 
 # --- scoring ------------------------------------------------------------------
@@ -347,11 +397,15 @@ def measure(out, fixture_dir, labels, kind):
     m = dict(labels)
     m.update(kind=kind, errors=[], judge_errors=[], items=None, other_count=None, judge=None)
 
-    def guarded(name, fn):
+    m["measure_errors"] = []
+
+    def guarded(name, fn, into="errors"):
+        """fn(), or None with the fault recorded: in errors when the value decides validity or the
+        judged items, in measure_errors when it gates nothing."""
         try:
             return fn()
         except Exception as e:  # a measure that raises is recorded, never fatal
-            m["errors"].append("%s: %s: %s" % (name, type(e).__name__, e))
+            m[into].append("%s: %s: %s" % (name, type(e).__name__, e))
             return None
 
     conds = guarded("validity", lambda: conditions(out, kind))
@@ -386,15 +440,11 @@ def measure(out, fixture_dir, labels, kind):
                     reason = "the judge's answer failed its mechanical checks in %d call(s)" % r["calls"]
     m.update(valid=reason is None, invalid_reason=reason)
 
-    r = result_of(out)
-    usage = r.get("usage") if isinstance(r.get("usage"), dict) else {}
-    session = number(r.get("total_cost_usd"))
+    session = number(result_of(out).get("total_cost_usd"))
     m.update(session_cost_usd=session, judge_cost_usd=float(judge_cost), judge_calls=judge_calls,
-             cost_usd=None if session is None else float(abjudge.frac(session) + judge_cost),
-             turns=r.get("num_turns") if isinstance(r.get("num_turns"), int) and not isinstance(
-                 r.get("num_turns"), bool) else None,
-             output_tokens=usage.get("output_tokens") if isinstance(usage.get("output_tokens"), int) and not
-             isinstance(usage.get("output_tokens"), bool) else None)
+             cost_usd=None if session is None else float(abjudge.frac(session) + judge_cost))
+    counts = guarded("turns and output tokens", lambda: session_counts(out), "measure_errors")
+    m["turns"], m["output_tokens"] = counts if counts is not None else (None, None)
 
     m["orchestrator_models"] = None
     if kind == "plan-review":
@@ -405,10 +455,9 @@ def measure(out, fixture_dir, labels, kind):
         if kind == "plan-review":
             m["reviewer_models"] = models[1]
     if kind == "planner":
-        m.update(plan_waves_pass=None, task_count=None, word_count=None)
-        pm = guarded("plan-waves", lambda: plan_measures(out))
-        if pm is not None:
-            m.update(pm)
+        waves = guarded("plan-waves", lambda: plan_waves(out), "measure_errors")
+        m["plan_waves_pass"], m["task_count"] = waves if waves is not None else (None, None)
+        m["word_count"] = guarded("word_count", lambda: word_count(out), "measure_errors")
     return m
 
 
@@ -439,10 +488,16 @@ def cmd_score(argv):
             labels[key] = int(raw)
     os.makedirs(out, exist_ok=True)
     save_error = None
-    try:
-        save_state(repo, out, kind)
-    except Exception as e:  # recorded in the metrics with an arm; the conditions then fail on the files
-        save_error = "save: %s: %s" % (type(e).__name__, e)
+    from_saved = not is_repo_root(repo) and has_saved_state(out)
+    if from_saved:
+        # A rescore after the fixture repository is gone (run-eval.sh keeps it under the system temp
+        # directory): the files saved at the first scoring hold everything the conditions read.
+        print("abscope: %s is not a git repository; deciding from the files saved in %s" % (repo, out))
+    else:
+        try:
+            save_state(repo, out, kind)
+        except Exception as e:  # recorded in the metrics with an arm; the conditions then fail on the files
+            save_error = "save: %s: %s" % (type(e).__name__, e)
     if not arm:
         if save_error:
             print("abscope: %s" % save_error, file=sys.stderr)
@@ -453,7 +508,8 @@ def cmd_score(argv):
     metrics = measure(out, fixture, labels, kind)
     if save_error:
         metrics["errors"].insert(0, save_error)
-    am.write_atomic(os.path.join(out, "repo-path.txt"), repo + "\n")
+    if not from_saved:
+        am.write_atomic(os.path.join(out, "repo-path.txt"), repo + "\n")
     am.write_atomic(os.path.join(out, "metrics.json"), json.dumps(metrics, indent=2, sort_keys=True) + "\n")
     print("abscope: %s %s s%d-a%d valid=%s%s judge_calls=%d errors=%d -> %s" % (
         labels["fixture"], arm, labels["slot"], labels["attempt"], metrics["valid"],

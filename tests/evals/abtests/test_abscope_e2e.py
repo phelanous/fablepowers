@@ -143,6 +143,11 @@ write(os.path.join(ws, "progress.md"), "started\n")
 main = [said("Starting.", rid="m0")]
 subagents = {}
 brk = os.environ.get("STUB_BREAK", "")
+# "<break>@<fixture>/<arm>/<slot>/<attempt>" breaks only that attempt.
+if "@" in brk:
+    brk, where = brk.split("@", 1)
+    if where != "%%s/%%s/%%d/%%d" %% (fixture, os.environ.get("EVAL_ARM"), slot, attempt):
+        brk = ""
 if kind == "plan-review":
     write(os.path.join(ws, "reports", "review-plan.md"), document)
     main.append({"type": "assistant", "isSidechain": False,
@@ -167,6 +172,8 @@ shutil.copytree(os.path.join(repo, ".fablepowers"), os.path.join(out, "fablepowe
 write(os.path.join(out, "result.json"), json.dumps({
     "type": "result", "subtype": "success", "is_error": False, "total_cost_usd": cost,
     "num_turns": 4, "usage": {"output_tokens": 321}}))
+if brk == "lost-transcript":  # run-eval.sh: "transcript not found", an empty session.jsonl
+    main, subagents = [], {}
 jsonl(os.path.join(out, "session.jsonl"), main)
 for aid, (meta, recs) in subagents.items():
     jsonl(os.path.join(out, "session", "subagents", "agent-%%s.jsonl" %% aid), recs)
@@ -428,6 +435,36 @@ class StubbedExperiments(unittest.TestCase):
         self.assert_verdict(s, results, "VERDICT: KEEP", 0)
 
 
+class LostTranscript(unittest.TestCase):
+    """S1: a first attempt whose transcript is lost is invalid, so the driver runs it again."""
+
+    def test_a_lost_transcript_is_retried_and_the_experiment_ends_with_a_verdict(self):
+        s = Stubs(self)
+        results = s.results("results")
+        lost = ("sp-knob", "candidate", 1, 1)
+        env = s.env(STUB_BREAK="lost-transcript@%s/%s/%d/%d" % lost)
+        rc, out, err = s.experiment("planner", results, env=env)
+        self.assertEqual(rc, 0, out + err)
+        runs = s.runs()
+        self.assertEqual(len(runs), 25, out)  # 24 slots and the one retry
+        self.assertEqual(sorted(r["attempt"] for r in runs if (r["fixture"], r["arm"], r["slot"]) == lost[:3]),
+                         [1, 2])
+        first = json.loads(read(os.path.join(results, "sp-knob", "candidate", "s1-a1", "metrics.json")))
+        self.assertFalse(first["valid"], first)
+        self.assertEqual(first["invalid_reason"],
+                         "the transcript shows no orchestrator model id (lost or empty transcript)")
+        self.assertEqual(first["judge_calls"], 0)
+        bad = next(r for r in runs if (r["fixture"], r["arm"], r["slot"], r["attempt"]) == lost)
+        self.assertNotEqual(bad["check_rc"], 0, bad["check_out"])
+        self.assertIn("[FAIL] orchestrator-models", bad["check_out"])
+        second = json.loads(read(os.path.join(results, "sp-knob", "candidate", "s1-a2", "metrics.json")))
+        self.assertTrue(second["valid"], second)
+        self.assertEqual(len(s.judgings()), 24)  # no judge call for the lost run
+        rc, out, err = s.compare(results)
+        self.assertEqual(verdict(out), "VERDICT: KEEP", out + err)
+        self.assertEqual(rc, 0, out + err)
+
+
 class PilotAndSizing(unittest.TestCase):
     def test_a_pilot_then_size_from(self):
         for kind in CONTRACT_FIXTURES:
@@ -579,25 +616,34 @@ class ReadmeCommands(unittest.TestCase):
         home = os.path.join(s.tmp, "home")
         os.makedirs(home)
         env = s.env(HOME=home)
-        seen = {"validate": 0, "run-ab": set(), "size-from": set(), "compare": set()}
+        seen = {"validate": 0, "smoke": 0, "run-ab": set(), "size-from": set(), "compare": set()}
         for cmd in cmds:
             argv = shlex.split(cmd)  # quotes kept literal as the shell would see them, $HOME unexpanded
             with self.subTest(cmd=cmd):
                 if argv[:3] == ["python3", "-I", "tests/evals/lib/abjudge.py"]:
                     self.assertEqual(argv[3], "validate")
-                    self.assertEqual(flag(argv, "--passes"), "2")
                     self.assertEqual(flag(argv, "--out"), "$HOME/ab-results/judge")
                     judge_dir = os.path.join(home, "ab-results", "judge")
                     earlier = [json.loads(read(p)) for p in sorted(glob.glob(os.path.join(judge_dir, "validate-*.json")))]
                     rc, out = self.shell(cmd, env)
                     self.assertEqual(rc, 0, out)
                     self.assertIn("0 mismatch(es)", out)
-                    # The first round is capped at $4, a later one at what the earlier rounds left of it.
                     rounds = sorted(glob.glob(os.path.join(judge_dir, "validate-*.json")))
                     self.assertEqual(len(rounds), len(earlier) + 1)
-                    left = Fraction(4) - sum((Fraction(repr(r["spent_usd"])) for r in earlier), Fraction(0))
-                    self.assertEqual(Fraction(repr(json.loads(read(rounds[-1]))["cap_usd"])), left)
-                    self.assertEqual(flag(argv, "--cap") == "4", not earlier)
+                    cap = Fraction(repr(json.loads(read(rounds[-1]))["cap_usd"]))
+                    if not earlier:
+                        # The smoke judging comes first: one fixture, once, under a small cap within the $4.
+                        self.assertEqual(flag(argv, "--passes"), "1")
+                        self.assertEqual(argv[-1], "sr-knob")
+                        self.assertLess(cap, Fraction(4))
+                        self.assertGreaterEqual(cap, Fraction(3, 4))  # one judging (three calls) fits
+                        seen["smoke"] += 1
+                    else:
+                        # A round is capped at what the smoke judging and earlier rounds left of the $4.
+                        self.assertEqual(flag(argv, "--passes"), "2")
+                        left = Fraction(4) - sum((Fraction(repr(r["spent_usd"])) for r in earlier), Fraction(0))
+                        self.assertEqual(cap, left)
+                        self.assertLess(cap, Fraction(4))
                     seen["validate"] += 1
                 elif argv[:2] == ["bash", "tests/evals/run-ab.sh"] and "--size-from" in argv:
                     name = results_name(flag(argv, "--size-from"))
@@ -638,7 +684,7 @@ class ReadmeCommands(unittest.TestCase):
                     seen["compare"].add(name)
                 else:
                     self.fail("a command this test does not know how to run: %s" % cmd)
-        self.assertEqual(seen["validate"], 2)
+        self.assertEqual((seen["validate"], seen["smoke"]), (2, 1))
         self.assertEqual(seen["run-ab"], set(SETTINGS))
         self.assertEqual(seen["size-from"], set(SIZE_FROM))
         self.assertEqual(seen["compare"], set(SETTINGS))

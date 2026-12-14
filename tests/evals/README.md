@@ -414,21 +414,38 @@ saves into the attempt directory `document.md` (the judged document),
 committed on any ref), then decides validity from those files and the saved
 transcript alone, and asks the judge only when every other condition holds,
 so a run that cannot count costs no judge call. The conditions are the eval
-table's; the first that fails is the run's `invalid_reason`. `metrics.json`
-records `valid`, the judge's answer per item (`items`: answer, quote and, for
+table's, then that the transcript shows at least one orchestrator model id
+and, for `plan-review`, that the reviewer's transcript shows its model ids (a
+run that lost its transcript could never be counted, so it is invalid and the
+driver runs the slot again); the first that fails is the run's
+`invalid_reason`. `metrics.json` records `valid`, the judge's answer per
+item (`items`: answer, quote and, for
 `plan-review`, the severity the report gave), `other_count`,
 `session_cost_usd`, `judge_cost_usd`, `cost_usd` (their sum; null when the
 session recorded no cost), `judge_calls`, `judge_errors` (one line per
 rejected judge answer), the judge pins with the model the judge named,
 `orchestrator_models`, for `plan-review` `reviewer_models`, for `planner`
 `plan_waves_pass`, `task_count` and `word_count`, and turns and output
-tokens. The fixture's `check.py` prints one assertion per condition from the
-same saved files and never calls the judge; it reads the judge's outcome
-from `metrics.json`. Rescoring a saved attempt,
+tokens. A fault in one of those last measures, which gate nothing (a
+`plan-waves` timeout, say), goes to `measure_errors` and leaves the measure
+null; it does not make the run defective. `errors` holds the faults that
+touch validity or the judged items. The fixture's `check.py` prints one
+assertion per condition from the same saved files and never calls the judge;
+it reads the judge's outcome from `metrics.json`. Rescoring a saved attempt,
 `python3 -I tests/evals/lib/abscope.py score --repo "$(cat <attempt>/repo-path.txt)" --out <attempt> --fixture tests/evals/fixtures/<fixture> --arm <arm> --slot N --attempt N`,
 reuses the stored judge answer when it was made under the same pins, so it
 costs no second judge call; when the stored metrics hold no judged items the
-judge is asked again and its cost is added to the recorded one.
+judge is asked again and its cost is added to the recorded one. The fixture
+repository named in `repo-path.txt` is the run's temporary directory, which
+`run-eval.sh` keeps under the system temp directory (a reboot may clear it).
+A rescore works without it: when `--repo` is no longer a git repository and
+the attempt directory holds the files the first scoring saved
+(`scope-state.json` and `spec.md`, with `document.md` and `plan.md` when the
+run left them), it decides from those files, records no error and leaves
+`repo-path.txt` as it was. What it cannot do then is look at the repository
+again: a change to what the scorer saves (`changed_paths`, the documents)
+cannot reach a run whose repository is gone, and an attempt scored with no
+saved files is an error, as before.
 
 **The judge** (`lib/abjudge.py`, its rubric `judge/rubric.md`). For each item
 of the fixture's `items.json` it is shown the item's id and sentence only,
@@ -480,17 +497,27 @@ plan, for every `sp-*` fixture one missing a required item, and for
 times, prints one `MISMATCH` line per wrong answer and the total cost,
 writes `validate-<n>.json` into `--out` (outside every git work tree), stops
 before a judging that could pass `--cap` (it can make three calls at $0.25),
-and exits 0 only when every answer matched. All rounds together are capped
-at $4. The first round:
+stops at the first judging whose three calls were all rejected (a judge that
+cannot answer at all, for instance a start-up record that lists a plugin),
+printing the rejections, and exits 0 only when every answer matched. All
+rounds together, and the smoke judging before them, are capped at $4.
+
+First a smoke judging: each reference of one fixture once, which shows
+whether the judge answers at all before a round is paid for. A judge that
+cannot answer stops it after one judging, at most $0.75; fix that before any
+round (a fix round, reviewed as the workflow requires). Its mismatches, if
+any, are read like a round's.
 
 ```sh
-python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 2 --cap 4
+python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 1 --cap 1.5 sr-knob
 ```
 
-When a round fails (a mismatch, or the cap stopped it short), correct the
-rubric (a fix round, reviewed as the workflow requires) and judge the whole
-reference set again, at most twice more, with `--cap` what is left of the $4
-(the second command reads every earlier round's `spent_usd`):
+Then each round, the first included, judges the whole reference set twice
+with `--cap` what is left of the $4: the command reads `spent_usd` from every
+earlier result file in `--out`, the smoke judging's included. When a round
+fails (a mismatch, the cap stopped it short, or the judge could not answer),
+correct the rubric (a fix round, reviewed as the workflow requires) and run
+the same command again, at most twice more:
 
 ```sh
 python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 2 --cap "$(python3 -I -c 'import json, sys; from decimal import Decimal as D; print(D(4) - sum(D(repr(json.load(open(p))[sys.argv[1]])) for p in sys.argv[2:]))' spent_usd $HOME/ab-results/judge/validate-*.json)"
@@ -504,7 +531,7 @@ Claude Code login. The limits, each a `--cap` of the tool that spends it:
 
 | Item | Limit |
 |---|---|
-| Judge validation, all rounds | $4 |
+| Judge validation, the smoke judging and all rounds | $4 |
 | Pilot for R | $5 |
 | Pilot for P-Opus | $5 |
 | Pilot for P-Fable | $6 |
@@ -607,7 +634,7 @@ or holds an id that does not start with the recorded session model; for
 rubric or items hash differs from the experiment's pins; when its `items`
 are missing or lack an id the rule reads; and when a fixture's `items.json`
 in this checkout no longer has its pinned hash. Lines in `judge_errors`
-alone do not make a run defective. Beside the verdict, and never gating:
+or `measure_errors` alone do not make a run defective. Beside the verdict, and never gating:
 per-fixture counts, decoy yeses on the planted fixtures, the judge's other
 counts, the severity given to the planted item, the plans' task and word
 counts, cost, turns and tokens per arm. Exit statuses are as for the

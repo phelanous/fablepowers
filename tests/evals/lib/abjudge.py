@@ -27,7 +27,9 @@ answers in refs/<name>.expected.json) of the named fixtures, or of every
 fixture with an items.json, N times each; prints one line per mismatch and the
 total cost; writes its result as validate-<n>.json in --out, a directory
 outside every git work tree; stops before a judge call whose worst case could
-pass --cap; exits 0 only when every answer matched.
+pass --cap, and at the first judging whose every call was rejected (a judge
+that cannot answer), printing the rejections; exits 0 only when every answer
+matched.
 """
 import argparse
 import glob
@@ -534,7 +536,7 @@ def validate(repo, out_dir, passes, cap, fixtures, stdout=sys.stdout):
     os.makedirs(out_dir, exist_ok=True)
     result_path = next_result_path(out_dir)
     worst = CAP_USD * MAX_CALLS
-    spent, calls, mismatches, runs, stopped = Fraction(0), 0, [], [], False
+    spent, calls, mismatches, runs, stopped, unanswered = Fraction(0), 0, [], [], False, False
     for name, fdir, spec, plan, ref, doc, expected in plan_jobs:
         for n in range(1, passes + 1):
             if spent + worst > cap:
@@ -562,20 +564,30 @@ def validate(repo, out_dir, passes, cap, fixtures, stdout=sys.stdout):
             runs.append({"fixture": name, "reference": ref, "pass": n, "ok": r["ok"], "calls": r["calls"],
                          "cost_usd": r["cost_usd"], "model": r["model"], "answers": r["answers"],
                          "other_count": r["other_count"], "errors": r["errors"]})
-        if stopped:
+            if not r["ok"]:
+                # Every call was rejected: a judge that cannot answer fails the same way on every
+                # reference, so the round stops here rather than spend the rest of its cap on it.
+                print("judge: stopping the round: no answer passed the mechanical checks in %d call(s) on %s "
+                      "%s pass %d; rejections:" % (r["calls"], name, ref, n), file=stdout)
+                for e in r["errors"]:
+                    print("  " + e, file=stdout)
+                unanswered = True
+                break
+        if stopped or unanswered:
             break
-    matched = not mismatches and not stopped
+    matched = not mismatches and not stopped and not unanswered
     write_json(result_path, {
         "fixtures": list(fixtures), "passes": passes, "cap_usd": float(cap), "spent_usd": float(spent),
-        "calls": calls, "stopped_by_cap": stopped, "all_matched": matched,
+        "calls": calls, "stopped_by_cap": stopped, "stopped_by_judge_failure": unanswered,
+        "all_matched": matched,
         "judge": {"model": MODEL, "argv": list(JUDGE_ARGV), "cap_usd": float(CAP_USD),
                   "rubric_sha256": sha256_file(os.path.join(DEFAULT_REPO, RUBRIC_REL))},
         "mismatches": [{("pass" if k == "pass_" else k): v for k, v in m.items()} for m in mismatches],
         "runs": runs,
     })
-    print("total cost: %s over %d judge call(s); %d mismatch(es)%s; result: %s"
-          % (money(spent), calls, len(mismatches), ", stopped by the cap" if stopped else "", result_path),
-          file=stdout)
+    print("total cost: %s over %d judge call(s); %d mismatch(es)%s%s; result: %s"
+          % (money(spent), calls, len(mismatches), ", stopped by the cap" if stopped else "",
+             ", stopped: the judge could not answer" if unanswered else "", result_path), file=stdout)
     return 0 if matched else 1
 
 

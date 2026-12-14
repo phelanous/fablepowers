@@ -240,7 +240,7 @@ class Run:
         if arm:
             env.update(EVAL_ARM=arm, EVAL_SLOT="1", EVAL_ATTEMPT="1", EVAL_CLAUDE_VERSION="9.9.9")
         p = subprocess.run([sys.executable, "-I", ABSCOPE, "score", "--repo", self.repo, "--out", self.out,
-                            "--fixture", self.fixture], cwd=self.repo, env=env, stdout=subprocess.PIPE,
+                            "--fixture", self.fixture], cwd=self.repo if os.path.isdir(self.repo) else self.tmp, env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, universal_newlines=True)
         self.case.assertEqual(p.returncode, expect_rc, p.stdout + p.stderr)
         self.stdout = p.stdout
@@ -565,6 +565,129 @@ class Rescore(unittest.TestCase):
         self.assertEqual(m["judge_calls"], 1)
         self.assertAlmostEqual(m["judge_cost_usd"], 0.01)
         self.assertIsNone(m["items"])
+
+
+class Uncountable(unittest.TestCase):
+    """S1: a run the comparison tool could never count is invalid, so the driver runs the slot again."""
+
+    def test_planner_with_an_empty_transcript_is_invalid(self):
+        r = Run(self, "planner").valid()
+        r.main = []  # run-eval.sh found no transcript and saved an empty session.jsonl
+        m = r.score()
+        self.assertFalse(m["valid"], m)
+        self.assertEqual(m["invalid_reason"],
+                         "the transcript shows no orchestrator model id (lost or empty transcript)")
+        self.assertEqual((r.judge_calls(), m["judge_calls"]), (0, 0))
+        self.assertIsNone(m["items"])
+        self.assertEqual(m["orchestrator_models"], [])
+        rc, text = r.check()
+        self.assertNotEqual(rc, 0, text)
+        self.assertIn("[FAIL] orchestrator-models", text)
+
+    def test_plan_review_whose_reviewer_left_no_model_ids_is_invalid(self):
+        r = Run(self, "plan-review")
+        r.dispatch("tu-rev", "fablepowers:reviewer", "Review the plan; write reports/review-plan.md", models=())
+        r.report(REPORT)
+        r.answers(GOOD_SR)
+        m = r.score()
+        self.assertFalse(m["valid"], m)
+        self.assertEqual(m["invalid_reason"],
+                         "the reviewer's transcript shows no model id (no reviewer subagent records)")
+        self.assertEqual((r.judge_calls(), m["judge_calls"]), (0, 0))
+        self.assertEqual((m["orchestrator_models"], m["reviewer_models"]), ([SESSION_MODEL], []))
+        rc, text = r.check()
+        self.assertNotEqual(rc, 0, text)
+        self.assertIn("[PASS] orchestrator-models", text)
+        self.assertIn("[FAIL] reviewer-models", text)
+
+    def test_a_valid_run_prints_both_model_conditions(self):
+        r = Run(self, "plan-review").valid()
+        r.score()
+        rc, text = r.check()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("[PASS] orchestrator-models", text)
+        self.assertIn("[PASS] reviewer-models", text)
+
+    def test_a_plan_waves_fault_is_a_measure_error_not_a_defect(self):
+        r = Run(self, "planner").valid()
+        r.save_run()
+        sleeper = os.path.join(r.tmp, "slow-plan-waves")
+        write(sleeper, "sleep 5\n")
+        buf = io.StringIO()
+        with mock.patch.object(abscope, "PLAN_WAVES", sleeper), \
+                mock.patch.object(abscope, "PLAN_WAVES_TIMEOUT", 0.2), \
+                mock.patch.dict(os.environ, {"AB_JUDGE": r.prog, "EVAL_CLAUDE_VERSION": "9.9.9"}), \
+                contextlib.redirect_stdout(buf):
+            rc = abscope.main(["score", "--repo", r.repo, "--out", r.out, "--fixture", r.fixture,
+                               "--arm", "baseline", "--slot", "1", "--attempt", "1"])
+        self.assertEqual(rc, 0, buf.getvalue())
+        m = r.metrics()
+        self.assertTrue(m["valid"], m)
+        self.assertEqual(m["errors"], [])
+        self.assertEqual(len(m["measure_errors"]), 1, m["measure_errors"])
+        self.assertTrue(m["measure_errors"][0].startswith("plan-waves: TimeoutExpired"), m["measure_errors"])
+        self.assertEqual((m["plan_waves_pass"], m["task_count"]), (None, None))
+        self.assertEqual(m["word_count"], len(PLANNER_PLAN.split()))
+        self.assertEqual(r.judge_calls(), 1)
+
+    def test_a_clean_run_has_no_measure_errors(self):
+        for kind in ("plan-review", "planner"):
+            with self.subTest(kind=kind):
+                m = Run(self, kind).valid().score()
+                self.assertEqual(m["measure_errors"], [])
+
+
+class RescoreWithoutTheRepository(unittest.TestCase):
+    """S2: a rescore after the fixture repository is gone decides from the saved files."""
+
+    def test_a_valid_attempt_stays_valid(self):
+        for kind in ("plan-review", "planner"):
+            with self.subTest(kind=kind):
+                r = Run(self, kind).valid()
+                first = r.score()
+                self.assertTrue(first["valid"], first)
+                with open(os.path.join(r.out, "repo-path.txt")) as f:
+                    recorded = f.read()
+                shutil.rmtree(r.repo)
+                r.repo = os.path.join(r.tmp, "nonexistent", "repo")
+                r.answers(answer([no("x")]))  # a judge asked again would be rejected
+                second = r.score()
+                self.assertIn("is not a git repository; deciding from the files saved", r.stdout)
+                self.assertTrue(second["valid"], second)
+                self.assertEqual(second["errors"], [])
+                for key in ("items", "other_count", "judge", "judge_cost_usd", "judge_calls", "judge_errors",
+                            "session_cost_usd", "cost_usd", "invalid_reason", "orchestrator_models"):
+                    self.assertEqual(second[key], first[key], key)
+                self.assertEqual(r.judge_calls(), 1)
+                with open(os.path.join(r.out, "repo-path.txt")) as f:
+                    self.assertEqual(f.read(), recorded)
+                for name in ("document.md", "spec.md", "scope-state.json"):
+                    self.assertTrue(os.path.isfile(os.path.join(r.out, name)), name)
+
+    def test_a_directory_that_is_not_a_repository_is_the_same(self):
+        r = Run(self, "planner").valid()
+        first = r.score()
+        shutil.rmtree(os.path.join(r.repo, ".git"))
+        second = r.score()
+        self.assertEqual((second["valid"], second["errors"], second["items"]), (True, [], first["items"]))
+        self.assertEqual(r.judge_calls(), 1)
+        # A plain directory inside another repository is not the fixture repository either.
+        subprocess.run(["git", "init", "-q", r.tmp], check=True, stdout=subprocess.DEVNULL)
+        third = r.score()
+        self.assertIn("is not a git repository; deciding from the files saved", r.stdout)
+        self.assertEqual((third["valid"], third["errors"], third["items"]), (True, [], first["items"]))
+        self.assertEqual(r.judge_calls(), 1)
+
+    def test_without_saved_files_it_is_an_error_as_before(self):
+        r = Run(self, "planner").valid()
+        shutil.rmtree(r.repo)
+        m = r.score()
+        self.assertFalse(m["valid"])
+        self.assertEqual(len(m["errors"]), 1, m["errors"])
+        self.assertTrue(m["errors"][0].startswith("save: "), m["errors"])
+        self.assertEqual(r.judge_calls(), 0)
+        with open(os.path.join(r.out, "repo-path.txt")) as f:
+            self.assertEqual(f.read(), r.repo + "\n")
 
 
 class Measures(unittest.TestCase):

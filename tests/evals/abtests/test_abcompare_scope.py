@@ -504,6 +504,22 @@ class IncompleteTest(ScopeBase):
         s = self.keep_pr(common={"judge_errors": ["answer 1: quote not found"], "judge_calls": 2})
         self.assert_verdict(s, "VERDICT: KEEP", 0)
 
+    def test_measure_errors_and_null_measures_are_not_a_reason(self):
+        # A plan-waves call that failed on a valid run: the fault is in measure_errors, the measure null.
+        faulted = {"measure_errors": ["plan-waves: TimeoutExpired: timed out"], "plan_waves_pass": None,
+                   "task_count": None, "word_count": None, "turns": None, "output_tokens": None}
+        s = self.keep_p({("sp-knob", "candidate", 1): faulted})
+        proc = self.assert_verdict(s, "VERDICT: KEEP", 0)
+        line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("  candidate (not gating)"))
+        self.assertIn("median tasks 3", line)  # the two other runs' measures
+        self.assertIn("plan-waves passes 2/3", line)
+        self.assertIn("turns -", line)
+        self.assertIn("output tokens -", line)
+        shutil.rmtree(os.path.join(self.tmp, "x"))
+        s = self.keep_p(common=faulted)
+        proc = self.assert_verdict(s, "VERDICT: KEEP", 0)
+        self.assertIn("median tasks -, median words -, plan-waves passes 0/3", proc.stdout)
+
     def test_uncounted_fourth_run_with_a_wrong_model_changes_nothing(self):
         s = self.keep_pr()
         s.write("sr-knob", "baseline", 4, s.metrics("sr-knob", "baseline", 4, orchestrator_models=[]))

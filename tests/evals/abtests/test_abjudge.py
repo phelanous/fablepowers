@@ -515,12 +515,52 @@ class Validate(Base):
         self.assertEqual(len(self.requests()), 1)  # no further call
         self.assertEqual(self.result(2)["spent_usd"], 0)
 
-    def test_judge_failure_is_a_mismatch(self):
+    def test_judge_failure_is_a_mismatch_and_stops_the_round(self):
         self.answers("garbage", "garbage", "garbage", self.SILENT)
         p = self.run_validate("--passes", "1", "--cap", "4")
         self.assertEqual(p.returncode, 1)
         self.assertIn("MISMATCH sr-a flags pass 1: judge failed after 3 calls", p.stdout)
-        self.assertAlmostEqual(self.result()["spent_usd"], 0.80)
+        self.assertEqual(len(self.requests()), 3)  # silent is not judged
+        r = self.result()
+        self.assertAlmostEqual(r["spent_usd"], 0.75)  # three calls with no cost, each charged $0.25
+        self.assertTrue(r["stopped_by_judge_failure"])
+
+    def second_fixture(self):
+        fx = self.fixture(SR_ITEMS, name="sr-b", repo=self.repo)
+        write(os.path.join(fx, "seed", "docs", "specs", "demo.md"), SPEC)
+        write(os.path.join(fx, "seed", "docs", "plans", "demo.md"), PLAN)
+        write(os.path.join(fx, "refs", "flags.md"), DOC)
+        write(os.path.join(fx, "refs", "flags.expected.json"), {"csv": True, "json": False})
+
+    def test_a_judge_that_cannot_answer_stops_a_full_round_after_three_calls(self):
+        # S3: the start-up record lists a plugin on every call, so every call is rejected alike.
+        self.second_fixture()
+        plugged = answer([yes("csv", "T2 adds a `CSV` export"), no("json")], cost=0.03,
+                         startup={"tools": [], "plugins": [{"name": "p"}], "mcp_servers": []})
+        self.answers(*[plugged] * 30)
+        p = self.run_validate("--passes", "2", "--cap", "4")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.requests()), 3)
+        self.assertIn("judge: stopping the round: no answer passed the mechanical checks in 3 call(s) on sr-a "
+                      "flags pass 1", p.stdout)
+        self.assertEqual(p.stdout.count("startup lists plugins"), 6)  # in the MISMATCH line and the list
+        self.assertIn("stopped: the judge could not answer", p.stdout)
+        r = self.result()
+        self.assertEqual((r["calls"], r["stopped_by_judge_failure"], r["all_matched"], len(r["runs"])),
+                         (3, True, False, 1))
+        self.assertAlmostEqual(r["spent_usd"], 0.09)
+
+    def test_a_judge_that_answers_wrongly_runs_the_round_to_the_end(self):
+        self.second_fixture()
+        self.answers(*[self.SILENT] * 6)  # answers every time; every flags reference mismatches
+        p = self.run_validate("--passes", "2", "--cap", "4")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(len(self.requests()), 6)  # 3 references x 2 passes
+        self.assertEqual(len([ln for ln in p.stdout.splitlines() if ln.startswith("MISMATCH")]), 4)
+        self.assertNotIn("stopping the round", p.stdout)
+        r = self.result()
+        self.assertEqual((r["calls"], r["stopped_by_judge_failure"], len(r["runs"])), (6, False, 6))
+        self.assertAlmostEqual(r["spent_usd"], 0.30)
 
     def test_work_tree_output_refused(self):
         work_tree = os.path.join(self.tmp, "a-work-tree")

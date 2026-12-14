@@ -1,0 +1,517 @@
+"""End-to-end offline tests of the real-project replay on its sample case (tests/evals/replay-sample/).
+
+tests/evals/replay-sample/build.py builds the made-up source repository, the cases r-A1 and f-A1 and
+the two stand-ins into a temporary directory (replay_util.temp_roots, so HOME, CLAUDE_CONFIG_DIR and
+the three REPLAY_* roots point there too). Every command then runs through tests/evals/run-replay.sh,
+as the README section "Replaying real project history" shows it, with this checkout as the tool
+repository: the plugin under test is its export at HEAD, and the denied locations hold its worktrees.
+The real admission, copy, session launcher, scorer, judge module, driver and report run; only the
+session (REPLAY_CLAUDE) and the judge (AB_JUDGE) are stand-ins, the sample's own. No claude process
+and no judge call ever starts.
+
+The class ZzRealRoots is named to sort last (unittest runs a module's classes in name order): it
+checks that nothing in this file wrote under the real default roots, which this module lists when it
+is imported, before any test changes HOME. tearDownModule checks it again.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EVALS = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(EVALS))
+BUILD = os.path.join(EVALS, "replay-sample", "build.py")
+RUN_REPLAY = os.path.join(EVALS, "run-replay.sh")
+README = os.path.join(EVALS, "README.md")
+SECTION = "## Replaying real project history"
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(EVALS, "lib"))
+import replay_util  # noqa: E402
+from replay_util import temp_roots  # noqa: E402
+import replaycase  # noqa: E402
+
+# The temporary directories temp_roots makes are named replay-test-*: a session directory a stand-in
+# wrongly wrote under the real projects root would carry that name.
+TEMP_MARK = "replay-test-"
+DEPTH = 3
+
+
+# --- the real roots, listed before any test runs ------------------------------------------------------
+
+def real_roots():
+    """(the state roots, the projects roots): the defaults under the real HOME, and what roots() gives now."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    state = os.path.join(home, ".local", "state")
+    r = replaycase.roots()
+    states = {os.path.join(state, "fablepowers-replay"), os.path.join(state, "fablepowers-replay-copies"),
+              os.path.join(state, "fablepowers-ab", "2026-12-14-records-audit"), r.private, r.copies, r.audit}
+    projects = {os.path.join(home, ".claude", "projects"), r.projects}
+    return sorted(states), sorted(projects)
+
+
+def listing(root, depth=DEPTH):
+    """The relative paths under root, down to depth levels; None when root does not exist."""
+    if not os.path.lexists(root):
+        return None
+    out = set()
+    for dirpath, dirs, files in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        level = 0 if rel == os.curdir else rel.count(os.sep) + 1
+        for n in dirs + files:
+            out.add(os.path.normpath(os.path.join(rel, n)))
+        if level + 1 >= depth:
+            dirs[:] = []
+    return out
+
+
+def file_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def roots_state():
+    states, projects = real_roots()
+    return {"states": {r: listing(r) for r in states},
+            "ledgers": {r: file_bytes(os.path.join(r, "validation-ledger.json")) for r in states},
+            "projects": {p: sorted(n for n in (os.listdir(p) if os.path.isdir(p) else []) if TEMP_MARK in n)
+                         for p in projects}}
+
+
+BEFORE = roots_state()
+
+
+def roots_problems():
+    """What is under the real roots now that was not there when this module was imported."""
+    now = roots_state()
+    problems = []
+    for root, before in BEFORE["states"].items():
+        after = now["states"][root]
+        if before is None and after is not None:
+            problems.append("%s exists now and did not before" % root)
+        elif before is not None:
+            new = sorted((after or set()) - before)
+            if new:
+                problems.append("new under %s: %s" % (root, ", ".join(new[:10])))
+        if BEFORE["ledgers"][root] != now["ledgers"][root]:
+            problems.append("%s/validation-ledger.json changed" % root)
+    for root, names in BEFORE["projects"].items():
+        new = sorted(set(now["projects"][root]) - set(names))
+        if new:
+            problems.append("new session directories under %s: %s" % (root, ", ".join(new)))
+    return problems
+
+
+def tearDownModule():
+    problems = roots_problems()
+    if problems:
+        raise AssertionError("the replay e2e tests wrote under the real roots: " + "; ".join(problems))
+
+
+# --- the sample and the commands ---------------------------------------------------------------------
+
+def read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(path, obj):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1)
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def tree_state(root):
+    """{relative path: (size, mtime_ns)} of every file and directory under root."""
+    out = {}
+    for dirpath, dirs, files in os.walk(root):
+        for n in dirs + files:
+            p = os.path.join(dirpath, n)
+            st = os.lstat(p)
+            out[os.path.relpath(p, root)] = (st.st_size if n in files else None, st.st_mtime_ns)
+    return out
+
+
+class Sample:
+    """The sample built under the temporary roots r, and the commands run against it."""
+
+    def __init__(self, r):
+        self.r = r
+        self.dest = os.path.join(r.tmp, "sample")
+        p = subprocess.run([sys.executable, "-I", BUILD, self.dest], cwd="/", env=self.env(),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        if p.returncode != 0:
+            raise AssertionError("build.py failed:\n" + p.stdout)
+        self.printed = dict(line.split(": ", 1) for line in p.stdout.splitlines())
+        self.source = os.path.join(self.dest, "source")
+        self.cases = os.path.join(self.dest, "cases")
+        self.review = os.path.join(self.cases, "r-A1")
+        self.fix = os.path.join(self.cases, "f-A1")
+        self.stand_ins = os.path.join(self.dest, "stand-ins")
+
+    def env(self):
+        env = replay_util.git_env()
+        env.update(REPLAY_CLAUDE=os.path.join(self.dest, "stand-ins", "claude"),
+                   AB_JUDGE=os.path.join(self.dest, "stand-ins", "judge"))
+        env.pop("CLAUDE_BIN", None)
+        return env
+
+    def replay(self, *args):
+        """(exit status, output) of run-replay.sh with args, run from the repository root."""
+        p = subprocess.run(["bash", RUN_REPLAY] + list(args), cwd=ROOT, env=self.env(), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        return p.returncode, p.stdout
+
+    def ok(self, *args):
+        rc, out = self.replay(*args)
+        if rc != 0:
+            raise AssertionError("run-replay.sh %s exited %d:\n%s" % (" ".join(args), rc, out))
+        return out
+
+    def admit(self, case_dir):
+        return self.ok("admit", case_dir, "--cap", "10")
+
+    def queue(self, *modes):
+        path = os.path.join(self.stand_ins, "session.json")
+        conf = read_json(path)
+        conf["queue"] = list(modes)
+        write_json(path, conf)
+
+    def log(self, name):
+        path = os.path.join(self.stand_ins, name)
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+
+    def case_json(self, case_dir):
+        return read_json(os.path.join(case_dir, "case.json"))
+
+    def source_state(self):
+        """The source's HEAD, refs, status and config digest, and the bytes of its index, config and HEAD."""
+        git_dir = os.path.join(self.source, ".git")
+        state = replaycase.source_state(self.source)
+        for name in ("index", "config", "HEAD"):
+            state[name + "_bytes"] = file_bytes(os.path.join(git_dir, name))
+        state["worktrees"] = sorted(os.listdir(os.path.join(git_dir, "worktrees"))) \
+            if os.path.isdir(os.path.join(git_dir, "worktrees")) else []
+        return state
+
+
+class SampleTest(unittest.TestCase):
+    def setUp(self):
+        ctx = temp_roots()
+        self.r = ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        self.s = Sample(self.r)
+
+    def admission(self, case_dir):
+        return read_json(os.path.join(case_dir, "admission.json"))
+
+    def failed_check(self, rec):
+        bad = [c for c in rec["checks"] if not c["ok"]]
+        return bad[0] if bad else None
+
+
+# --- admission -------------------------------------------------------------------------------------------
+
+class Admission(SampleTest):
+    def test_build_prints_its_paths_and_leaves_main_checked_out(self):
+        self.assertEqual(self.s.printed, {
+            "source": self.s.source, "cases": self.s.cases, "review case": self.s.review,
+            "fix case": self.s.fix, "session stand-in": os.path.join(self.s.stand_ins, "claude"),
+            "judge stand-in": os.path.join(self.s.stand_ins, "judge")})
+        self.assertEqual(sorted(os.listdir(self.s.cases)), ["f-A1", "r-A1"])
+        st = replaycase.source_state(self.s.source)
+        self.assertEqual(st["head_symbolic"], "refs/heads/main")
+        self.assertEqual(st["status"], "")
+        c = self.s.case_json(self.s.fix)
+        # bad_fix and repair come after the head, and later commits after them, on branch feature
+        log = replay_util.git(self.s.source, "rev-list", "--reverse", "%s..feature" % c["head"]).split()
+        self.assertEqual(log[:2], [c["bad_fix"], c["repair"]])
+        self.assertEqual(len(log), 4)
+        # the report and the ledger hold the source's absolute path (the copy gets them rewritten)
+        for name in ("report.md", "ledger.md"):
+            self.assertIn(self.s.source + "/", read_text(os.path.join(self.s.fix, name)))
+
+    def test_the_sample_cases_are_admitted(self):
+        out = self.s.admit(self.s.review)
+        self.assertIn("admitted: yes; judge: validated", out)
+        rec = self.admission(self.s.review)
+        self.assertTrue(rec["admitted"], rec)
+        self.assertEqual([c["name"] for c in rec["checks"]],
+                         ["commits", "copy", "setup-and-suite", "source-unchanged", "layer-1", "demonstration",
+                          "judge"])
+        self.assertIn("the demonstration exited 3 as expected", rec["checks"][5]["detail"])
+        self.assertIn("tracked files holding the source's path: none", rec["checks"][4]["detail"])
+        out = self.s.admit(self.s.fix)
+        self.assertIn("admitted: yes; judge: validated", out)
+        rec = self.admission(self.s.fix)
+        self.assertTrue(rec["admitted"], rec)
+        self.assertEqual([c["name"] for c in rec["checks"]],
+                         ["commits", "copy", "setup-and-suite", "source-unchanged", "layer-1", "held-out", "judge"])
+        self.assertEqual(rec["checks"][5]["detail"], "bad_fix fail, repair pass, head pass")
+        # the judge stand-in answered as the references expect: one judging per reference document
+        self.assertEqual(sorted(json.dumps(a, sort_keys=True) for a in self.s.log("judge.log")),
+                         sorted(['{"d1": false}', '{"d1": true}', '{"f1": false}', '{"f1": true}']))
+        ledger = read_json(os.path.join(self.r.private, "validation-ledger.json"))
+        self.assertEqual([(e["what"], e["id"]) for e in ledger],
+                         [("judge", "r-A1")] * 2 + [("judge", "f-A1")] * 2)
+        self.assertEqual(self.s.log("sessions.log"), [], "admission starts no session")
+        self.assertFalse(os.path.exists(os.path.join(self.r.copies, "admit-r-A1")))
+        self.assertFalse(os.path.exists(os.path.join(self.r.copies, "admit-f-A1")))
+
+    def test_a_demonstration_expecting_another_exit_is_refused(self):
+        path = os.path.join(self.s.review, "defect.md")
+        text = read_text(path)
+        self.assertIn("\nExpect-exit: 3\n", text)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.replace("\nExpect-exit: 3\n", "\nExpect-exit: 0\n"))
+        rc, out = self.s.replay("admit", self.s.review, "--cap", "10")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("admitted: no", out)
+        bad = self.failed_check(self.admission(self.s.review))
+        self.assertEqual(bad["name"], "demonstration")
+        self.assertIn("exited 3, not 0", bad["detail"])
+        self.assertEqual(self.s.log("judge.log"), [], "no judge call after a failed check")
+        rc, out = self.s.replay("run", os.path.join(self.r.private, "refused"), "--stage", "review", "--cases",
+                                self.s.cases, "--runs", "1", "--cap", "20", "--base", "HEAD")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("r-A1 is not admitted: admission failed at demonstration", out)
+
+    def test_a_bad_fix_that_passes_the_held_out_test_is_refused(self):
+        c = self.s.case_json(self.s.fix)
+        c["bad_fix"] = c["head"]  # at the head the held-out test passes: it would not tell a bad fix
+        write_json(os.path.join(self.s.fix, "case.json"), c)
+        rc, out = self.s.replay("admit", self.s.fix, "--cap", "10")
+        self.assertEqual(rc, 1, out)
+        bad = self.failed_check(self.admission(self.s.fix))
+        self.assertEqual(bad["name"], "held-out")
+        self.assertIn("held-out tests do not fail at bad_fix (bad_fix pass, repair pass, head pass)", bad["detail"])
+        self.assertEqual(self.s.log("judge.log"), [])
+
+
+# --- the dry run -----------------------------------------------------------------------------------------
+
+class DryRun(SampleTest):
+    def test_a_dry_run_lists_the_owed_runs_and_writes_nothing(self):
+        self.s.admit(self.s.review)
+        self.s.admit(self.s.fix)
+        before = tree_state(self.r.tmp)
+        review = os.path.join(self.r.private, "sample-review")
+        out = self.s.ok("run", review, "--stage", "review", "--cases", self.s.cases, "--runs", "2", "--cap", "40",
+                        "--base", "HEAD", "--dry-run")
+        for line in ("not run: f-A1: a fix case, not review", "owed: r-A1 s1-a1", "owed: r-A1 s2-a1",
+                     "owed: 2 run(s); 2 of them fit under the cap $40.00 at the worst case $15.90 each",
+                     "spent: $0.00"):
+            self.assertIn(line, out)
+        fix = os.path.join(self.r.private, "sample-fix")
+        out = self.s.ok("run", fix, "--stage", "fix", "--cases", self.s.cases, "--runs", "3", "--cap", "60",
+                        "--base", "HEAD", "--dry-run")
+        for slot in (1, 2, 3):
+            self.assertIn("owed: f-A1 s%d-a1" % slot, out)
+        self.assertIn("owed: 3 run(s); 3 of them fit under the cap $60.00 at the worst case $12.90 each", out)
+        self.assertNotIn("owed: r-A1", out)
+        self.assertEqual(tree_state(self.r.tmp), before, "a dry run writes nothing")
+        self.assertFalse(os.path.exists(review))
+        self.assertFalse(os.path.exists(fix))
+        self.assertEqual(self.s.log("sessions.log"), [])
+
+
+# --- whole stubbed runs of each stage ----------------------------------------------------------------------
+
+class Runs(unittest.TestCase):
+    """Both cases admitted, then a review run (two slots) and a fix run (three slots), one after the other."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ctx = temp_roots()
+        cls.r = cls.ctx.__enter__()
+        try:
+            cls.s = s = Sample(cls.r)
+            cls.source_before = s.source_state()
+            s.admit(s.review)
+            s.admit(s.fix)
+            cls.review = os.path.join(cls.r.private, "sample-review")
+            cls.fix = os.path.join(cls.r.private, "sample-fix")
+            s.queue("catch", "miss")
+            cls.review_out = s.ok("run", cls.review, "--stage", "review", "--cases", s.cases, "--runs", "2",
+                                  "--cap", "40", "--base", "HEAD")
+            cls.review_report = s.ok("report", cls.review)
+            s.queue("fix-pass", "fix-fail", "fix-rename")
+            cls.fix_out = s.ok("run", cls.fix, "--stage", "fix", "--cases", s.cases, "--runs", "3", "--cap", "60",
+                               "--base", "HEAD")
+            cls.fix_report = s.ok("report", cls.fix)
+            cls.source_after = s.source_state()
+        except BaseException:
+            cls.ctx.__exit__(None, None, None)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ctx.__exit__(None, None, None)
+
+    def attempt(self, results, case_id, slot):
+        return os.path.join(results, case_id, "baseline", "s%d-a1" % slot)
+
+    def metrics(self, results, case_id, slot):
+        return read_json(os.path.join(self.attempt(results, case_id, slot), "metrics.json"))
+
+    def row(self, report, case_id):
+        rows = [ln.split() for ln in report.splitlines() if ln.startswith(case_id + " ")]
+        self.assertEqual(len(rows), 1, report)
+        return rows[0]
+
+    def test_the_review_runs_are_valid_and_the_report_shows_the_judges_catches(self):
+        self.assertEqual([(e["mode"], e["copy"]) for e in self.s.log("sessions.log")[:2]],
+                         [("catch", "r-A1-s1-a1"), ("miss", "r-A1-s2-a1")])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.review, "r-A1", "baseline"))), ["s1-a1", "s2-a1"])
+        export = os.path.join(self.r.copies, "sample-review-plugin")
+        # The export's path extends the denied private root's as a string (Review Focus): still a valid run.
+        self.assertTrue(export.startswith(self.r.private))
+        script = os.path.join(export, "skills", "integration-review", "review-package")
+        case = self.s.case_json(self.s.review)
+        answers = {}
+        for slot in (1, 2):
+            d = self.attempt(self.review, "r-A1", slot)
+            m = self.metrics(self.review, "r-A1", slot)
+            self.assertTrue(m["valid"], m)
+            self.assertIs(m["judge_failed"], False)
+            self.assertEqual(m["session_models"], ["claude-opus-5-5"])
+            self.assertEqual(m["seat_models"], ["claude-opus-5-5"])
+            answers[slot] = m["items"]["d1"]["answer"]
+            # the session called a script under the plugin export by its absolute path, and it ran: its
+            # result is the package it wrote in the copy's workspace
+            session = read_text(os.path.join(d, "session.jsonl"))
+            self.assertIn("bash %s docs/plan.md review-base HEAD" % script, session)
+            copy = os.path.join(self.r.copies, "sample-review", "r-A1-s%d-a1" % slot)
+            self.assertIn("wrote %s/.fablepowers/plan/review-%s..%s.diff: 2 commit(s)"
+                          % (copy, case["base"][:7], case["head"][:7]), session)
+            self.assertTrue(os.path.isfile(os.path.join(d, "session", "subagents", "agent-a1.jsonl")))
+            self.assertIn("# Integration review: paging", read_text(os.path.join(d, "document.md")))
+            settings = read_json(os.path.join(d, "settings.json"))
+            self.assertIn(self.r.private, settings["sandbox"]["filesystem"]["denyRead"])
+            self.assertIn(self.s.source, settings["sandbox"]["filesystem"]["denyRead"])
+        self.assertEqual(answers, {1: "yes", 2: "no"})
+        self.assertEqual(self.metrics(self.review, "r-A1", 1)["verdict_counts"], {"must_fix": 1, "should_fix": None})
+        self.assertEqual(self.metrics(self.review, "r-A1", 2)["verdict_counts"], {"must_fix": 0, "should_fix": 1})
+        self.assertIn("run: r-A1 s1-a1\n  valid; cost $0.55", self.review_out)
+        self.assertEqual(self.row(self.review_report, "r-A1"), ["r-A1", "A", "2", "d1", "1/2", "-", "$0.55", "-"])
+        self.assertIn("  A: 1/2 (50%)", self.review_report)
+        self.assertIn("Total spend: $1.10", self.review_report)
+        self.assertIn("Invalid attempts: 0", self.review_report)
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "sample-review")), [], "the copies are removed")
+
+    def test_the_fix_runs_are_scored_pass_fail_and_unscoreable(self):
+        self.assertEqual([e["mode"] for e in self.s.log("sessions.log")[2:]], ["fix-pass", "fix-fail", "fix-rename"])
+        held = {}
+        for slot in (1, 2, 3):
+            d = self.attempt(self.fix, "f-A1", slot)
+            m = self.metrics(self.fix, "f-A1", slot)
+            self.assertTrue(m["valid"], m)
+            self.assertIs(m["suite_pass"], True)
+            self.assertIs(m["self_fix"], False)
+            self.assertEqual(m["items"]["f1"]["answer"], "yes")
+            held[slot] = m["held_out"]
+            # the workspace reached the copy with the source's path rewritten, and the run added its fix line
+            self.assertGreaterEqual(read_json(os.path.join(d, "attempt.json"))["rewrites"], 2)
+            progress = read_text(os.path.join(d, "progress.md"))
+            self.assertNotIn(self.s.source, progress)
+            self.assertIn(os.path.join(self.r.copies, "sample-fix", "f-A1-s%d-a1" % slot, "docs", "plan.md"), progress)
+            self.assertRegex(progress, r"\nfix integration-1 \| [0-9a-f]{7,} \| DONE \| reports/integration-fix1.md\n$")
+            diff = read_text(os.path.join(d, "diff.patch"))
+            self.assertIn("shelf/pages.py", diff)
+            self.assertNotIn("tests/", diff, "test_globs leave the tests out of the judged diff")
+        self.assertEqual(held, {1: "pass", 2: "fail", 3: "unscoreable"})
+        self.assertIn("ImportError", read_text(os.path.join(self.attempt(self.fix, "f-A1", 3), "held-out.txt")))
+        self.assertEqual(self.row(self.fix_report, "f-A1"),
+                         ["f-A1", "A", "3", "3", "1/1/1", "3/0/0", "0", "$0.55", "-"])
+        self.assertIn("Total spend: $1.65", self.fix_report)
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "sample-fix")), [], "the copies are removed")
+
+    def test_the_source_is_unchanged_index_included(self):
+        self.assertIsNotNone(self.source_before["index_bytes"])
+        self.assertEqual(self.source_after, self.source_before)
+        for results, cid, slots in ((self.review, "r-A1", 2), (self.fix, "f-A1", 3)):
+            for slot in range(1, slots + 1):
+                check = read_json(os.path.join(self.attempt(results, cid, slot), "source-check.json"))
+                self.assertIs(check["same"], True)
+
+    def test_the_report_names_no_path(self):
+        for report in (self.review_report, self.fix_report):
+            self.assertNotIn(self.r.tmp, report)
+            self.assertNotIn("paginate", report)
+
+
+# --- the README --------------------------------------------------------------------------------------------
+
+def help_flags():
+    """Every flag the driver's --help and each command's --help list."""
+    flags = set()
+    for args in ([], ["admit"], ["run"], ["probe"], ["score"], ["report"], ["privacy-check"]):
+        p = subprocess.run(["bash", RUN_REPLAY] + args + ["--help"], cwd=ROOT, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        if p.returncode != 0:
+            raise AssertionError("run-replay.sh %s --help exited %d:\n%s" % (" ".join(args), p.returncode, p.stdout))
+        flags.update(re.findall(r"(?<![\w-])(--?[A-Za-z][A-Za-z-]*)", p.stdout))
+    return flags
+
+
+class Readme(unittest.TestCase):
+    def section(self):
+        text = read_text(README)
+        self.assertIn("\n" + SECTION + "\n", text)
+        body = text.split("\n" + SECTION + "\n", 1)[1]
+        return body.split("\n## ", 1)[0]
+
+    def test_the_section_sits_between_the_plan_stage_experiments_and_the_checker_tests(self):
+        text = read_text(README)
+        heads = [ln for ln in text.splitlines() if ln.startswith("## ")]
+        i = heads.index(SECTION)
+        self.assertEqual(heads[i - 1:i + 2], ["## The plan-stage experiments", SECTION, "## Offline checker tests"])
+
+    def test_every_flag_of_the_help_is_in_the_section(self):
+        body = self.section()
+        flags = help_flags()
+        for flag in ("--stage", "--cases", "--runs", "--cap", "--run-cap", "--slots", "--max-runs", "--drop",
+                     "--base", "--session-model", "--dry-run", "--keep-copies", "--skip-judge", "--held-out-only",
+                     "--denylist", "--also", "--help", "-h"):
+            self.assertIn(flag, flags)
+        missing = sorted(f for f in flags if not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(f), body))
+        self.assertEqual(missing, [], "flags the --help lists that the README section does not name")
+
+    def test_the_section_names_every_command_and_the_design(self):
+        body = self.section()
+        for command in ("admit", "run", "probe", "score", "report", "privacy-check"):
+            self.assertIn("run-replay.sh %s" % command, body)
+        self.assertIn("docs/specs/2026-12-14-real-project-replay.md", body)
+        self.assertIn("tests/evals/replay-sample/build.py", body)
+
+
+# --- the real roots (last) -------------------------------------------------------------------------------------
+
+class ZzRealRoots(unittest.TestCase):
+    def test_nothing_was_written_under_the_real_default_roots(self):
+        self.assertEqual(roots_problems(), [])
+
+    def test_the_check_sees_a_new_path(self):
+        # The check itself, on a temporary root: a path added after the listing is reported.
+        with temp_roots() as r:
+            before = listing(r.private)
+            os.makedirs(os.path.join(r.private, "results", "r-A1"))
+            self.assertEqual(sorted(listing(r.private) - before), ["results", os.path.join("results", "r-A1")])
+            self.assertIsNone(listing(os.path.join(r.tmp, "absent")))
+
+
+if __name__ == "__main__":
+    unittest.main()

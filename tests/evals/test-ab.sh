@@ -9,6 +9,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TESTS_DIR="${AB_TESTS_DIR:-$SCRIPT_DIR/abtests}"
 
+# A caller's GIT_DIR (a git hook exports it) and its kin would send the tests' git
+# calls into another repository: drop every name git treats as repository-local.
+git_local_vars="$(cd / && git rev-parse --local-env-vars)"
+while IFS= read -r v; do
+  if [[ -n "$v" ]]; then unset "$v"; fi
+done <<<"$git_local_vars"
+unset GIT_NAMESPACE
+
 # Isolate from the user's git config (signing, hooks, default branch names).
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 PYTHONDONTWRITEBYTECODE=1
 

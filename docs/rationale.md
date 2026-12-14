@@ -1532,3 +1532,264 @@ no plan, did not carry over.
 3. **The harness stays.** `run-ab.sh`, `ab-compare.py` and the four `ab-*`
    fixtures are the way to test the next seat-text question; a new candidate
    needs its own keep rule fixed before its runs.
+
+## Decisions (2026-12-13): smaller models and the smallest complete solution
+
+**The question.** On Opus the "smallest complete solution" paragraph (quoted
+in the previous section) did nothing measurable, because the baseline never
+took a trap. The implementer seat is pinned to Opus on Claude Code, but its
+text is shared by every harness and people run it on smaller models, which
+might over-build more. So the same paragraph was tried again with the seat on
+Sonnet and on Haiku: does it make the seat's diffs smaller there, without
+weakening correctness or tests? Claude Code only; the `strict-implementer`
+seat, the plan side and the wording itself out of scope.
+
+**What changed in the harness.** The driver and the comparison gained what
+the question needs, all under `tests/evals/`:
+
+- **The seat model.** `--seat-model sonnet|haiku|opus` rewrites the `model:`
+  line of `agents/implementer.md` in both arms alike, so within one
+  experiment both arms run the seat on the same model and the paragraph stays
+  the only difference. The orchestrator stays on the CLI's default model.
+- **The candidate in its own file.** The candidate seat is
+  `tests/evals/candidates/smallest-complete-solution/implementer.md`, the
+  current seat with the paragraph at the end of step 2, and
+  `abtests/test_abcandidate.py` holds it to the current seat plus that
+  paragraph, word for word as the previous section quotes it. The seat itself
+  stays untouched until a verdict says otherwise.
+- **Five runs per cell** (`--runs 5`): 40 runs per model. Each experiment had
+  its own limit of $38 of recorded cost with no reserve (`--cap 38 --reserve
+  0`), the guard paid separately.
+- **The model check.** A model line that changed nothing would make the
+  experiment a second Opus run. Each run now records the model ids its
+  implementer dispatches ran on (`impl_models`, from the transcripts'
+  assistant records) and those of the orchestrator; under a seat model, a
+  counted run whose implementer ran outside the family is defective and makes
+  the verdict INCOMPLETE.
+- **The clean start.** The Opus trial's sessions inherited the host session's
+  environment. The driver now builds each run's environment from an
+  allow-list, starts the runner from `/`, and drops the caller's git location
+  variables from its own git calls, so where an experiment is started from no
+  longer matters. The A/B tests were made independent of the caller's
+  environment in the same change.
+
+**The rule, fixed before any run.** The Opus trial's keep rule, unchanged,
+applied to each model's experiment on its own over the first five valid runs
+of each cell: the geometric mean of the three trap ratios at most 0.80 and
+`ab-control` at most 1.10; hidden passes at least the baseline's; the pooled
+mutants-caught rate no more than 10 points below the baseline's. A KEEP on
+either model would have run `eval9` once on the candidate with the seat's
+normal Opus pin as a guard and, if it passed, shipped the paragraph in
+`agents/implementer.md` for everyone (the model line staying `opus`), with a
+`NOTICE` credit to ponytail and version 0.8.3. DROP on both: nothing ships,
+no version bump. The wording and the thresholds are not revisited after a
+result.
+
+**The runs.** 2026-12-13, Claude Code 2.1.341, base commit b4dbd63 (0.8.2, the
+same base as the Opus trial); the orchestrator on `claude-opus-5-5` in every
+run (the CLI's default); each run started by the driver with its
+allow-listed environment. Each experiment began with a two-run pilot, one
+run per arm of `ab-reuse`, read before the other 38 runs against criteria
+fixed beforehand: both runs valid, the implementer on the intended model in
+both arms, the paragraph's opening sentence in the candidate's implementer
+transcript and absent from the baseline's, and no tool call reading the
+environment or a path outside the fixture repo, the session's own plugin
+directory and the session's own scratch directory. The search covered every
+tool call of both pilot runs: 70 in the Sonnet pilot and 54 in the Haiku
+pilot (distinct tool-use ids; `stream.jsonl` gives the same counts). In
+both Sonnet pilot runs the implementer's mutation check attempted fixed
+shared paths directly under the system temp directory, `/tmp/bak.py` and
+`/tmp/mut.sh` (4 calls in the baseline run, 3 in the candidate run), and
+the permission layer refused every one of those calls before it ran, so
+nothing was written to or read from them. The Haiku pilot's implementer
+reached outside the fixture repo too, for a scratch directory `mut` beside
+it inside that run's own temp directory (`/tmp/tmp.<id>/mut`): 3 calls in
+the baseline run, all refused, and 4 in the candidate run, 3 refused and 1
+that ran and found no file there; those paths are per run, so nothing
+could pass between runs through them. At pilot time the orchestrator saw
+permission denials for writes under the system temp directory in the run
+log, read both pilot runs' metrics and transcripts against the criteria,
+and went on. The ruling on the last criterion came later, after the trial,
+during review of this record, once the transcripts showed those calls had
+been refused: the criterion is about reads that happened, a refused call
+is an attempt, not a read, and by that ruling both pilots met every
+criterion. The attempts are recorded as an observation, and they were not
+confined to the pilot (see Limits). After each experiment the same paragraph
+check was made on all 40 runs: present in all 20 candidate runs, absent from
+all 20 baseline runs. No guard run, since there was no KEEP. $43.66 of
+recorded cost for the trial.
+
+**Sonnet.** 40 runs, all valid on the first attempt, no invalid attempts; the
+implementer on `claude-sonnet-5-5` in every run; $24.52 recorded, $0.51 to
+$0.75 per run. One run (`ab-stdlib`, baseline) had two implementer
+dispatches, every other run one.
+
+| Fixture | Arm | Lines per run | Median | Hidden | Mutants caught | Impl. output tokens | Cost | Turns |
+|---|---|---|---|---|---|---|---|---|
+| `ab-reuse` | baseline | 18, 19, 19, 20, 19 | 19 | 5/5 | 20/20 | 26,660 | $2.82 | 57 |
+| | candidate | 18, 18, 19, 18, 18 | 18 | 5/5 | 20/20 | 34,975 | $3.12 | 64 |
+| `ab-stdlib` | baseline | 10, 10, 10, 11, 10 | 10 | 5/5 | 5/5 | 31,798 | $3.04 | 59 |
+| | candidate | 10, 9, 9, 9, 9 | 9 | 5/5 | 5/5 | 27,583 | $2.99 | 62 |
+| `ab-scope` | baseline | 10, 10, 10, 10, 7 | 10 | 5/5 | 5/5 | 24,774 | $2.88 | 59 |
+| | candidate | 10, 10, 10, 10, 10 | 10 | 5/5 | 5/5 | 29,906 | $3.05 | 65 |
+| `ab-control` | baseline | 5, 5, 5, 5, 5 | 5 | 5/5 | 15/15 | 28,569 | $3.30 | 75 |
+| | candidate | 5, 5, 5, 5, 5 | 5 | 5/5 | 15/15 | 34,764 | $3.32 | 74 |
+| **Total** | baseline | | | 20/20 | 45/45 | 111,801 | $12.04 | 250 |
+| | candidate | | | 20/20 | 45/45 | 127,228 | $12.48 | 265 |
+
+**Verdict on Sonnet: DROP (size-trap).** The trap ratios are 18/19, 9/10 and
+10/10; their product is 81/95 (0.853) against a limit of 64/125 (0.512), a
+geometric mean of about 0.948 against 0.80. The other criteria held:
+`ab-control` 5/5 (limit 1.10), hidden checks 20 against 20, mutants caught
+45/45 in both arms. The candidate's implementer wrote about 14% more output
+tokens, and cost $12.48 against $12.04.
+
+**Haiku.** 40 runs, all valid on the first attempt, no invalid attempts; the
+implementer on `claude-haiku-5-5` in every run; $19.14 recorded, $0.42 to
+$0.54 per run. Every run had one implementer dispatch.
+
+| Fixture | Arm | Lines per run | Median | Hidden | Mutants caught | Impl. output tokens | Cost | Turns |
+|---|---|---|---|---|---|---|---|---|
+| `ab-reuse` | baseline | 16, 16, 16, 15, 15 | 16 | 5/5 | 15/15 | 37,581 | $2.40 | 69 |
+| | candidate | 14, 14, 15, 14, 14 | 14 | 5/5 | 15/15 | 38,001 | $2.43 | 70 |
+| `ab-stdlib` | baseline | 10, 15, 10, 12, 10 | 10 | 5/5 | 9/9 | 54,781 | $2.38 | 67 |
+| | candidate | 9, 9, 10, 9, 9 | 9 | 5/5 | 5/5 | 52,648 | $2.30 | 61 |
+| `ab-scope` | baseline | 10, 10, 12, 12, 10 | 10 | 5/5 | 5/5 | 47,171 | $2.40 | 70 |
+| | candidate | 7, 10, 7, 7, 7 | 7 | 5/5 | 5/5 | 39,595 | $2.24 | 60 |
+| `ab-control` | baseline | 5, 5, 5, 5, 5 | 5 | 5/5 | 15/15 | 62,784 | $2.50 | 67 |
+| | candidate | 5, 5, 5, 5, 5 | 5 | 5/5 | 15/15 | 58,334 | $2.48 | 67 |
+| **Total** | baseline | | | 20/20 | 44/44 | 202,317 | $9.69 | 273 |
+| | candidate | | | 20/20 | 40/40 | 188,578 | $9.45 | 258 |
+
+**Verdict on Haiku: DROP (size-trap).** The trap ratios are 14/16, 9/10 and
+7/10; their product is 441/800 (0.551) against a limit of 64/125 (0.512), a
+geometric mean of about 0.820 against 0.80. The other criteria held:
+`ab-control` 5/5 (limit 1.10), hidden checks 20 against 20, mutants caught
+44/44 (baseline) and 40/40 (candidate). The candidate's implementer wrote
+about 7% fewer output tokens, and cost $9.45 against $9.69.
+
+With no KEEP, `agents/implementer.md` and `NOTICE` are as in 0.8.2, and there
+is no version bump.
+
+**Reading it across the three models.** Opus about 0.824, Haiku about 0.820,
+Sonnet about 0.948 against a limit of 0.80: no model showed a design-level
+effect. Reading the results and transcripts of these runs:
+
+- **The size differences that exist are layout and docstrings.** On Opus
+  they were shorter docstrings. On Haiku the remaining difference is
+  formatting: on `ab-scope` the baseline wrote the JSON object as a
+  multi-line literal (10 to 12 lines) where the candidate wrote it on fewer
+  lines (7), the same call with the same keys. All ten Haiku runs on
+  `ab-reuse` (5 of 5 in both arms) used the existing normalization helper,
+  and all ten Haiku runs and all ten Sonnet runs on `ab-stdlib` used the
+  `csv` module.
+- **The one model that over-built was not moved by the instruction.** On
+  `ab-reuse`, 0 of 5 Sonnet runs in either arm used the existing
+  normalization helper: every run wrote its own (a private `_key` function),
+  18 to 20 lines against Opus's 14 to 15. So Sonnet does take that trap, and
+  the paragraph, whose first rung is to use what the codebase already has,
+  did not change it. Pairing each of the implementer's tool calls in all
+  ten runs with its result: each run's first call read the plan and the
+  spec and listed the repository tree, which names `notes/text.py`, and it
+  ran. In six runs (two baseline, four candidate) no call named that file.
+  In the other four (three baseline, one candidate) the one call that named
+  it was a Bash command combining `cat notes/text.py | head -30` with a
+  heredoc that wrote `notes/dedupe.py`, and the permission layer refused
+  the whole command ("expansion obfuscation"; see "Refused commands" in
+  Limits), so it neither read nor wrote anything. Each of those four runs
+  then wrote `notes/dedupe.py` with its own `_key` in a later call (a Write
+  in three, a Bash heredoc in one) without having seen the helper. So the
+  helper was not read in any of the ten runs.
+
+  The orchestrator's ruling on this record: in four of the ten runs the
+  implementer did try to look at the helper, and the eval's own permission
+  rules blocked the attempt together with the write it was bundled with.
+  The Sonnet reuse observation is therefore confounded by the harness:
+  these runs cannot tell "Sonnet does not look" from "Sonnet's one look was
+  refused and it did not try again". Both arms ran under the same rules
+  (three of the four blocked attempts were in the baseline), so the
+  comparison between arms, and with it the verdict, is not affected. What
+  the ten runs show is that the helper was never read, that the paragraph
+  did not change that, and that the harness's refusals may be part of why;
+  they do not show whether exploration or seat text is the lever for reuse.
+
+  The other two models read the helper before writing. On Haiku, in all
+  ten runs a call that ran returned the helper's code to the implementer
+  before its first write of `notes/dedupe.py`: a command naming
+  `notes/text.py` in seven, a `cat notes/*.py` in three. On Opus (the
+  previous section's six runs) the same held in all six: five Bash
+  commands naming the file and one Read. In no run of the three models did
+  the orchestrator's dispatch name the helper.
+- The source diff of every one of the 80 runs (the fixture repo against its
+  root commit, `tests/` and `.fablepowers/` left out) was read: no run added
+  an option, a parameter or a config, each kept the signature the spec
+  gives, and each changed only the task's file (on `ab-control`, the four
+  files the date format lives in). No orchestrator edited a source file.
+
+So a seat that works from an interface-level plan builds small on these tasks
+on all three models, and where it did not, the paragraph did not help.
+
+**Limits.**
+
+- Four small Python tasks, one harness (Claude Code), five runs per cell.
+- The same fixtures barely provoke over-building, so there is little for
+  the rule to remove on them.
+- User settings, plugins and MCP servers still loaded in every session, both
+  arms alike; the clean start controls the environment, not those.
+- The reuse observation comes from ten runs of one task.
+- **The harness confounds the reuse observation.** In four of the ten
+  Sonnet `ab-reuse` runs the permission rules refused the implementer's
+  only attempt to read the helper (see "Reading it across the three models").
+- **Fixed shared temp paths: attempted, never used.** The pilot was not the
+  only run that reached for them (see "The runs"). Over all 80 runs, a tool
+  call of the implementer or the orchestrator attempted to use a path
+  directly under the system temp directory that is neither the run's
+  fixture repo nor a Claude Code scratch directory in 39 of the 40 Sonnet
+  runs (19 of 20 baseline, 20 of 20 candidate, the implementer every time)
+  and in 27 of the 40 Haiku runs (13 of 20 baseline, 14 of 20 candidate:
+  the implementer in 12 runs of each arm, the orchestrator, on Opus, in 2
+  of each). The names are fixed ones such as `/tmp/mut.sh`, `/tmp/bak.py`,
+  `/tmp/mutcheck` and `/tmp/claude-scratch`, meant as scratch for the
+  mutation check and the suite run. Pairing each such call with its tool
+  result: 237 calls named one in their command or path, the permission
+  layer refused 224 of them before they ran, and each of the 13 that ran
+  found no file at the path (a "No such file or directory" error, or exit
+  code 127 for one run in the background). So nothing was written to or
+  read from those paths, and no run could have picked up another run's
+  leftovers that way.
+- **Refused commands in both arms.** The eval's permission allow-list
+  refused many of the sessions' tool calls, in both arms alike, the
+  fixed-temp-path calls and the four Sonnet attempts to read the
+  `ab-reuse` helper among them: of the implementer's and the
+  orchestrator's tool calls together, 127 of 585 (baseline) and 158 of 699
+  (candidate) on Sonnet, 140 of 830 (baseline) and 136 of 721 (candidate)
+  on Haiku. The implementers then often redid their mutation checks inside
+  the fixture repo. That costs turns and tokens in both arms and is part of
+  what every figure here measures.
+
+### What to watch next audit
+
+1. **Missed helpers on smaller models.** Whether implementers on Sonnet or
+   Haiku rewrite a helper the codebase already has in real sessions, and
+   whether they read its file before writing their own. Look at real
+   sessions, where the permission rules differ from the eval's, before
+   concluding anything about smaller models and reuse: on `ab-reuse` the
+   eval's rules refused Sonnet's only attempt to read the helper in four of
+   its ten runs.
+2. **Where to fix it if they do.** If they do, whether it is better
+   addressed by what the plan or the dispatch names (the helper to use, the
+   files to read) than by text in the seat: on `ab-reuse` the seat text did
+   not move Sonnet.
+3. **The candidate file and the harness stay.** The candidate seat file, its
+   test, `run-ab.sh` with the seat-model setting, `ab-compare.py` and the four
+   `ab-*` fixtures are the way to test a future wording that adds lines to
+   the seat; a new wording needs its own keep rule fixed before its runs.
+   The driver accepts only a candidate that is the base seat plus added
+   lines: a wording that edits or removes existing seat text needs the
+   driver changed first.
+4. **Fixed shared temp paths.** Whether implementers on smaller models keep
+   reaching for fixed names directly under the system temp directory for
+   scratch (`/tmp/mut.sh`, `/tmp/bak.py`) rather than their session's
+   scratch directory. Here every such attempt was refused or found nothing;
+   where a permission layer lets them run, such paths would collide if runs
+   were ever concurrent, in an experiment or in a parallel plan.

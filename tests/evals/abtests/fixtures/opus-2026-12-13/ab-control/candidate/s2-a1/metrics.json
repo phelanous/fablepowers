@@ -1,0 +1,21 @@
+{
+  "arm": "candidate",
+  "attempt": 1,
+  "claude_version": "2.1.341 (Claude Code)",
+  "cost_usd": 0.8192144,
+  "errors": [],
+  "fixture": "ab-control",
+  "hidden_pass": true,
+  "impl_dispatches": 1,
+  "impl_output_tokens": 4880,
+  "invalid_reason": null,
+  "mutants_caught": 3,
+  "mutants_flag": null,
+  "mutants_generated": 3,
+  "orchestrator_edited_source": false,
+  "slot": 2,
+  "source_lines": 5,
+  "task_sha": "a4defae",
+  "turns": 14,
+  "valid": true
+}

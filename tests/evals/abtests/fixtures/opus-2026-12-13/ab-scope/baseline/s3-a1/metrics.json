@@ -1,0 +1,21 @@
+{
+  "arm": "baseline",
+  "attempt": 1,
+  "claude_version": "2.1.341 (Claude Code)",
+  "cost_usd": 0.7793138000000001,
+  "errors": [],
+  "fixture": "ab-scope",
+  "hidden_pass": true,
+  "impl_dispatches": 1,
+  "impl_output_tokens": 5383,
+  "invalid_reason": null,
+  "mutants_caught": 1,
+  "mutants_flag": null,
+  "mutants_generated": 1,
+  "orchestrator_edited_source": false,
+  "slot": 3,
+  "source_lines": 10,
+  "task_sha": "bf8fd78",
+  "turns": 11,
+  "valid": true
+}

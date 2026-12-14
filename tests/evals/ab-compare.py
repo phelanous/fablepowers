@@ -14,8 +14,19 @@ The last line printed is the verdict:
     VERDICT: DROP (<criteria>)         exit 1
     VERDICT: INCOMPLETE (<reason>)     exit 3
 
-and a usage error exits 2. The keep rule is the spec's
-(docs/specs/2026-12-12-implementer-ladder.md, "The keep rule"), judged with
+and a usage error exits 2, as does an experiment.json that exists but cannot
+be read as one (not a JSON object, a `runs` that is not an odd integer >= 1,
+or a `seat_model` other than sonnet, haiku, opus or null).
+
+From <results>/experiment.json it reads the runs per cell (`runs`, 3 when the
+key or the file is absent) and the seat model (`seat_model`). Under a recorded
+seat model a counted run whose `impl_models` is missing, null, not a list of
+strings, empty, or holds an id that does not contain the family's name is
+defective: it cannot be rescored into validity. The models seen are printed
+either way and gate nothing else.
+
+The keep rule is the one recorded in docs/rationale.md ("Decisions
+(2026-12-13): the smallest complete solution", "The keep rule"), judged with
 integers and fractions.Fraction only, so a value exactly on a threshold holds.
 """
 import json
@@ -28,7 +39,8 @@ FIXTURES = ("ab-reuse", "ab-stdlib", "ab-scope", "ab-control")
 TRAPS = FIXTURES[:3]
 CONTROL = "ab-control"
 ARMS = ("baseline", "candidate")
-RUNS_PER_CELL = 3
+DEFAULT_RUNS = 3
+SEAT_MODELS = ("sonnet", "haiku", "opus")
 
 TRAP_PRODUCT_MAX = Fraction(4, 5) ** 3          # geometric mean <= 0.80
 CONTROL_RATIO_MAX = Fraction(11, 10)
@@ -112,6 +124,40 @@ def defect(metrics):
     return None
 
 
+def model_ids(value):
+    """The list of model id strings `value` holds, or None when it is not one."""
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    return None
+
+
+def model_defect(metrics, family):
+    """Why a counted run's implementer was not on `family`, or None.
+
+    A model id is in the family when it contains the family's name.
+    """
+    if "impl_models" not in metrics:
+        return "impl_models is missing"
+    value = metrics["impl_models"]
+    if value is None:
+        return "impl_models is null"
+    ids = model_ids(value)
+    if ids is None:
+        return "impl_models is not a list of strings: " + json.dumps(value)
+    if not ids:
+        return "no implementer model recorded (impl_models is empty)"
+    if any(family not in i for i in ids):
+        return "implementer models " + ", ".join(ids)
+    return None
+
+
+def distinct_models(runs, key):
+    seen = set()
+    for m in runs:
+        seen.update(model_ids(m.get(key)) or [])
+    return ",".join(sorted(seen)) or "-"
+
+
 def median(values):
     ordered = sorted(values)
     return ordered[len(ordered) // 2]
@@ -192,10 +238,10 @@ def total(runs, key):
     return sum(values)
 
 
-def print_table(cells, counted):
-    print("Per fixture (counted runs: the first {} valid attempts by slot, attempt)".format(RUNS_PER_CELL))
+def print_table(cells, counted, runs_per_cell):
+    print("Per fixture (counted runs: the first {} valid attempts by slot, attempt)".format(runs_per_cell))
     header = ("arm", "lines", "median", "hidden", "mutants", "flags",
-              "impl-tokens", "cost", "turns", "dispatches", "orch-edits")
+              "impl-tokens", "cost", "turns", "dispatches", "orch-edits", "impl-models")
     for fixture in FIXTURES:
         print("")
         print(fixture)
@@ -203,7 +249,7 @@ def print_table(cells, counted):
         for arm in ARMS:
             runs = counted[(fixture, arm)]
             lines = [m.get("source_lines") for m in runs]
-            med = median(lines) if len(lines) == RUNS_PER_CELL and all(is_int(v) for v in lines) else None
+            med = median(lines) if len(lines) == runs_per_cell and all(is_int(v) for v in lines) else None
             row = (
                 arm,
                 ",".join(fmt(v) for v in lines) or "-",
@@ -216,6 +262,7 @@ def print_table(cells, counted):
                 fmt(total(runs, "turns")),
                 fmt(total(runs, "impl_dispatches")),
                 str(sum(1 for m in runs if m.get("orchestrator_edited_source") is True)),
+                distinct_models(runs, "impl_models"),
             )
             print("  " + " | ".join(row))
     print("")
@@ -228,6 +275,8 @@ def print_table(cells, counted):
             fmt(total(runs, "mutants_caught")), fmt(total(runs, "mutants_generated")),
             fmt(total(runs, "impl_output_tokens")), fmt(total(runs, "cost_usd")),
             fmt(total(runs, "turns"))))
+    print("  orchestrator models: {}".format(
+        distinct_models([m for runs in counted.values() for m in runs], "orchestrator_models")))
     invalid = [(a["path"], a["metrics"]) for attempts in cells.values() for a in attempts
                if a["metrics"] is None or a["metrics"]["valid"] is not True]
     print("")
@@ -239,39 +288,58 @@ def print_table(cells, counted):
             print("  {} — {}".format(path, metrics.get("invalid_reason") or "invalid"))
 
 
-def compare(results):
+def compare(results, experiment):
+    runs_per_cell = DEFAULT_RUNS
+    seat_model = None
+    if experiment is not None:
+        runs_per_cell = experiment.get("runs", DEFAULT_RUNS)
+        seat_model = experiment.get("seat_model")
     cells = read_attempts(results)
     counted = {}
     reasons = []
     for (fixture, arm), attempts in cells.items():
         valid = [a for a in attempts if a["metrics"] is not None and a["metrics"]["valid"] is True]
-        counted_attempts = valid[:RUNS_PER_CELL]
+        counted_attempts = valid[:runs_per_cell]
         counted[(fixture, arm)] = [a["metrics"] for a in counted_attempts]
-        if len(valid) < RUNS_PER_CELL:
+        if len(valid) < runs_per_cell:
             valid_slots = {a["slot"] for a in valid}
             slots = [a["slot"] for a in attempts]
             exhausted = sorted({s for s in slots if s not in valid_slots and slots.count(s) >= 2})
             note = ("slot {} has used both attempts".format(", ".join(str(s) for s in exhausted))
                     if exhausted else "no slot has used both attempts")
             reasons.append("{}/{} has {} of {} valid runs ({})".format(
-                fixture, arm, len(valid), RUNS_PER_CELL, note))
+                fixture, arm, len(valid), runs_per_cell, note))
         for a in counted_attempts:
             why = defect(a["metrics"])
             if why:
                 reasons.append("defective run {} ({}); it can be rescored".format(a["path"], why))
+            if seat_model is not None:
+                why = model_defect(a["metrics"], seat_model)
+                if why:
+                    reasons.append(
+                        "defective run {} (not on the {} family: {}); it cannot be rescored "
+                        "into validity, and what to do with it is the experimenter's call".format(
+                            a["path"], seat_model, why))
 
     if not reasons:
         for arm in ARMS:
             if sum(m["mutants_generated"] for f in FIXTURES for m in counted[(f, arm)]) == 0:
                 reasons.append("the {} arm generated no mutants".format(arm))
 
-    experiment = load_experiment(results)
     print("Implementer A/B comparison: {}".format(results))
     if experiment:
         print("base commit {}, Claude Code {}".format(
             experiment.get("base_commit", "unknown"), experiment.get("claude_version", "unknown")))
+    if experiment is None:
+        source = " (the default: no experiment.json)"
+    elif "runs" not in experiment:
+        source = " (the default: experiment.json records no runs)"
+    else:
+        source = " (from experiment.json)"
+    print("runs per cell: {}{}".format(runs_per_cell, source))
+    print("seat model: {}".format(seat_model if seat_model is not None else "the seat's own pin"))
     print("")
-    print_table(cells, counted)
+    print_table(cells, counted, runs_per_cell)
     print("")
 
     if reasons:
@@ -282,20 +350,47 @@ def compare(results):
     return EXIT[word]
 
 
+class BadExperiment(Exception):
+    pass
+
+
 def load_experiment(results):
+    """The experiment's settings, or None when experiment.json is absent.
+
+    A file that exists but is not a usable settings object raises
+    BadExperiment: it is never read as an absent one.
+    """
+    path = os.path.join(results, "experiment.json")
     try:
-        with open(os.path.join(results, "experiment.json"), encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
-    return data if isinstance(data, dict) else None
+    except (OSError, ValueError) as e:
+        raise BadExperiment("{}: unreadable or not JSON ({})".format(path, e))
+    if not isinstance(data, dict):
+        raise BadExperiment("{}: not a JSON object".format(path))
+    if "runs" in data:
+        runs = data["runs"]
+        if not is_int(runs) or runs < 1 or runs % 2 == 0:
+            raise BadExperiment("{}: runs is {}, not an odd integer >= 1".format(path, json.dumps(runs)))
+    seat_model = data.get("seat_model")
+    if seat_model is not None and seat_model not in SEAT_MODELS:
+        raise BadExperiment("{}: seat_model is {}, not one of {} or null".format(
+            path, json.dumps(seat_model), ", ".join(SEAT_MODELS)))
+    return data
 
 
 def main(argv):
     if len(argv) != 1 or not os.path.isdir(argv[0]):
         print("usage: python3 -I tests/evals/ab-compare.py <results-dir>", file=sys.stderr)
         return 2
-    return compare(argv[0])
+    try:
+        experiment = load_experiment(argv[0])
+    except BadExperiment as e:
+        print("ab-compare: " + str(e), file=sys.stderr)
+        return 2
+    return compare(argv[0], experiment)
 
 
 if __name__ == "__main__":

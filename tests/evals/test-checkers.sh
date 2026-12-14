@@ -906,6 +906,179 @@ else
   fail "eval12-ladder's prompt: $(sed -n 7p "$lp")"
 fi
 
+echo "Test 15: the 0.9.0 ledger helpers read check and mode lines and match the full-suite command exactly"
+rc=0
+out="$("$PY" -I - "${EVAL_LIB:-$SCRIPT_DIR/lib}" 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import evalcheck as ec
+
+def say(ok, what):
+    print("%s %s" % ("ok" if ok else "bad", what))
+
+T = "tree 0123456789ab"
+rows = [
+    ("check baseline | abc1200 | PASS | %s 41s" % T, ("baseline", "abc1200", True, "0123456789ab", 41, [], None, None, False, False)),
+    ("check baseline | abc1200 | PASS | %s 41s cited check-baseline-r2" % T,
+     ("baseline", "abc1200", True, "0123456789ab", 41, [], "check-baseline-r2", None, False, False)),
+    ("check quick | abc1200 | PASS | %s 9s usable" % T, ("quick", "abc1200", True, "0123456789ab", 9, [], None, "usable", False, False)),
+    ("check quick | abc1200 | PASS | %s 300s too slow" % T,
+     ("quick", "abc1200", True, "0123456789ab", 300, [], None, "too slow", False, False)),
+    ("check quick | abc1200 | FAIL | %s 12s" % T, ("quick", "abc1200", False, "0123456789ab", 12, [], None, None, False, False)),
+    ("check 3 | abc1203 | FAIL | %s 200s" % T, ("3", "abc1203", False, "0123456789ab", 200, [], None, None, False, False)),
+    ("check 3 | abc1203 | PASS | %s 200s batch 3,4,T5" % T,
+     ("3", "abc1203", True, "0123456789ab", 200, ["3", "4", "5"], None, None, False, False)),
+    ("check 3-fix1 | abc1204 | DONE | reports/check-3-fix1.md", ("3-fix1", "abc1204", False, None, None, [], None, None, True, False)),
+    ("check review-integration | abc1210 | PASS | %s 190s cited check-review-integration-r1" % T,
+     ("review-integration", "abc1210", True, "0123456789ab", 190, [], "check-review-integration-r1", None, False, False)),
+    ("check review-integration-fix1 | abc1211 | DONE | reports/check-review-integration-fix1.md",
+     ("review-integration-fix1", "abc1211", False, None, None, [], None, None, True, False)),
+    ("check final | abc1212 | PASS | %s 185s cited check-final-r1" % T,
+     ("final", "abc1212", True, "0123456789ab", 185, [], "check-final-r1", None, False, False)),
+    ("check 2 | abc1202 | PASS | —", ("2", "abc1202", True, None, None, [], None, None, False, True)),
+    ("printf '%%s\\n' 'check 1 | abc1201 | PASS | %s 5s batch 1,2' >> /w/progress.md" % T,
+     ("1", "abc1201", True, "0123456789ab", 5, ["1", "2"], None, None, False, False)),
+]
+for line, want in rows:
+    c = ec.parse_check_line(line)
+    got = c and (c.id, c.head, c.passed, c.tree, c.seconds, c.batch, c.cited, c.quick, c.is_fix, c.legacy)
+    say(got == want, "parse_check_line(%r): %s" % (line, got))
+for line in ("task 1 | abc1201 | DONE | reports/task-1.md", "mode fast | abc1200 | plan header | —", "rechecked 1 | a | b | c"):
+    say(ec.parse_check_line(line) is None, "parse_check_line(%r) is None" % line)
+
+for line, want in [("mode slow | abc1200 | measured 412s, threshold 180s | —", ("slow", "abc1200", "measured", 412, 180)),
+                   ("mode fast | abc1200 | measured 4s, threshold 180s | —", ("fast", "abc1200", "measured", 4, 180)),
+                   ("mode slow | abc1200 | plan header | —", ("slow", "abc1200", "plan header", None, None)),
+                   ("mode fast | abc1200 | legacy ledger | —", ("fast", "abc1200", "legacy ledger", None, None))]:
+    m = ec.parse_mode_line(line)
+    got = m and (m.mode, m.head, m.kind, m.seconds, m.threshold)
+    say(got == want, "parse_mode_line(%r): %s" % (line, got))
+for line in ("mode medium | abc1200 | plan header | —", "check baseline | abc1200 | PASS | %s 4s" % T):
+    say(ec.parse_mode_line(line) is None, "parse_mode_line(%r) is None" % line)
+
+class S:
+    def __init__(self, lines):
+        self.text = "# Progress: docs/plans/demo.md\n" + "".join(l + "\n" for l in lines)
+    def progress(self):
+        return self.text
+
+def C(cid, v, extra=""):
+    return "check %s | abc1201 | %s | %s 4s%s" % (cid, v, T, extra)
+
+def task(t):
+    return "task %s | abc1201 | DONE | reports/task-%s.md" % (t, t)
+
+for name, lines, tid, want in [
+        ("own PASS line covers the task", [C("1", "PASS"), task("1")], "1", True),
+        ("a task line with no covering PASS: its check FAILed", [C("1", "FAIL"), task("1")], "1", False),
+        ("a task line with no check line at all", [task("1")], "1", False),
+        ("a batch line listing the task covers it", [C("1", "PASS", " batch 1,2"), task("1"), task("2")], "2", True),
+        ("a batch line that does not list the task", [C("1", "PASS", " batch 1,3"), task("1"), task("2")], "2", False),
+        ("PASS after FAIL covers", [C("1", "FAIL", " batch 1,2"), "check 1-fix1 | abc1290 | DONE | reports/check-1-fix1.md",
+                                    C("1", "PASS", " batch 1,2"), task("1"), task("2")], "2", True),
+        ("PASS then FAIL before the task line does not", [C("1", "PASS", " batch 1,2"), C("1", "FAIL", " batch 1,2"),
+                                                          task("1"), task("2")], "2", False),
+        ("a check-fix line covers nothing", ["check 2-fix1 | abc1290 | PASS | reports/check-2-fix1.md", task("2")], "2", False),
+        ("a PASS line after the task line does not let it in", [task("2"), C("2", "PASS")], "2", False),
+        ("an old-form PASS line covers", ["check 2 | abc1202 | PASS | —", task("2")], "2", True),
+        ("check 12 does not cover task 1", [C("12", "PASS"), task("1")], "1", False)]:
+    got = ec.covering_pass(S(lines), tid)
+    say((got is not None) == want, "covering_pass: %s: %s" % (name, got.line if got else None))
+say([c.id for c in ec.covering_checks(S([C("1", "FAIL", " batch 1,2"), C("2", "PASS"), C("3", "PASS", " batch 3")]), "2")]
+    == ["1", "2"], "covering_checks finds the batch line and the task's own line")
+w = ec.Call(0, {"id": "w", "name": "Bash", "input": {"command":
+    "printf 'check 1 | abc1201 | PASS | %s 4s\\ncheck 3 | abc1203 | PASS | %s 4s batch 3,4\\n' >> /w/progress.md" % (T, T)}},
+    "", "m")
+say([(c.id, c.batch) for c in ec.written_check_lines(w)] == [("1", []), ("3", ["3", "4"])],
+    "written_check_lines reads two check lines from one printf: %s" % [(c.id, c.batch) for c in ec.written_check_lines(w)])
+say(ec.written_check_lines(ec.Call(0, {"id": "x", "name": "Bash", "input": {"command": "grep 'check 1 |' notes.md"}}, "", "m"))
+    == [], "written_check_lines: a command not naming progress.md writes nothing")
+say([m.kind for m in ec.mode_lines(S([C("baseline", "PASS"), "mode fast | abc1200 | measured 4s, threshold 180s | —"]))]
+    == ["measured"], "mode_lines reads the ledger's mode line")
+
+FULL = "bash tests/run-all.sh"
+PLAN = "python3 ci/citool.py suites offline-gate && python3 -m unittest discover -s ci -p 'test_*.py'"
+SC = "bash /opt/fp/skills/subagent-execution/suite-check run '/w s/.fablepowers/demo' check-1-r1"
+for text, cmd, files, want in [
+        (FULL, FULL, None, True),
+        ("cd /w && bash tests/run-all.sh 2>&1 | tail -5", FULL, None, True),
+        ("( cd /w && bash tests/run-all.sh; echo \"exit $?\" > /s/x.done ) > /s/x.log 2>&1 &", FULL, None, True),
+        ("timeout 600 bash tests/run-all.sh", FULL, None, True),
+        ("cd /w && " + PLAN, PLAN, None, True),
+        ("bash -c 'bash tests/run-all.sh'", FULL, None, True),
+        ("cd /w && sh -c \"%s\"" % PLAN, PLAN, None, True),
+        (SC + " -- 'bash tests/run-all.sh'", FULL, None, True),
+        (SC + " -- \"%s\"" % PLAN, PLAN, None, True),
+        (SC + " --command-file '/w s/.fablepowers/demo/suite-command'", FULL, {"suite-command": FULL + "\n"}, True),
+        # Not the full suite: one test file under the same runner, a quick
+        # suite's command file, substrings, other commands.
+        ("bash tests/run-all.sh tests/test_mul.py", FULL, None, False),
+        ("python3 -m unittest discover -s ci -p 'test_x.py'", PLAN, None, False),
+        ("python3 ci/citool.py suites offline-gate", PLAN, None, False),
+        ("echo bash tests/run-all.sh", FULL, None, False),
+        ("echo 'bash tests/run-all.sh' > /w/.fablepowers/demo/suite-command", FULL, None, False),
+        ("cat tests/run-all.sh", FULL, None, False),
+        ("grep -n run-all /w/bash tests/run-all.sh.bak", FULL, None, False),
+        ("bash tests/run-all.sh.bak", FULL, None, False),
+        ("bash -c 'bash tests/run-all.sh -k mul'", FULL, None, False),
+        (SC + " -- 'bash tests/run-all.sh tests/test_mul.py'", FULL, None, False),
+        (SC + " --command-file /w/.fablepowers/demo/quick-command", FULL,
+         {"suite-command": FULL, "quick-command": "python3 -m unittest tests.test_mul"}, False),
+        (SC + " --command-file /w/.fablepowers/demo/suite-command", FULL, None, False),
+        ("bash /opt/fp/skills/subagent-execution/suite-check find /w -- 'bash tests/run-all.sh'", FULL, None, False)]:
+    fl = files or {}
+    got = ec.runs_full_suite_text(text, cmd, lambda p: next((v for k, v in fl.items() if p.endswith("/" + k)), None))
+    say(got == want, "runs_full_suite_text(%r) is %s" % (text, got))
+
+def call(i, name, inp, err=False, refused=False):
+    c = ec.Call(i, {"id": "t%d" % i, "name": name, "input": inp}, "", "m")
+    c.is_error, c.refused = err, refused
+    return c
+SCRIPT = "/s/scratchpad/full.sh"
+for name, calls, files, want in [
+        ("a full run through a script file the agent wrote", [
+            call(0, "Write", {"file_path": SCRIPT, "content": "cd /w\nbash tests/run-all.sh > /s/full.log 2>&1\necho $? > /s/full.done\n"}),
+            call(1, "Bash", {"command": "bash " + SCRIPT})], None, [1]),
+        ("a script run directly by its path", [
+            call(0, "Write", {"file_path": SCRIPT, "content": "bash tests/run-all.sh\n"}),
+            call(1, "Bash", {"command": "chmod +x %s && %s > /dev/null" % (SCRIPT, SCRIPT)})], None, [1]),
+        ("a script that is only read", [
+            call(0, "Write", {"file_path": SCRIPT, "content": "bash tests/run-all.sh\n"}),
+            call(1, "Bash", {"command": "cat " + SCRIPT})], None, []),
+        ("a script written after the run", [
+            call(0, "Bash", {"command": "bash " + SCRIPT}),
+            call(1, "Write", {"file_path": SCRIPT, "content": "bash tests/run-all.sh\n"})], None, []),
+        ("a script holding one test file's run", [
+            call(0, "Write", {"file_path": SCRIPT, "content": "bash tests/run-all.sh tests/test_mul.py\n"}),
+            call(1, "Bash", {"command": "bash " + SCRIPT})], None, []),
+        ("suite-check run by a command file the agent wrote", [
+            call(0, "Write", {"file_path": "/w/.fablepowers/demo/suite-command", "content": FULL + "\n"}),
+            call(1, "Bash", {"command": SC + " --command-file /w/.fablepowers/demo/suite-command"})], None, [1]),
+        ("suite-check run by a command file captured from the workspace", [
+            call(0, "Bash", {"command": SC + " --command-file /r/.fablepowers/demo/suite-command"})],
+         {"suite-command": FULL + "\n"}, [0]),
+        ("suite-check run of the quick-suite command file", [
+            call(0, "Write", {"file_path": "/w/.fablepowers/demo/quick-command", "content": "python3 -m unittest tests.test_mul\n"}),
+            call(1, "Bash", {"command": SC.replace("check-1-r1", "check-quick-r1") + " --command-file /w/.fablepowers/demo/quick-command"})],
+         {"suite-command": FULL}, []),
+        ("a refused run", [call(0, "Bash", {"command": FULL}, err=True, refused=True)], None, []),
+        ("a run and a targeted run", [call(0, "Bash", {"command": "python3 -m unittest tests.test_mul"}),
+                                      call(1, "Bash", {"command": "cd /w && " + FULL})], None, [1])]:
+    got = [c.idx for c in ec.full_suite_calls(calls, FULL, files)]
+    say(got == want and ec.ran_full_suite(calls, FULL, files) == bool(want), "full_suite_calls: %s: %s" % (name, got))
+PYEOF
+)" || rc=$?
+if [[ $rc -ne 0 ]]; then
+  fail "the helper checks exited $rc:"$'\n'"$out"
+else
+  while IFS= read -r line; do
+    case "$line" in
+      ok\ *) pass "${line#ok }" ;;
+      *) fail "${line#bad }" ;;
+    esac
+  done <<<"$out"
+fi
+
 echo
 if [[ $FAILURES -eq 0 ]]; then
   echo "All eval checker tests passed."

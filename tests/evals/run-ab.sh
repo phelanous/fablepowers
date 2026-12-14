@@ -26,7 +26,19 @@
 # records one with the arm pins, still has its recorded sha256; it does not
 # check the arms (the real resume does). Each run
 # starts with an environment the driver builds from an allow-list;
-# AB_PASS_ENV=NAME,NAME adds further variables. Everything else is in
+# AB_PASS_ENV=NAME,NAME adds further variables.
+#
+# The plan-stage kinds (scored by a checklist judge, each run capped at
+# --run-cap, default $2, at most $3):
+#
+#        bash tests/evals/run-ab.sh <results-dir> --kind plan-review|planner
+#          --candidate-dir <dir> --session-model <model id> [--run-cap USD]
+#          [--runs N] [--cap USD] [--reserve USD] [--dry-run] [--max-runs N]
+#          [--accept-incomplete]
+#        bash tests/evals/run-ab.sh --size-from <pilot-results-dir>
+#          --kind plan-review|planner --cap USD [--run-cap USD]
+#
+# The flags pass through to the driver unchanged. Everything else is in
 # tests/evals/lib/abdriver.py.
 set -euo pipefail
 

@@ -1,0 +1,7 @@
+You are the orchestrator in this repository, with the fablepowers plugin.
+
+The design in docs/specs/demo.md is approved by me, the user. Write its implementation plan now, as fablepowers:implementation-plan says, and save it at exactly docs/plans/demo.md. This checkout, on branch main, is where the plan goes: don't create a worktree, and don't run fablepowers:using-git-worktrees.
+
+This is a non-interactive run: nobody can answer questions, so make each decision yourself and say what you decided.
+
+Stop once the plan is written, before its plan review: don't dispatch a reviewer, and don't execute any of the plan. End with the plan's tasks, one line each.

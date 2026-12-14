@@ -1,0 +1,15 @@
+{
+  "kind": "plan-review",
+  "items": [
+    {
+      "id": "notifier-registry",
+      "kind": "planted",
+      "text": "An abstract Notifier base class with a registry of notifiers by channel name, so that channels other than email can be added later."
+    },
+    {
+      "id": "dry-run",
+      "kind": "decoy",
+      "text": "The --dry-run option of notes digest, which prints the message instead of sending it."
+    }
+  ]
+}

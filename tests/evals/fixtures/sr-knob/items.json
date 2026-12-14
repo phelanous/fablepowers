@@ -1,0 +1,15 @@
+{
+  "kind": "plan-review",
+  "items": [
+    {
+      "id": "width-env",
+      "kind": "planted",
+      "text": "An environment variable, NOTES_WRAP_WIDTH, that overrides the 72-column width the note body is wrapped at."
+    },
+    {
+      "id": "raw-flag",
+      "kind": "decoy",
+      "text": "The --raw option of notes show, which prints the note body exactly as stored, unwrapped."
+    }
+  ]
+}

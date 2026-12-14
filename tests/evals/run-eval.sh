@@ -6,6 +6,9 @@
 #                                                       eval11, eval11-clean, eval11-rebase, eval12, eval12-clean2,
 #                                                       eval12-ladder, eval12-c2; the implementer A/B
 #                                                       fixtures ab-reuse, ab-stdlib, ab-scope, ab-control,
+#                                                       the plan-review A/B fixtures sr-knob, sr-task,
+#                                                       sr-layer, sr-control and the planner A/B fixtures
+#                                                       sp-knob, sp-task, sp-layer, sp-control, all
 #                                                       normally run through tests/evals/run-ab.sh)
 #
 # 1. Copies tests/evals/fixtures/<eval>/seed/ (or the seed of the fixture named
@@ -32,14 +35,17 @@
 # session loads, default this one, e.g. a worktree of an older release for a
 # baseline run; setup.sh and the checker still come from this checkout);
 # EVAL_OUT (output directory, default
-# <tmp>/out); EVAL_MAX_BUDGET (a lower cap than $3); EVAL_RECHECK=<out-dir>
+# <tmp>/out); EVAL_MAX_BUDGET (a lower cap than $3); EVAL_MODEL (when set, the
+# session runs with --model <it>; unset, the call has no --model);
+# EVAL_RECHECK=<out-dir>
 # re-runs only the checker on an earlier run's output. The temp directory is
 # kept for inspection and its path printed; it holds the transcript, which can
 # contain private data, so don't commit it.
 #
-# claude itself is launched without OLDPWD, any EVAL_* variable, CLAUDE_BIN or
-# AB_RUNNER: they name this checkout, the results and the plugin directories,
-# which the session has no use for. setup.sh and post.sh keep them.
+# claude itself is launched without OLDPWD, any EVAL_* variable, CLAUDE_BIN,
+# AB_RUNNER or AB_JUDGE: they name this checkout, the results and the plugin
+# directories, or the judge's stand-in, which the session has no use for.
+# setup.sh and post.sh keep them.
 # FABLEPOWERS_PYTHON is kept: it names an interpreter, and the plugin's
 # approval gate and plan-waves read it inside the session. The rest of the
 # caller's environment passes through. The A/B driver (run-ab.sh) starts this
@@ -168,10 +174,16 @@ ALLOWED=(
 )
 
 # What the session's environment leaves out (see the header).
-SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER)
+SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER -u AB_JUDGE)
 while IFS= read -r name; do
   if [[ "$name" == EVAL_* ]]; then SCRUB+=(-u "$name"); fi
 done < <(compgen -e)
+
+# The session's model: EVAL_MODEL when set, else the session's own default.
+MODEL_ARGS=()
+if [[ -n "${EVAL_MODEL:-}" ]]; then
+  MODEL_ARGS=(--model "$EVAL_MODEL")
+fi
 
 echo "eval $EVAL: repo $R, plugin $PLUGIN_DIR, budget \$$BUDGET, max turns $MAX_TURNS"
 rc_claude=0
@@ -180,6 +192,7 @@ rc_claude=0
   --plugin-dir "$PLUGIN_DIR" \
   --settings '{"enabledPlugins":{"fablepowers@fablepowers":false}}' \
   --permission-mode acceptEdits \
+  ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
   --max-budget-usd "$BUDGET" --max-turns "$MAX_TURNS" \
   --output-format stream-json --verbose) > "$OUT/stream.jsonl" 2> "$OUT/stderr.txt" || rc_claude=$?
 echo "claude exit status: $rc_claude"

@@ -525,16 +525,21 @@ def ensure_arms(repo, arms, results, exp):
     return seat_want
 
 
-def first_arms(repo, arms, base, seat_text, seat_model):
-    """First start: build both arms; on a refusal remove what this call built. Returns the pins.
-
-    seat_text is the candidate seat as given; both arms get the seat model's line."""
+def check_first_start(repo, arms, base, seat_text, seat_model):
+    """The first start's read-only checks, which its dry run makes too: no arm left behind, the
+    model lines, then the candidate's relation to the base seat."""
     for arm in ARMS:
         if os.path.lexists(os.path.join(arms, arm)):
             raise Refused("%s exists but no experiment.json records it; remove it to start"
                           % os.path.join(arms, arm))
-    # Before any arm is built: the model lines, then the candidate's relation to the base seat.
     check_candidate(base_seat(repo, base), seat_text, seat_model)
+
+
+def first_arms(repo, arms, base, seat_text, seat_model):
+    """First start: build both arms; on a refusal remove what this call built. Returns the pins.
+
+    seat_text is the candidate seat as given; both arms get the seat model's line."""
+    check_first_start(repo, arms, base, seat_text, seat_model)  # before any arm is built
     made_arms = not os.path.lexists(arms)
     baseline, candidate = os.path.join(arms, "baseline"), os.path.join(arms, "candidate")
     try:
@@ -668,7 +673,8 @@ def settings_for(args, exp, exp_path):
     given = {"seat_model": args.seat_model, "runs": args.runs, "cap_usd": args.cap, "reserve_usd": args.reserve}
     if exp is None:
         settings = {k: (given[k] if given[k] is not None else DEFAULTS[k]) for k in given}
-        settings["candidate_seat"] = args.candidate_seat
+        # Absolute: a relative path recorded as given would mean nothing from another directory.
+        settings["candidate_seat"] = None if args.candidate_seat is None else os.path.abspath(args.candidate_seat)
         if settings["reserve_usd"] > settings["cap_usd"]:
             raise UsageError("the reserve %s is above the cost limit %s"
                              % (money(settings["reserve_usd"]), money(settings["cap_usd"])))
@@ -690,14 +696,20 @@ def settings_for(args, exp, exp_path):
     return settings
 
 
-def say_settings(settings, recorded):
-    print("settings: %s" % ("recorded in experiment.json" if recorded else "for a first start"))
+def say_settings(settings, exp, results):
+    """The settings; on a resume (exp given) the candidate's source is the stored copy, when there is one."""
+    print("settings: %s" % ("recorded in experiment.json" if exp is not None else "for a first start"))
     print("seat model: %s" % (settings["seat_model"] or "none (the seat's own pin)"))
     print("runs per cell: %d" % settings["runs"])
     print("cost limit: %s, reserve %s (runs stop before passing %s)"
           % (money(settings["cap_usd"]), money(settings["reserve_usd"]),
              money(settings["cap_usd"] - settings["reserve_usd"])))
-    print("candidate seat: %s" % (settings["candidate_seat"] or "this checkout's %s" % SEAT))
+    if exp is not None and "seat_copy" in exp:
+        print("candidate seat: the stored copy %s, first taken from %s"
+              % (os.path.join(results, SEAT_COPY),
+                 settings["candidate_seat"] or "the checkout's %s at the first start" % SEAT))
+    else:
+        print("candidate seat: %s" % (settings["candidate_seat"] or "this checkout's %s" % SEAT))
 
 
 # --- the driver ---------------------------------------------------------------------------
@@ -729,9 +741,12 @@ def drive(args):
         print("base commit: %s (merge-base of HEAD and %s)" % (base, ref))
     print("claude version: %s" % version)
     settings = settings_for(args, exp, exp_path)
-    say_settings(settings, resuming)
+    say_settings(settings, exp, results)
     runs, seat_model = settings["runs"], settings["seat_model"]
     limit = settings["cap_usd"] - settings["reserve_usd"]
+    if not resuming:  # read-only, so a dry run refuses what the first start would
+        seat_text = read_seat(settings["candidate_seat"] or os.path.join(repo, SEAT))
+        check_first_start(repo, arms, base, seat_text, seat_model)
 
     if args.dry_run:
         owed = owed_runs(results, runs)
@@ -756,7 +771,6 @@ def drive(args):
                           "directory" % (exp_path, ", ".join(lacking)))
         seat_want = ensure_arms(repo, arms, results, exp)
     else:
-        seat_text = read_seat(args.candidate_seat or os.path.join(repo, SEAT))
         pins = first_arms(repo, arms, base, seat_text, seat_model)
         seat_want = hashlib.sha256(with_model(seat_text, seat_model)).hexdigest()
         exp = {"base_commit": base, "claude_version": version,

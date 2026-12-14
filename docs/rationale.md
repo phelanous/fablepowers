@@ -1588,13 +1588,23 @@ result.
 **The runs.** 2026-12-13, Claude Code 2.1.341, base commit b4dbd63 (0.8.2, the
 same base as the Opus trial); the orchestrator on `claude-opus-5-5` in every
 run (the CLI's default); each run started by the driver with its
-allow-listed environment. Each experiment began with a two-run pilot, read
-before the other 38 runs: both runs valid, the implementer on the intended
-model in both arms, the paragraph's opening sentence in the candidate's
-implementer transcript and absent from the baseline's, and no tool call
-reading the environment or a path outside the fixture repo, the session's
-own plugin directory and temp scratch files (124 tool calls in the Sonnet
-pilot, 93 in the Haiku pilot). After each experiment the same paragraph
+allow-listed environment. Each experiment began with a two-run pilot, one
+run per arm of `ab-reuse`, read before the other 38 runs against criteria
+fixed beforehand: both runs valid, the implementer on the intended model in
+both arms, the paragraph's opening sentence in the candidate's implementer
+transcript and absent from the baseline's, and no tool call reading the
+environment or a path outside the fixture repo, the session's own plugin
+directory and the session's own scratch directory. The search covered every
+tool call of both pilot runs: 70 in the Sonnet pilot and 54 in the Haiku
+pilot (distinct tool-use ids; `stream.jsonl` gives the same counts). The
+Haiku pilot met every criterion. The Sonnet pilot did not meet the last one
+as written: in both arms the implementer's mutation check wrote and read
+fixed shared paths directly under the system temp directory, `/tmp/bak.py`
+and `/tmp/mut.sh`. The orchestrator judged that the experiment could go on,
+because the runs are sequential and each run wrote those files before it
+read them, so nothing carried from one run to the next; it is a cross-run
+channel all the same, and it was not confined to the pilot (see Limits).
+After each experiment the same paragraph
 check was made on all 40 runs: present in all 20 candidate runs, absent from
 all 20 baseline runs. No guard run, since there was no KEEP. $43.66 of
 recorded cost for the trial.
@@ -1668,13 +1678,23 @@ effect. Reading the results and transcripts of these runs:
   normalization helper: every run wrote its own (a private `_key` function),
   18 to 20 lines against Opus's 14 to 15. So Sonnet does take that trap, and
   the paragraph, whose first rung is to use what the codebase already has,
-  did not change it. In six of those ten runs the implementer's tool calls
-  were checked: in four the implementer never opened the helper's file, in
-  two (one per arm) it opened it and still wrote its own. That points at
-  exploration, what the implementer is led to read, rather than at an
-  instruction in the seat, as the lever for reuse.
-- No run in either experiment added an option or a config, and no
-  orchestrator edited a source file.
+  did not change it. The implementer's tool calls in all ten runs show how.
+  Each run's first call read the plan and the spec and listed the
+  repository tree, which names `notes/text.py`. In six runs (two baseline,
+  four candidate) no call touched that file. In the other four (three
+  baseline, one candidate) the one call that touched it was a Bash command
+  whose first line was `cat notes/text.py | head -30` and whose next lines
+  wrote `notes/dedupe.py` with its own `_key`: the implementer had committed
+  to its own normalizer before the helper's contents came back. So in none
+  of the ten runs did the implementer read the helper before writing its
+  own. That is consistent with exploration, what the implementer is led to
+  read before it writes, being the lever for reuse rather than an
+  instruction in the seat; ten runs of one task cannot show more.
+- The source diff of every one of the 80 runs (the fixture repo against its
+  root commit, `tests/` and `.fablepowers/` left out) was read: no run added
+  an option, a parameter or a config, each kept the signature the spec
+  gives, and each changed only the task's file (on `ab-control`, the four
+  files the date format lives in). No orchestrator edited a source file.
 
 So a seat that works from an interface-level plan builds small on these tasks
 on all three models, and where it did not, the paragraph did not help.
@@ -1686,20 +1706,41 @@ on all three models, and where it did not, the paragraph did not help.
   the rule to remove on them.
 - User settings, plugins and MCP servers still loaded in every session, both
   arms alike; the clean start controls the environment, not those.
-- The reuse observation comes from ten runs of one task, and the transcript
-  check of whether the helper's file was opened covered six of those ten
-  runs.
+- The reuse observation comes from ten runs of one task.
+- **Fixed shared temp paths.** The pilot criterion on reads did not hold as
+  written (see "The runs"), and the pilot was not the only case. Over all 80
+  runs, a tool call of the implementer or the orchestrator named a path
+  directly under the system temp directory that is neither the run's fixture
+  repo nor a Claude Code scratch directory in 39 of the 40 Sonnet runs (19
+  of 20 baseline, 20 of 20 candidate, the implementer every time) and in 27
+  of the 40 Haiku runs (13 of 20 baseline, 14 of 20 candidate: the
+  implementer in 12 runs of each arm, the orchestrator, on Opus, in 2 of
+  each). The names are fixed ones such as `/tmp/mut.sh`, `/tmp/bak.py`,
+  `/tmp/mutcheck` and `/tmp/claude-scratch`, used as scratch for the
+  mutation check and the suite run. The runs were sequential, but only the
+  Sonnet pilot's two runs were checked for writing such a file before
+  reading it, so a run reading what an earlier run left there is not ruled
+  out for the other 64 runs that named one.
 
 ### What to watch next audit
 
 1. **Missed helpers on smaller models.** Whether implementers on Sonnet or
    Haiku rewrite a helper the codebase already has in real sessions, and
-   whether they opened its file first.
+   whether they read its file before writing their own.
 2. **Where to fix it if they do.** If they do, whether it is better
    addressed by what the plan or the dispatch names (the helper to use, the
    files to read) than by text in the seat: on `ab-reuse` the seat text did
    not move Sonnet.
 3. **The candidate file and the harness stay.** The candidate seat file, its
    test, `run-ab.sh` with the seat-model setting, `ab-compare.py` and the four
-   `ab-*` fixtures are the way to test a future wording; a new wording needs
-   its own keep rule fixed before its runs.
+   `ab-*` fixtures are the way to test a future wording that adds lines to
+   the seat; a new wording needs its own keep rule fixed before its runs.
+   The driver accepts only a candidate that is the base seat plus added
+   lines: a wording that edits or removes existing seat text needs the
+   driver changed first.
+4. **Fixed shared temp paths.** Whether implementers on smaller models keep
+   using fixed names directly under the system temp directory for scratch
+   (`/tmp/mut.sh`, `/tmp/bak.py`) rather than their session's scratch
+   directory. Such paths would collide if runs were ever concurrent, in an
+   experiment or in a parallel plan, and the A/B pilot check stops on them
+   as written.

@@ -120,6 +120,11 @@ bash tests/evals/run-ab.sh <results>                # runs them; the same comman
 python3 -I tests/evals/ab-compare.py <results>      # the table and VERDICT: KEEP, DROP (...) or INCOMPLETE (...)
 ```
 
+The dry run of a first start makes the first start's read-only checks (the
+candidate file can be read, the seats' model lines, the candidate is the
+base seat plus added lines, no arm is left from an earlier start) and refuses
+with the same message, still writing and building nothing.
+
 **Settings.** Five flags, each recorded in `<results>/experiment.json` at the
 first start and fixed for that experiment. A resume that leaves a flag out
 uses the recorded value; one that repeats it is accepted; one that gives a
@@ -133,8 +138,9 @@ too). Results written before these flags existed resume with the defaults.
   two, is refused before any arm is built; a `model:` line in the body is not
   touched.
 - `--candidate-seat <file>` (default: this checkout's `agents/implementer.md`).
-  The candidate's text source. The stored copy `<results>/candidate-seat.md`
-  is the file as given, before any model line is changed. On a resume the
+  The candidate's text source, recorded as an absolute path. The stored copy
+  `<results>/candidate-seat.md` is the file as given, before any model line
+  is changed, and a resume prints it as the candidate's source. On a resume the
   flag is accepted when the named file's bytes equal the stored copy, from
   any path, and refused otherwise. Whatever the source, the driver refuses at
   the first start a candidate that is not the base commit's seat plus added
@@ -195,8 +201,12 @@ one per arm of `ab-reuse`. Before any further run, read them: each run's
 (under `session/subagents/` in its attempt directory) holds the paragraph and
 the baseline's does not; and a search of every tool call in both runs finds
 no read outside the fixture repo, the session's own plugin directory and its
-own Claude Code scratchpad under the system temp directory. Then resume
-without `--max-runs`.
+own Claude Code scratchpad under the system temp directory. A session that
+uses another path under the system temp directory (a fixed name such as
+`/tmp/bak.py`) does not meet this as written: check that the run writes each
+such path before it reads it, so nothing reaches it from an earlier run, and
+record the paths and that judgement with the results. Then resume without
+`--max-runs`.
 
 **The guard.** On KEEP, `eval9` runs once on the candidate with the seat's
 normal Opus pin, by hand, under the same minimal environment. Build the

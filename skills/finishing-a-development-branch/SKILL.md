@@ -31,6 +31,10 @@ directory):
 bash "<subagent-execution base dir>/suite-check" find "<workspace>" --command-file "<workspace>/suite-command"
 ```
 
+It prints `hit <run name>` and then the record's lines, or `miss`: read
+that word, not the exit status. Call it as written, with literal paths, one
+helper call per command, and no shell variables or `$?`
+(`fablepowers:subagent-execution`, Running a check: Calling the helper).
 On a hit, do not rerun: read the log and the `.done` it names now, cite
 them (run name, count from the log, tree hash), and append the `check final`
 line with `cited <run name>`. On a miss, run a check with id `final` through

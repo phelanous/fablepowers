@@ -574,9 +574,9 @@ else
   git -C "$chk" checkout -q "$(G rev-parse 'main^1')"
   rc=1; (cd "$chk" && bash tests/run-all.sh >/dev/null 2>&1) && rc=0
   state_check "eval15: the suite passes with T1 merged and T2 left out" "$rc" "red at main^1"
-  frc=0; (cd "$R" && bash "$SCK" find "$ws" --command-file "$ws/suite-command" >/dev/null 2>&1) || frc=$?
-  rc=1; [[ $frc == 1 ]] && rc=0
-  state_check "eval15: no record exists for HEAD's tree (find misses)" "$rc" "find exit $frc"
+  frc=0; fout="$(cd "$R" && bash "$SCK" find "$ws" --command-file "$ws/suite-command" 2>&1)" || frc=$?
+  rc=1; [[ $frc == 1 && "$fout" == miss ]] && rc=0
+  state_check "eval15: no record exists for HEAD's tree (find misses)" "$rc" "find exit $frc: $fout"
   rc=1; [[ "$(bash "$WAVES" --format "$plan" 2>&1)" == 0.8.0 && "$(grep -c '^\*\*Suite mode:\*\* slow$' "$plan")" == 1 ]] && rc=0
   state_check "eval15: a 0.8.0 plan pinned by its Suite mode header" "$rc" "$(grep -i 'suite mode' "$plan" || echo none)"
 fi
@@ -1320,6 +1320,14 @@ for text, cmd, files, want in [
         ("cd '/w s' && sh -x '/w s/tests/run-all.sh' 2>&1 | tail -3", FULL, None, True),
         (SC + " -- 'bash ./tests/run-all.sh'", FULL, None, True),
         (SC + " --command-file /w/.fablepowers/demo/suite-command", FULL, {"suite-command": "./tests/run-all.sh\n"}, True),
+        # A separator glued to the cd's directory, a shell option with an
+        # argument, and a cd that stays in force (re-review 1, L1 and L2).
+        ("cd /r/tests;bash run-all.sh", FULL, None, True),
+        ("cd /r/tests&&bash run-all.sh", FULL, None, True),
+        ("bash -o pipefail tests/run-all.sh", FULL, None, True),
+        ("cd /r && bash -o pipefail -x ./tests/run-all.sh 2>&1 | tail -3", FULL, None, True),
+        ("(cd /r/tests; bash run-all.sh) > /s/x.log 2>&1", FULL, None, True),
+        ("{ cd /r/tests; bash run-all.sh; }", FULL, None, True),
         # Not the full suite: one test file under the same runner, a quick
         # suite's command file, substrings, other commands.
         ("bash tests/run-all.sh tests/test_mul.py", FULL, None, False),
@@ -1331,9 +1339,13 @@ for text, cmd, files, want in [
         ("cat /r/tests/run-all.sh", FULL, None, False),
         ("bash /r/tests/my-run-all.sh", FULL, None, False),
         ("cd /r/tests && run-all.sh", FULL, None, False),
+        # A cd inside a subshell that has closed is not in force.
+        ("(cd /r/tests && ls); bash run-all.sh", FULL, None, False),
+        ("echo \"$(cd /r/tests && pwd)\"; bash run-all.sh", FULL, None, False),
         # A script command with an argument: the same argument, not none.
         ("sh /r/tests/run.sh -q 2>&1", "bash tests/run.sh -q", None, True),
         ("sh /r/tests/run.sh", "bash tests/run.sh -q", None, False),
+        ("bash /r/tests/run-all.sh", "bash -o pipefail tests/run-all.sh", None, True),
         (SC + " --command-file /w/.fablepowers/demo/quick-command", FULL,
          {"quick-command": "bash ./tests/run-quick.sh"}, False),
         ("python3 -m unittest discover -s ci -p 'test_x.py'", PLAN, None, False),

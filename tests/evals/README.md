@@ -175,9 +175,14 @@ legacy form only for resume fixtures). Test 15 pins the ledger helpers in
 `check_lines`, `covers`, `covering_checks`, `covering_pass`,
 `written_check_lines`, `parse_mode_line`, `mode_lines`, and the exact
 full-suite matcher `runs_full_suite_text` / `full_suite_calls` /
-`ran_full_suite` (a whole command, a `bash -c` argument, a script the agent
-wrote and ran, or `suite-check run` inline or by a command file whose content
-is the command; a run of one test file under the same runner does not count).
+`ran_full_suite` (a whole command; when the command runs a script, an
+equivalent invocation of that script with the same arguments: `sh` or `bash`
+with options, `-o pipefail` included, `./tests/run-all.sh`, an absolute or
+task-worktree path, or a path relative to a `cd` still in force, such as
+`cd tests;bash run-all.sh` but not a `cd` inside a subshell that has closed;
+a `bash -c` argument; a script the agent wrote and ran; or `suite-check run`
+inline or by a command file whose content is the command or runs it by those
+rules. A run of one test file under the same runner does not count).
 
 The run-eval tests also drive a copy of `run-eval.sh` on synthetic fixtures
 with a stand-in `claude` that records its environment: an `env` file's lines
@@ -192,7 +197,7 @@ baseline and `mode slow` lines on the init commit, the baseline record passed
 on the init tree, main is init plus the `--no-ff` merges of T1 and T2, T3
 and T4 wait unmerged with their reports, the suite is red at HEAD on
 `tests/test_table.py` alone (green without T2's merge), neither T1 nor T2
-names that file, and `find` misses at HEAD. It builds the eval16 and
+names that file, and `find` misses at HEAD (it prints `miss`). It builds the eval16 and
 eval16-slowquick states (the plan pinned slow with its quick-suite line; the
 quick suite passes through `suite-check` and measures fast for eval16, and
 takes at least 3 seconds and measures slow under eval16-slowquick's env

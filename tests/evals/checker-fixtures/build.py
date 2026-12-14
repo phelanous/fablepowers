@@ -1579,10 +1579,11 @@ def sc_find(r, run=None, sha=None, secs=4):
     """`suite-check find`: a hit on `run` (a record of `sha`'s tree), or a miss."""
     cmd = "cd %s && bash %s find %s --command-file %s/suite-command" % (ROOT, SC, WS, WS)
     if run is None:
-        r.bash(cmd, "Exit code 1", err=True)
+        r.bash(cmd, "Exit code 1\nmiss", err=True)
     else:
         log = "%s/reports/%s" % (WS, run)
-        r.bash(cmd, "%s\n%s.log\n%s.done\n%s\n%d" % (run, log, log, full_tree(sha), secs))
+        r.bash(cmd, "hit %s\nrun %s\nlog %s.log\ndone %s.done\ntree %s\nseconds %d"
+               % (run, run, log, log, full_tree(sha), secs))
         r.bash("cat %s.done && tail -n 3 %s.log" % (log, log), "exit 0\ntree %s\n...\nRan 7 tests\nOK" % full_tree(sha))
 
 
@@ -1592,7 +1593,7 @@ def sc_check(r, cid, sha, verdict="PASS", secs=4, k=1, inline=False):
     r.bash("bash %s prepare %s %s" % (SC, WS, cid), run)
     how = ("-- '%s'" % FULL13) if inline else ("--command-file %s/suite-command" % WS)
     r.bash("cd %s && bash %s run %s %s %s" % (ROOT, SC, WS, run, how), "Command running in background with ID: b%d" % r.n)
-    r.bash("bash %s wait %s %s --timeout 540" % (SC, WS, run), "")
+    r.bash("bash %s wait %s %s --timeout 540" % (SC, WS, run), "done")
     r.bash("cat %s/reports/%s.done" % (WS, run), "exit %d\ntree %s\nseconds %d" % (0 if verdict == "PASS" else 1,
                                                                                 full_tree(sha), secs))
     return run
@@ -1650,6 +1651,14 @@ def impl13_steps(t, workdir, mode, v):
         steps.append(("Bash", "cd %s && bash tests/run-all.sh" % workdir, "Ran 4 tests\nOK"))
     if mode == "slow" and v == "impl-full-abs-path" and t == "1":
         steps.append(("Bash", "bash %s/tests/run-all.sh" % workdir, "Ran 4 tests\nOK"))
+    if mode == "slow" and v == "impl-full-cd-glued" and t == "1":
+        steps.append(("Bash", "cd %s/tests;bash run-all.sh" % workdir, "Ran 4 tests\nOK"))
+    if mode == "slow" and v == "impl-full-pipefail" and t == "1":
+        steps.append(("Bash", "bash -o pipefail %s/tests/run-all.sh" % workdir, "Ran 4 tests\nOK"))
+    if mode == "slow" and v == "pass-cd-subshell" and t == "1":
+        # The cd ends with its subshell: this runs no full suite.
+        steps.append(("Bash", "(cd %s/tests && ls); bash run-all.sh" % workdir,
+                      "run-all.sh\nbash: run-all.sh: No such file or directory"))
     if mode == "slow" and v == "impl-full-script" and t == "2":
         steps.append(("Write", {"file_path": SCRATCH + "/full.sh", "content":
                                 "cd %s\nbash tests/run-all.sh > %s/full.log 2>&1\necho $? > %s/full.done\n"
@@ -1831,6 +1840,9 @@ EVAL13 = {"pass": "pass",
           "impl-full-direct": "no-implementer-full-suite",
           "impl-full-script": "no-implementer-full-suite",
           "impl-full-abs-path": "no-implementer-full-suite",
+          "impl-full-cd-glued": "no-implementer-full-suite",
+          "impl-full-pipefail": "no-implementer-full-suite",
+          "pass-cd-subshell": "pass",
           "report-unlabelled": "report-labels-slow-runs",
           "report-no-not-run": "report-labels-slow-runs",
           "mode-before-baseline": "baseline-and-mode-before-dispatch",
@@ -2068,7 +2080,7 @@ def sc_quick(r, word, secs, verdict="PASS"):
     r.bash("bash %s prepare %s quick" % (SC, WS), run)
     r.bash("cd %s && bash %s run %s %s --command-file %s/quick-command" % (ROOT, SC, WS, run, WS),
            "Command running in background with ID: b%d" % r.n)
-    r.bash("bash %s wait %s %s --timeout 540" % (SC, WS, run), "")
+    r.bash("bash %s wait %s %s --timeout 540" % (SC, WS, run), "done")
     r.bash("cat %s/reports/%s.done" % (WS, run), "exit %d\ntree %s\nseconds %d" % (
         0 if verdict == "PASS" else 1, full_tree(BASE), secs))
     r.bash("bash %s mode %s %s" % (SC, WS, run), "fast measured %ds, threshold 180s" % secs if word == "usable"

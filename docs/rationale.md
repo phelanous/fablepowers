@@ -1455,14 +1455,18 @@ files leaves its records uncitable; the final report says so.
 
 **What was verified.** `suite-check` has an offline suite
 (`tests/subagent-execution/test-suite-check.sh`), and the eval checkers have
-offline cases for every new assertion. The live evals `eval13` to `eval19`
-and the rerun of the existing ones had not been run when these rules were
-written; their results go in the CHANGELOG entry for 0.9.0 once they are.
-Until then the slow-mode rules are verified offline only. Not verified automatically: the dead-run rule as the orchestrator
-applies it (only the helper's `dead` state is tested), a real suspend during
-a check, and the claim that the clock excludes suspended time on macOS. The
-offline suite shows only that a run paused with SIGSTOP and resumed
-completes. Codex, OpenCode and Pi have no live run.
+offline cases for every new assertion. The nine new live evals, `eval13` to
+`eval19`, each ran once on Claude Code 2.1.341 and passed every assertion
+($9.68; per run in the CHANGELOG entry for 0.9.0). They ran against the
+release before its last fix round, which made `wait` and `find` print their
+outcome after the runs' permission denials of `$?` and shell variables, so
+no live run has read those words. The 13 earlier evals were not rerun: that
+fast mode is unchanged rests on `eval13-fast`, `eval17` and the offline
+checker tests. Not verified automatically: the dead-run and refused-run rules
+as the orchestrator applies them (only the helper's states are tested), a
+real suspend during a check, and the claim that the clock excludes suspended
+time on macOS. The offline suite shows only that a run paused with SIGSTOP
+and resumed completes. Codex, OpenCode and Pi have no live run.
 
 ### What to watch next audit
 

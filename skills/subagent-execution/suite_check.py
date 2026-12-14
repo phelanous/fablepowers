@@ -6,6 +6,7 @@ Usage: python3 -I suite_check.py prepare <workspace> <id>
        python3 -I suite_check.py status <workspace> <run name>
        python3 -I suite_check.py find <workspace> [-- '<command>' | --command-file <path>]
        python3 -I suite_check.py mode <workspace> <run name>
+       python3 -I suite_check.py threshold
 
 A run's files are <workspace>/reports/<run name>.log, .done and .pid (and
 .refused, below), with run name `check-<id>-r<k>`; k counts from 1 per check
@@ -51,15 +52,21 @@ Clean: `git status --porcelain --untracked-files=normal` prints nothing.
 
 `mode` prints one line, `<fast|slow> measured <seconds>s, threshold <t>s`:
 the mode, then the ledger's reason field, with the threshold it compared
-against. The threshold is 180 seconds, or FABLEPOWERS_SUITE_THRESHOLD_SECONDS
+against. `threshold` prints the threshold in force with no record, `threshold
+<t>s`. The threshold is 180 seconds, or FABLEPOWERS_SUITE_THRESHOLD_SECONDS
 when that is set: a positive whole number, anything else (the empty string
 included) an error.
 
-Exit codes: prepare, run, status, mode 0 on success; wait 0 done, 3 dead,
-4 refused, 124 timeout; find 0 hit, 1 miss; every error 2, with one stderr
-line `suite-check: <kind>: ...`, kind one of usage, workspace, run, command,
-git, busy, state, superseded, record, threshold (and python, from the
-launcher).
+Every outcome an exit status carries is also printed on stdout, so a caller
+reads a word and never needs `$?`: `wait` prints `done`, `dead`, `refused` or
+`timeout`; `find` prints `hit <run name>` and then the record's lines, or
+`miss`; `status` prints the state.
+
+Exit codes: prepare, run, status, mode, threshold 0 on success; wait 0 done,
+3 dead, 4 refused, 124 timeout; find 0 hit, 1 miss; every error 2, with one
+stderr line `suite-check: <kind>: ...` and nothing on stdout, kind one of
+usage, workspace, run, command, git, busy, state, superseded, record,
+threshold (and python, from the launcher).
 
 Stdlib only; Python 3.8+.
 """
@@ -486,6 +493,9 @@ def cmd_status(args):
     return 0
 
 
+WAIT_EXITS = {"done": 0, "dead": 3, "refused": 4}
+
+
 def cmd_wait(args):
     if len(args) != 4 or args[2] != "--timeout":
         raise Problem("usage", "wait <workspace> <run name> --timeout <seconds>")
@@ -500,14 +510,12 @@ def cmd_wait(args):
     deadline = time.monotonic() + timeout
     while True:
         s = state(reports, name)
-        if s == "done":
-            return 0
-        if s == "dead":
-            return 3
-        if s == "refused":
-            return 4
+        if s in WAIT_EXITS:
+            print(s)
+            return WAIT_EXITS[s]
         left = deadline - time.monotonic()
         if left <= 0:
+            print("timeout")
             return 124
         time.sleep(min(0.2, left))
 
@@ -523,16 +531,22 @@ def cmd_find(args):
     if command is None:
         base = newest([r for r in records if r["id"] == "baseline"])
         if base is None:
-            return 1
+            return miss()
         command = base["command"]
     if not is_clean():
-        return 1
+        return miss()
     rec = newest([r for r in records if r["command"] == command and r["tree"] == tree])
     if rec is None or rec["exit"] != 0 or rec["clean-start"] != "yes" or rec["clean-end"] != "yes":
-        return 1
+        return miss()
     log, done, _ = run_paths(reports, rec["name"])
-    print("run %s\nlog %s\ndone %s\ntree %s\nseconds %d" % (rec["name"], log, done, rec["tree"], rec["seconds"]))
+    print("hit %s\nrun %s\nlog %s\ndone %s\ntree %s\nseconds %d"
+          % (rec["name"], rec["name"], log, done, rec["tree"], rec["seconds"]))
     return 0
+
+
+def miss():
+    print("miss")
+    return 1
 
 
 def threshold():
@@ -559,6 +573,13 @@ def cmd_mode(args):
     return 0
 
 
+def cmd_threshold(args):
+    if args:
+        raise Problem("usage", "threshold (takes no arguments)")
+    print("threshold %ds" % threshold())
+    return 0
+
+
 COMMANDS = {
     "prepare": cmd_prepare,
     "run": cmd_run,
@@ -566,6 +587,7 @@ COMMANDS = {
     "status": cmd_status,
     "find": cmd_find,
     "mode": cmd_mode,
+    "threshold": cmd_threshold,
 }
 
 

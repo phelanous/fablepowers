@@ -138,7 +138,7 @@ start_bg check-baseline-r2 'sleep 1'
 if until_state check-baseline-r2 running; then pass "a started run reads running"; else fail "a started run reads running (got $SC_OUT)"; fi
 expect_error "prepare is refused while r2 is running" busy prepare "$WS" baseline
 sc wait "$WS" check-baseline-r2 --timeout 20
-assert_eq "$SC_EXIT" 0 "wait exits 0 once the run is done"
+assert_eq "$SC_EXIT|$SC_OUT" "0|done" "wait exits 0 and prints done once the run is done"
 sc prepare "$WS" baseline
 assert_eq "$SC_OUT" "check-baseline-r3" "numbering continues at r3"
 backdate "$REPORTS/check-baseline-r3.log" 61
@@ -236,7 +236,7 @@ expect_error "a two-line command file is refused" command run "$WS" check-refuse
 sc status "$WS" check-refused-r1
 assert_eq "$SC_OUT" refused "the refused run reads refused, not starting or dead"
 sc wait "$WS" check-refused-r1 --timeout 5
-assert_eq "$SC_EXIT" 4 "wait on a refused run exits 4"
+assert_eq "$SC_EXIT|$SC_OUT" "4|refused" "wait on a refused run exits 4 and prints refused"
 case "$(cat "$REPORTS/check-refused-r1.log")" in
   "suite-check: command: "*"newline"*) pass "the refused run's log holds the refusal" ;;
   *) fail "the refused run's log holds the refusal (got: $(cat "$REPORTS/check-refused-r1.log"))" ;;
@@ -278,18 +278,18 @@ sc prepare "$WS" st
 sc status "$WS" check-st-r1
 assert_eq "$SC_OUT" starting "a reserved run with no .pid reads starting"
 sc wait "$WS" check-st-r1 --timeout 0.3
-assert_eq "$SC_EXIT" 124 "wait on a starting run times out with 124"
+assert_eq "$SC_EXIT|$SC_OUT" "124|timeout" "wait on a starting run times out with 124 and prints timeout"
 backdate "$REPORTS/check-st-r1.log" 61
 sc status "$WS" check-st-r1
 assert_eq "$SC_OUT" dead "a reservation older than 60 seconds with no .pid reads dead"
 sc wait "$WS" check-st-r1 --timeout 5
-assert_eq "$SC_EXIT" 3 "wait on a dead run exits 3"
+assert_eq "$SC_EXIT|$SC_OUT" "3|dead" "wait on a dead run exits 3 and prints dead"
 sc prepare "$WS" st
 printf '%s 1\n' "$$" >"$REPORTS/check-st-r2.pid"
 sc status "$WS" check-st-r2
 assert_eq "$SC_OUT" dead "a live process id with another start time reads dead"
 sc wait "$WS" check-st-r2 --timeout 5
-assert_eq "$SC_EXIT" 3 "wait on it exits 3"
+assert_eq "$SC_EXIT|$SC_OUT" "3|dead" "wait on it exits 3 and prints dead"
 sc prepare "$WS" st
 sh -c 'exit 0' &
 gone=$!
@@ -300,32 +300,33 @@ assert_eq "$SC_OUT" dead "a process that is gone reads dead"
 sc status "$WS" check-timed-r1
 assert_eq "$SC_OUT" done "a finished run reads done"
 sc wait "$WS" check-timed-r1 --timeout 0
-assert_eq "$SC_EXIT" 0 "wait on a done run exits 0"
+assert_eq "$SC_EXIT|$SC_OUT" "0|done" "wait on a done run exits 0 and prints done"
 sc prepare "$WS" st
 start_bg check-st-r4 'sleep 1'
 until_state check-st-r4 running || true
 sc wait "$WS" check-st-r4 --timeout 0.3
-assert_eq "$SC_OUT|$SC_EXIT" "|124" "wait on a running run times out with 124"
+assert_eq "$SC_OUT|$SC_EXIT" "timeout|124" "wait on a running run times out with 124 and prints timeout"
 expect_error "status of a run never prepared" run status "$WS" check-nope-r1
 expect_error "wait without --timeout" usage wait "$WS" check-st-r4
 expect_error "wait with a bad timeout" usage wait "$WS" check-st-r4 --timeout soon
+assert_eq "$SC_OUT" "" "an error prints nothing on stdout"
 sc wait "$WS" check-st-r4 --timeout 20
 
 echo "find"
 CMD='printf ok'
 check hit "$CMD"
 sc find "$WS" -- "$CMD"
-assert_eq "$SC_EXIT|$SC_OUT" "0|$(printf 'run %s\nlog %s\ndone %s\ntree %s\nseconds 0' "$NAME" "$REPORTS/$NAME.log" "$REPORTS/$NAME.done" "$(tree)")" "a passing record on the same clean tree is a hit"
+assert_eq "$SC_EXIT|$SC_OUT" "0|$(printf 'hit %s\nrun %s\nlog %s\ndone %s\ntree %s\nseconds 0' "$NAME" "$NAME" "$REPORTS/$NAME.log" "$REPORTS/$NAME.done" "$(tree)")" "a passing record on the same clean tree is a hit, printed as hit and the record"
 sc find "$WS" -- "  $CMD  "
 assert_eq "$SC_EXIT" 0 "leading and trailing whitespace does not change the key"
 sc find "$WS" -- 'printf other'
-assert_eq "$SC_EXIT|$SC_OUT" "1|" "a different command is a miss"
+assert_eq "$SC_EXIT|$SC_OUT" "1|miss" "a different command is a miss, printed as miss"
 mkdir -p "$REPO/ignored" && touch "$REPO/ignored/x"
 sc find "$WS" -- "$CMD"
 assert_eq "$SC_EXIT" 0 "a new ignored file is still a hit"
 printf 'two\n' >"$REPO/file.txt"
 sc find "$WS" -- "$CMD"
-assert_eq "$SC_EXIT" 1 "an unstaged edit is a miss"
+assert_eq "$SC_EXIT|$SC_OUT" "1|miss" "an unstaged edit is a miss, printed as miss"
 git -C "$REPO" add file.txt
 sc find "$WS" -- "$CMD"
 assert_eq "$SC_EXIT" 1 "a staged edit is a miss"
@@ -335,7 +336,7 @@ sc find "$WS" -- "$CMD"
 assert_eq "$SC_EXIT" 1 "a new untracked unignored file is a miss"
 rm "$REPO/untracked.txt"
 sc find "$WS" -- "$CMD"
-assert_eq "$SC_EXIT" 0 "back to clean: a hit again"
+assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|hit check-hit-r1" "back to clean: a hit again, printed as hit"
 git -C "$REPO" commit -q --allow-empty -m empty
 sc find "$WS" -- "$CMD"
 assert_eq "$SC_EXIT" 0 "an empty commit keeps the tree: still a hit"
@@ -350,7 +351,7 @@ assert_eq "$SC_EXIT" 0 "the flag command passes and hits"
 touch "$TEST_ROOT/flag"
 check flag "$FLAGCMD"
 sc find "$WS" -- "$FLAGCMD"
-assert_eq "$SC_EXIT" 1 "when the newest record for the tree is a FAIL, a miss"
+assert_eq "$SC_EXIT|$SC_OUT" "1|miss" "when the newest record for the tree is a FAIL, a miss, printed as miss"
 rm "$TEST_ROOT/flag"
 check dirtyend 'touch made.txt'
 rm "$REPO/made.txt"
@@ -372,7 +373,7 @@ assert_eq "$SC_EXIT" 1 "PASS under one id then a later FAIL under another: a mis
 done_file check-nc-r1 0 "$T" 1000 5 yes yes 'newest-cmd2'
 done_file check-nd-r1 1 "$T" 999 5 yes yes 'newest-cmd2'
 sc find "$WS" -- 'newest-cmd2'
-assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|run check-nc-r1" "FAIL then a later PASS: a hit on the PASS"
+assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|hit check-nc-r1" "FAIL then a later PASS: a hit on the PASS"
 done_file check-ne-r1 0 "$T" 1000 5 yes yes 'newest-cmd3'
 done_file check-nf-r1 1 "$T" 1000 5 yes yes 'newest-cmd3'
 backdate "$REPORTS/check-nf-r1.done" 100
@@ -386,13 +387,13 @@ echo "find without a command"
 EMPTY_WS="$TEST_ROOT/empty ws"
 mkdir -p "$EMPTY_WS"
 sc find "$EMPTY_WS"
-assert_eq "$SC_EXIT|$SC_OUT" "1|" "no baseline record: exit 1"
+assert_eq "$SC_EXIT|$SC_OUT" "1|miss" "no baseline record: exit 1, printed as miss"
 mkdir -p "$EMPTY_WS/reports"
 printf 'exit 0\ntree %s\nstarted 2000\nseconds 3\nclean-start yes\nclean-end yes\ncommand printf base-old\n' "$T" >"$EMPTY_WS/reports/check-baseline-r1.done"
 printf 'exit 0\ntree %s\nstarted 2001\nseconds 3\nclean-start yes\nclean-end yes\ncommand printf base-new\n' "$T" >"$EMPTY_WS/reports/check-baseline-r2.done"
 printf 'exit 0\ntree %s\nstarted 2002\nseconds 3\nclean-start yes\nclean-end yes\ncommand printf not-a-baseline\n' "$T" >"$EMPTY_WS/reports/check-1-r1.done"
 sc find "$EMPTY_WS"
-assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|run check-baseline-r2" "no command: the newest baseline record's command is used"
+assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|hit check-baseline-r2" "no command: the newest baseline record's command is used"
 printf 'exit 1\ntree %s\nstarted 2003\nseconds 3\nclean-start yes\nclean-end yes\ncommand printf base-new\n' "$T" >"$EMPTY_WS/reports/check-2-r1.done"
 sc find "$EMPTY_WS"
 assert_eq "$SC_EXIT" 1 "no command: a later FAIL for that command under another id is a miss"
@@ -433,13 +434,13 @@ printf '%s\n' "$HARD" >"$TEST_ROOT/hard"
 check hard-inline "$HARD"
 assert_eq "$SC_EXIT|$(sed -n 1p "$REPORTS/$NAME.done")|$(cat "$REPORTS/$NAME.log")" "0|exit 0|$REPO|q\"x|1" "quotes, &&, \$PWD, a ( ) group and an assignment run inline"
 sc find "$WS" --command-file "$TEST_ROOT/hard"
-assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|run $NAME" "and are found again by the file form"
+assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|hit $NAME" "and are found again by the file form"
 sc prepare "$WS" hard-file
 HNAME="$SC_OUT"
 sc run "$WS" "$HNAME" --command-file "$TEST_ROOT/hard"
 assert_eq "$(sed -n 1p "$REPORTS/$HNAME.done")|$(cat "$REPORTS/$HNAME.log")" "exit 0|$REPO|q\"x|1" "the same command runs from a file"
 sc find "$WS" -- "$HARD"
-assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|run $HNAME" "and is found again by the inline form (the newest record)"
+assert_eq "$SC_EXIT|${SC_OUT%%$'\n'*}" "0|hit $HNAME" "and is found again by the inline form (the newest record)"
 
 echo "mode"
 done_file check-m-r1 0 "$T" 3000 180 yes yes 'x'
@@ -465,6 +466,20 @@ assert_eq "$SC_EXIT|$SC_OUT" "2|" "set but empty, the variable is an error: no m
 unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS
 expect_error "a failed record has no mode" record mode "$WS" check-m-r3
 expect_error "a missing record has no mode" record mode "$WS" check-m-r9
+
+echo "threshold"
+sc threshold
+assert_eq "$SC_EXIT|$SC_OUT" "0|threshold 180s" "with no variable, threshold prints the default, 180 seconds"
+FABLEPOWERS_SUITE_THRESHOLD_SECONDS=7 sc threshold
+assert_eq "$SC_EXIT|$SC_OUT" "0|threshold 7s" "with the variable set, threshold prints its value"
+for bad in abc 0 ''; do
+  FABLEPOWERS_SUITE_THRESHOLD_SECONDS="$bad"
+  export FABLEPOWERS_SUITE_THRESHOLD_SECONDS
+  expect_error "threshold with the variable '$bad' is an error" threshold threshold
+  assert_eq "$SC_OUT" "" "and prints no threshold"
+done
+unset FABLEPOWERS_SUITE_THRESHOLD_SECONDS
+expect_error "threshold takes no arguments" usage threshold "$WS"
 
 echo "Outside a git repository"
 SC_DIR="$TEST_ROOT/norepo"

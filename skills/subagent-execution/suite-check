@@ -7,22 +7,27 @@
 #        bash <dir>/suite-check status <workspace> <run name>
 #        bash <dir>/suite-check find <workspace> [-- '<command>' | --command-file <path>]
 #        bash <dir>/suite-check mode <workspace> <run name>
+#        bash <dir>/suite-check threshold
 #
 # prepare prints the next run name for the check id, `check-<id>-r<k>`, and
 # refuses (exit 2) while a run for that id is starting or running. run (started
 # as a background command) runs the command with `bash -c` in the current
 # directory, output to <workspace>/reports/<run name>.log; it writes .pid
 # first and, whatever the command's exit status, .done last. status prints
-# starting, running, done, refused or dead. wait exits 0 done, 3 dead,
-# 4 refused, 124 timeout. A run that run refuses gets the reason in its .log
-# and a .refused file, and does not block prepare.
-# find exits 0 and prints the record (run, log, done, tree, seconds) when the
-# newest record for the command and the current HEAD^{tree} passed and was
-# clean at start and end, and the working tree is clean now; else exit 1.
-# Without a command it uses the newest baseline record's command. mode prints
+# starting, running, done, refused or dead. wait prints done, dead, refused
+# or timeout and exits 0, 3, 4 or 124 to match. A run that run refuses gets
+# the reason in its .log and a .refused file, and does not block prepare.
+# find prints `hit <run name>` and the record (run, log, done, tree, seconds)
+# and exits 0 when the newest record for the command and the current
+# HEAD^{tree} passed and was clean at start and end, and the working tree is
+# clean now; else it prints miss and exits 1. Without a command it uses the
+# newest baseline record's command. mode prints
 # `slow measured <s>s, threshold <t>s` when the record's seconds exceed the
 # threshold (180, or $FABLEPOWERS_SUITE_THRESHOLD_SECONDS, a positive
-# integer; set but empty is an error), else the same with fast.
+# integer; set but empty is an error), else the same with fast. threshold
+# prints `threshold <t>s`, the threshold in force, with no record.
+# Every outcome an exit status carries is printed too, so a caller reads the
+# word and never needs $?.
 # Every error exits 2 with one stderr line `suite-check: <kind>: ...`. The
 # file formats and the full contract are in suite_check.py.
 #

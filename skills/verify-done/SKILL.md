@@ -36,6 +36,8 @@ Where reuse applies, before claiming "tests pass", ask `find` in the plan worktr
 bash "<subagent-execution base dir>/suite-check" find "<workspace>" --command-file "<workspace>/suite-command"
 ```
 
+It prints `hit <run name>` and then the record's lines, or `miss`: read that word, not the exit status. Call it as written, with literal paths, one helper call per command, and no shell variables or `$?` (`fablepowers:subagent-execution`, Running a check: Calling the helper).
+
 - **Hit:** do not rerun. Read the log and the `.done` it names now, and cite them: run name, count from the log, tree hash. Append `check final | <head7> | PASS | tree <tree12> <seconds>s cited <run name>`.
 - **Miss** (another tree, a dirty working tree, or a newest record that failed): run a check with id `final` through `suite-check` as `fablepowers:subagent-execution` says (Checks, baseline and mode: Running a check), append its `check final | <head7> | PASS|FAIL | tree <tree12> <seconds>s` line, and read its log and exit status.
 

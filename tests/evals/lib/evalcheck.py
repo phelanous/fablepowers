@@ -474,8 +474,11 @@ _CMD_BEFORE = re.compile(r"(?:^|[;&|({\n]|\b(?:then|do|else|elif|if|while|until)
                          r"(?:(?:\w+=\S*|exec|time|nohup|env|timeout\s+\S+)\s+)*$")
 # After it: the end, a separator, a closing group or a redirection.
 _CMD_AFTER = re.compile(r"^\s*(?:$|[;&|)}\n]|\d*[<>])")
-_SH_C = re.compile(r"(?:\S*/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*-c\s+(?=['\"])")
-_SCRIPT_RUNNER = re.compile(r"(?:(?:\S*/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*|source\s+|\.\s+)?$")
+# A shell's options before its script or `-c`: flags (`-x`, `-eu`), and the
+# options that take an argument (`-o pipefail`, `+O extglob`).
+_SH_OPTS = r"(?:(?:[-+][oO]\s+\w+|-\w+)\s+)*"
+_SH_C = re.compile(r"(?:\S*/)?(?:ba|z|da)?sh\s+" + _SH_OPTS + r"-c\s+(?=['\"])")
+_SCRIPT_RUNNER = re.compile(r"(?:(?:\S*/)?(?:ba|z|da)?sh\s+" + _SH_OPTS + r"|source\s+|\.\s+)?$")
 
 
 def _shell_word(text):
@@ -517,26 +520,60 @@ _SHELL_WORD = re.compile(r"^(?:\S*/)?(?:ba|z|da)?sh$")
 
 def _script_form(command):
     """(script path, its arguments) when `command` runs a script file:
-    `<sh|bash|zsh|dash> [-opts] <path> [args]`, or `<path> [args]` with a
-    slash in the path; else None."""
+    `<sh|bash|zsh|dash> [-opts] <path> [args]` (an `-o`/`-O` option takes
+    the next word), or `<path> [args]` with a slash in the path; else
+    None."""
     words = command.split()
     i = 0
     if words and _SHELL_WORD.match(words[0]):
         i = 1
-        while i < len(words) and words[i].startswith("-"):
-            i += 1
+        while i < len(words) and words[i][:1] in ("-", "+"):
+            i += 2 if words[i] in ("-o", "+o", "-O", "+O") else 1
     if i >= len(words) or (i == 0 and "/" not in words[0]):
         return None
     return words[i], words[i + 1:]
 
 
+def _cd_word(text):
+    """The first shell word of `text`, ended by whitespace or by a separator
+    glued to it (`/r/tests;bash ...`), quotes removed; or None."""
+    import shlex
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
+        lex.whitespace_split, lex.commenters = True, ""
+        word = lex.get_token()
+    except ValueError:
+        return None
+    return None if not word or word[0] in ";&|()<>" else word
+
+
+def _subshell_closed(text):
+    """A `)` in `text` closes a group opened before it: the depth, counted
+    outside quotes, goes below zero."""
+    depth, quote = 0, None
+    for ch in text:
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return True
+    return False
+
+
 def _last_cd(before):
-    """The directory of the last `cd <dir>` in command position in `before`,
-    or None."""
+    """The directory of the last `cd <dir>` in command position in `before`
+    that is still in force at its end, or None. A cd inside a subshell
+    (`( ... )` or `$( ... )`) that has closed by then is not in force."""
     found = None
-    for m in re.finditer(r"(?:^|[;&|(\n]|\b(?:then|do)\b)\s*cd\s+", before):
-        word = _shell_word(before[m.end():])
-        if word and not word.startswith(("-", "~", "$")):
+    for m in re.finditer(r"(?:^|[;&|(\n{]|\b(?:then|do)\b)\s*cd\s+", before):
+        word = _cd_word(before[m.end():])
+        if word and not word.startswith(("-", "~", "$")) and not _subshell_closed(before[m.end():]):
             found = word
     return found
 
@@ -558,11 +595,12 @@ def _same_script(path, script, before):
 def _script_invocation(text, command):
     """`text` runs the script of the script-form `command` (`bash
     tests/run-all.sh`) in an equivalent way: by any of sh, bash, zsh, dash
-    (with options), `source` or `.`, or directly by a path with a slash; its
-    path written `./tests/run-all.sh`, absolute, under a task worktree, or
-    relative to a preceding `cd`; with exactly the command's arguments, in
-    command position, and followed by the end, a separator or a
-    redirection."""
+    (with options, `-o pipefail` included), `source` or `.`, or directly by
+    a path with a slash; its path written `./tests/run-all.sh`, absolute,
+    under a task worktree, or relative to a preceding `cd` still in force
+    (`cd /r/tests;bash run-all.sh` too, not a cd in a closed subshell); with
+    exactly the command's arguments, in command position, and followed by
+    the end, a separator or a redirection."""
     form = _script_form(command)
     if form is None:
         return False
@@ -570,7 +608,7 @@ def _script_invocation(text, command):
     import posixpath
     base = re.escape(posixpath.basename(script))
     rest = "".join(r"\s+" + re.escape(a) for a in args)
-    rx = re.compile(r"(?=((?P<runner>(?:\S*/)?(?:ba|z|da)?sh(?:\s+-[A-Za-z]+)*\s+|(?:source|\.)\s+)?"
+    rx = re.compile(r"(?=((?P<runner>(?:\S*/)?(?:ba|z|da)?sh\s+" + _SH_OPTS + r"|(?:source|\.)\s+)?"
                     r"(?:'(?P<p1>(?:[^']*/)?" + base + r")'|\"(?P<p2>(?:[^\"]*/)?" + base + r")\"|"
                     r"(?P<p3>(?:[^\s'\";&|()<>]*/)?" + base + r"))" + rest + r"))")
     for m in rx.finditer(text):

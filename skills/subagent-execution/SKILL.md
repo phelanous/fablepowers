@@ -43,16 +43,26 @@ It prints the workspace path and writes `<toplevel>/.fablepowers/.gitignore` (co
 
 The worktree doing the work is the plan branch's worktree (the plan worktree), where you run. Task worktrees (see Wave dispatch) never get a workspace of their own: every report, including one written from a task worktree, goes to the plan worktree's workspace by absolute path.
 
-**Report paths** (inside the workspace), named in every dispatch: implementer `reports/task-<n>.md`, fix rounds `reports/task-<n>-fix<k>.md`; spec-check `reports/spec-check-task-<n>.md`; merge fixes `reports/task-<n>-merge<k>.md`; post-merge check fixes `reports/check-<n>-fix<k>.md`; integration-review fixes `reports/integration-fix<k>.md` (cycle `c` ≥ 2: `reports/integration-fix-c<c>-<k>.md`). `<n>` is the plan's task id without a leading `T` (`3`, `7b`), whichever heading style the plan uses: `reports/task-3.md`, ledger `task 3`, and lower-cased in branch and worktree names, `fp/<plan-key>/t3` and `<plan-key>-t7b`. `plan-waves` prints `T3` for a `## T3:` heading; drop the `T`, never write `task-T3.md` or `tt3`. Ids otherwise compare as written: `T01` and `T1` are different tasks. The review report paths are in the skills that dispatch them: plan review in `fablepowers:implementation-plan`, builder check in `fablepowers:design-spec`, every integration-review round in `fablepowers:integration-review`.
+**Report paths** (inside the workspace), named in every dispatch: implementer `reports/task-<n>.md`, fix rounds `reports/task-<n>-fix<k>.md`; spec-check `reports/spec-check-task-<n>.md`; merge fixes `reports/task-<n>-merge<k>.md`; post-merge check fixes `reports/check-<n>-fix<k>.md`, pre-review check fixes `reports/check-review-<round>-fix<k>.md`; integration-review fixes `reports/integration-fix<k>.md` (cycle `c` ≥ 2: `reports/integration-fix-c<c>-<k>.md`). `<n>` is the plan's task id without a leading `T` (`3`, `7b`), whichever heading style the plan uses: `reports/task-3.md`, ledger `task 3`, and lower-cased in branch and worktree names, `fp/<plan-key>/t3` and `<plan-key>-t7b`. `plan-waves` prints `T3` for a `## T3:` heading; drop the `T`, never write `task-T3.md` or `tt3`. Ids otherwise compare as written: `T01` and `T1` are different tasks. The review report paths are in the skills that dispatch them: plan review in `fablepowers:implementation-plan`, builder check in `fablepowers:design-spec`, every integration-review round in `fablepowers:integration-review`.
 
-**Ledger** — `<workspace>/progress.md`, written only by you. `--init` writes line 1, `# Progress: <plan path>`, if the file is absent. Then each task's fix, merge and check lines as they happen, one `task` line per completed task, and one line per integration-review round and fix round as each comes back:
+**Ledger** — `<workspace>/progress.md`, written only by you. `--init` writes line 1, `# Progress: <plan path>`, if the file is absent. Then the baseline and `mode` lines (see Checks, baseline and mode), each task's fix, merge and check lines as they happen, one `task` line per completed task, and one line per integration-review round and fix round as each comes back:
 
 ```
+check baseline | <head7> | PASS|FAIL | tree <tree12> <seconds>s
+check baseline | <head7> | PASS | tree <tree12> <seconds>s cited <run name>
+mode fast|slow | <head7> | measured <seconds>s, threshold <t>s | —
+mode fast|slow | <head7> | plan header | —
+mode fast | <head7> | legacy ledger | —
+check quick | <head7> | PASS|FAIL | tree <tree12> <seconds>s usable|too slow
 fix <n>-<k> | <sha7> | <status> | reports/task-<n>-fix<k>.md
 merge <n>-<k> | <sha7> | <status> | reports/task-<n>-merge<k>.md
-check <n> | <head7> | PASS|FAIL | —
+check <n> | <head7> | PASS|FAIL | tree <tree12> <seconds>s
+check <n> | <head7> | PASS|FAIL | tree <tree12> <seconds>s batch <n>,<m>,…
 check <n>-fix<k> | <sha7> | <status> | reports/check-<n>-fix<k>.md
 task <n> | <merge sha7> | <status> | <report path>
+check review-<round> | <head7> | PASS|FAIL | tree <tree12> <seconds>s
+check review-<round>-fix<k> | <sha7> | <status> | reports/check-review-<round>-fix<k>.md
+check final | <head7> | PASS|FAIL | tree <tree12> <seconds>s
 review integration | <head7> | <verdict> | reports/review-integration.md
 fix integration-<k> | <sha7> | <status> | reports/integration-fix<k>.md
 review rereview-<k> | <head7> | <verdict> | reports/review-rereview-<k>.md
@@ -65,10 +75,22 @@ user ladder-<n> | <head7> | keep going|accept|rethink | —
 review carried | <sha7> | patch-identical | —
 ```
 
-A task's lines go in this order. First a `fix <n>-<k>` line as each fix round from your spot-check, or from a spec-check, returns; its SHA is the fix round's last commit on the task branch, or on the plan branch for a task run in place. Then a `merge <n>-<k>` line as each merge fix returns; its SHA is the merge-fix commit on the task branch. Next a `check <n>` line when the post-merge check finishes; its SHA is the plan branch head it ran on. After a FAIL comes a `check <n>-fix<k>` line when the check fix returns, then a new `check <n>` line for the re-run. The `task <n>` line comes last. It goes in only once the task's merge has landed and its check has passed. Its SHA is the merge commit on the plan branch, or the task's own last commit for a task run in place; its status and report path are the implementer's. A FAIL `check` line is cleared by a later PASS `check` line for the same id. A plan from before 0.8.0 (see Wave dispatch) gets only `task` lines, as before.
+A task's lines go in this order. First a `fix <n>-<k>` line as each fix round from your spot-check, or from a spec-check, returns; its SHA is the fix round's last commit on the task branch, or on the plan branch for a task run in place. Then a `merge <n>-<k>` line as each merge fix returns; its SHA is the merge-fix commit on the task branch. Next a `check <n>` line when the post-merge check finishes; its SHA is the plan branch head it ran on. After a FAIL comes a `check <n>-fix<k>` line when the check fix returns, then a new `check <n>` line for the re-run. The `task <n>` line comes last. It goes in only once the task's merge has landed and a PASS `check` line covering it is in, after any FAIL line covering it. Its SHA is the merge commit on the plan branch, or the task's own last commit for a task run in place; its status and report path are the implementer's. A FAIL `check` line is cleared by a later PASS `check` line for the same id. A plan from before 0.8.0 (see Wave dispatch) gets only `task` lines, as before.
+
+`check` lines, the rules that go with the forms above:
+
+- One `check <id>` line per **run**, never one per task; the `-fix<k>` lines record check fixes, not runs. `tree <tree12> <seconds>s` comes from the run's `.done`: the first 12 characters of its `tree` value, and its `seconds`.
+- A `check` line **covers** the task in its id and every task in its `batch` field. Every slow-mode check of merged tasks carries a `batch` field, even for one task. Fast-mode checks and checks of a task run in place never do.
+- A batch's id `<n>` is its first task in plan order. Its fix lines and its reruns use the same id; a rerun's line repeats the same `batch` field.
+- `<round>` is the report name of the review round the check precedes, without `review-` (`integration`, `rereview-1`, `integration-c2`). A `check review-<round>-fix<k>` line is a check fix, never an integration fix: it takes no `fix integration-<k>` number and does not count toward the cycle's re-reviews, and in the review lines' resume rules below its commit counts as one of the cycle's fixes, since the review round it precedes covers it.
+- `cited <run name>` ends a line written from a record that `find` returned instead of from a new run (see Reuse).
+- A ledger written by 0.8.x carries `check <n> | <head7> | PASS|FAIL | —`, with no tree. Read it as the same line; every rule above holds for it, and no such line has a `batch` field.
 
 **On resume** — after compaction, in a new session, or whenever you're unsure what has run — read `progress.md`, `git log` of the plan branch and `git branch --list 'fp/<plan-key>/t*'` before dispatching anything.
 
+- A `mode` line fixes the mode; nothing is re-measured.
+- A plan from before 0.8.0 (see Wave dispatch) gets no `mode` line and no baseline; the next rule is for the others.
+- No `mode` line, and the ledger has any line past its header other than `check baseline` lines, or any `fp/<plan-key>/t*` branch exists: a **legacy ledger**, from a session that started under 0.8.x. The plan stays in fast mode with no baseline; write the `mode fast | <head7> | legacy ledger | —` line so the next resume does not re-derive it. A legacy ledger has no reuse (see Reuse). `check baseline` lines don't make a legacy ledger: they are this version's own first lines, and with no `mode` after them the baseline and mode are still owed (see Baseline).
 - A task with a `task` line is done: do not re-dispatch it.
 - A commit on the plan branch without a `task` line (a task run in place, or any task of a plan from before 0.8.0) means the task's checks are pending, not that it is done. Don't re-dispatch the implementer; read its report, run the checks it is owed — your spot-check, or the spec-check on the strict tier, with any fix loop that follows, then the post-task check on a 0.8.0 plan — and add the line only when they pass.
 - Classify each task branch `fp/<plan-key>/t<n>` from its tip, `TIP=$(git rev-parse fp/<plan-key>/t<n>)`:
@@ -79,17 +101,78 @@ A task's lines go in this order. First a `fix <n>-<k>` line as each fix round fr
 | Situation | Owed |
 |---|---|
 | Task branch with unmerged commits and no merge-fix commits, no `task` line | its checks (your spot-check, or the spec-check on the strict tier), then its merge. Not re-dispatched. A fix-round commit with no `fix <n>-<k>` line: read `reports/task-<n>-fix<k>.md` and add the line first; the checks then cover the fixed branch. |
-| Task branch merged, no `task` line | the check run, then the `task` line (the merge came after its checks). A PASS `check <n>` line already in means only the `task` line is owed. |
+| Task branch merged, no `task` line | the check run, then the `task` line (the merge came after its checks). A PASS `check` line already covering it means only the `task` line is owed. |
+| Merged tasks with no covering `check` line | one check for all of them together: they are one batch, even when the one-merge limit (see Slow mode) would otherwise apply, because merges cannot be undone. |
 | Task branch with unmerged merge-fix commits, no `task` line | for each merge-fix commit with no `merge` line, read `reports/task-<n>-merge<k>.md` and add the `merge <n>-<k>` line; then retry the merge. |
 | Task branch with no new commits | re-dispatch to the same worktree, telling the implementer it may hold partial edits from an earlier attempt to review or discard. |
-| Check-fix commit on the plan branch with no `check <n>-fix<k>` line | read `reports/check-<n>-fix<k>.md`, add the line, then re-run the check. |
-| Last `check` line for a task is FAIL | its fix, or a re-run. |
+| Check-fix commit on the plan branch with no `check <id>-fix<k>` line | read `reports/check-<id>-fix<k>.md`, add the line, then re-run the check under a new run name. |
+| Last `check` line covering a task, or a set of tasks, is FAIL | the one check fix, or its re-run, owed once for the whole set, not once per task. |
+| Last `check review-<round>` line is FAIL | its check fix, or its re-run, before that review round. |
+| The most recent batch id has a FAIL line among its `check` lines | the one-merge limit (see Slow mode): it is derived from the ledger, not remembered. |
 | `task` line in, task worktree or branch still present | the cleanup. |
 
 - A task branch whose worktree is gone is reattached, never recreated (see Task worktrees).
 - Review lines (`fablepowers:integration-review`): reviewed head = the last `review` line's SHA; the cycle starts at the last `review integration*` line; `review carried` only moves the head: no review below. First match wins: (1) a must-fix `review escalation-` line after another of its cycle's, no `keep going`/`accept` after it (`rethink` answers nothing) → ask the user, nothing else, whatever follows; (2) a last review with a must-fix, no `fix` or `accept` after it → the fix, new work or not; (3) commits past the reviewed head, not the cycle's fixes (after `accept`, none are) → a new cycle (Later changes), replacing a pending escalation review, not a pending re-review within the cap unless interleaved; (4) `accept`, no review after it → verify-done; `keep going` → (2), (5), then (1) on a must-fix; (5) a `fix`, no review after it → its re-review, or past two your escalation review; (6) a last review with no must-fix → verify-done.
 - A fix commit with no `fix` line, or an escalation report with no `review` line: don't redo it; read its report, if any, add the line, then do what is owed.
 - If the ledger names a SHA that `git log` doesn't have, the ledger is wrong — trust the log and ask the user if the gap is unclear.
+
+## Checks, baseline and mode
+
+A **check** is a full-suite run you make in the plan worktree through the `suite-check` helper, `<this skill's base dir>/suite-check`. The **full suite** is the plan's full-suite command, or the project's when the plan names none — never the `pre-commit suite`. Every check goes through the helper: the baseline, the quick-suite timing, each post-merge check (see Wave dispatch), the pre-review checks (`fablepowers:integration-review`) and the `final` check (`fablepowers:verify-done`). A plan from before 0.8.0 has no checks, baseline or mode (see Wave dispatch).
+
+### Running a check
+
+Before the first check, write the full suite's command, exactly as the plan states it, to `<workspace>/suite-command` with your file-writing tool. Every check passes `--command-file <workspace>/suite-command`, never the command inline after `--`, so no harness permission layer has to judge the project's command, and every record keys on the same string. Don't change the file once a record exists: a changed command never matches the records of the old one.
+
+A check id `<id>` is `baseline`, `quick`, a task id (a batch's first task), `review-<round>` or `final`. For each check:
+
+1. **Reserve a run name:** `bash "<this skill's base dir>/suite-check" prepare "<workspace>" <id>` prints `check-<id>-r<k>`. The run's files are `<workspace>/reports/<run name>.log`, `.done` and `.pid`. Runs never share files: a rerun gets a new `k`, and nothing is overwritten. When `prepare` refuses (exit 2), a run for that id is still starting or running, for example one started before a resume: don't start another, wait on that run (the highest-numbered `check-<id>-r<k>` with no `.done`).
+2. **Start it** as a background command (on Claude Code, Bash with `run_in_background`), from the plan worktree:
+
+   ```bash
+   cd <plan worktree> && bash "<this skill's base dir>/suite-check" run "<workspace>" <run name> --command-file "<workspace>/suite-command"
+   ```
+
+   It runs the command in the plan worktree with output to the `.log`, and writes the `.done` when the command ends, whatever its exit status.
+3. **Wait** in separate bounded calls, each under the harness's tool timeout: `bash "<this skill's base dir>/suite-check" wait "<workspace>" <run name> --timeout 540`. Exit 0: the `.done` is there. Exit 124: not yet; wait again, or take the harness's completion notification for the background command and then read the `.done`. Exit 3: the run is dead (below). Never wait with `pgrep -f <pattern>`, and never with a sleep loop that has no completion condition. The overall wait is capped at the plan's stated suite budget, or 30 minutes when it states none. At the cap, report the hang to the user with the log's tail, and stop waiting.
+4. **Read the `.done`:** the check is PASS when its first line reads `exit 0`, and FAIL otherwise. Its `tree` and `seconds` fill the ledger line.
+
+`bash "<this skill's base dir>/suite-check" status "<workspace>" <run name>` prints `starting`, `running`, `done` or `dead` when you need the state without waiting.
+
+**A dead run** — `wait` exits 3, or `status` prints `dead`: no `.done`, and the run's process is gone or it never got past `starting` in 60 seconds — is rerun once under a new run name from `prepare`, and you tell the user it died and was rerun. A second dead run of the same check goes to the user, with both run names and their logs' tails; don't start a third.
+
+### Reuse
+
+In work whose workspace has a `baseline` record, ask `find` before any full-suite run of your own:
+
+```bash
+cd <plan worktree> && bash "<this skill's base dir>/suite-check" find "<workspace>" --command-file "<workspace>/suite-command"
+```
+
+Exit 0 is a hit: the newest record for this command and the current `HEAD^{tree}` passed, the working tree was clean when it started and ended, and it is clean now. On a hit, don't rerun: read the log and the `.done` it names now, and cite them (run name, test count from the log, tree hash). When the check takes a ledger line, write the line from the found record with `cited <run name>` at the end. Exit 1 is a miss: run the check. This holds in both modes and covers a resumed session's baseline, the escalation review's suite run, `fablepowers:verify-done`'s "tests pass" claim (check id `final`) and Step 1 of `fablepowers:finishing-a-development-branch`. Work with no such workspace — no plan, a legacy ledger, a plan from before 0.8.0 — has no reuse and runs the suite as today.
+
+### Baseline
+
+Before the first dispatch of a 0.8.0 plan with no `mode` line in its ledger that is not a legacy ledger (see On resume), establish the baseline on the plan branch, in the plan worktree: write `suite-command`, ask `find`, and on a miss run a check with id `baseline`. Write `check baseline | <head7> | PASS|FAIL | tree <tree12> <seconds>s`; on a hit, write its `cited` form and use the found record as the baseline.
+
+- **Baseline FAIL:** the suite is red before any task has run. Stop and take the failing tests, named from the log, to the user. Nothing is dispatched, and no `mode` line is written, until a baseline passes: when the user says the suite is fixed, run the baseline again, under a new run name with a new `check baseline` line. There is no "known failures" mode.
+- **Baseline PASS:** set the mode and write its `mode` line, before anything is dispatched.
+
+### Mode
+
+A plan runs in **fast mode** or **slow mode**, one mode per plan per machine. The workspace under `.fablepowers/` is local, so another machine has no ledger and measures its own baseline.
+
+- **Measured:** `bash "<this skill's base dir>/suite-check" mode "<workspace>" <baseline run name>` prints `slow` when the record's seconds exceed the threshold, else `fast`. **The threshold is 180 seconds.** The environment variable `FABLEPOWERS_SUITE_THRESHOLD_SECONDS` overrides it with a positive integer; anything else is an error. The comparison is `seconds > threshold`. Write `mode fast|slow | <head7> | measured <seconds>s, threshold <t>s | —`, where `<t>` is the threshold in force (`${FABLEPOWERS_SUITE_THRESHOLD_SECONDS:-180}`). Exit 2 (a bad threshold value, a missing or failed record) goes to the user, with no `mode` line.
+- **Plan header:** a header line `**Suite mode:** fast` or `**Suite mode:** slow` pins the mode; write `mode fast|slow | <head7> | plan header | —`. The baseline still runs, to prove the suite green and seed the first record.
+- **Quick-suite timing:** in slow mode, when the plan has a quick-suite candidate — its `quick suite — <command>` line in Parallel safety, else its `pre-commit suite` line, else none — time it once, after the `mode` line, as a check with id `quick`. Write the candidate's command to `<workspace>/quick-command` and pass that file to `run` in place of `suite-command`. It is **usable** when it passes and `mode` on its record prints `fast`: write `check quick | <head7> | PASS | tree <tree12> <seconds>s usable`, else `… too slow`. A FAIL makes it unusable too: write its line with FAIL and no verdict word, and tell the user in one line. Implementers never run an unusable quick suite, and the final report says so. The timing is taken alone in the plan worktree, so under parallel load it is optimistic; that is accepted and watched.
+
+### Fast mode
+
+As 0.8.2, plus the baseline and `mode` lines and the reuse rule for your own runs: every rule in this skill holds in fast mode, and the Slow mode section says what slow mode changes. Implementers run the full suite once before commit (plus once after a fix to that run), every merge gets its own check, and reviewers rerun the suite themselves. No batching, no pre-review check. A legacy ledger runs in fast mode with no baseline and no reuse.
+
+### Slow mode
+
+<!-- Filled by T3 of plan 2026-12-13-suite-runs-by-measured-time: what a slow-mode dispatch names, batched checks, the final report. -->
 
 ## Wave dispatch
 
@@ -105,6 +188,7 @@ bash "<this skill's base dir>/plan-waves" <plan-file>
 - **A plan from before 0.8.0:** `--format` prints `pre-0.8.0`, because the plan has neither a `**Touches:**` line nor a `Parallel safety` heading anywhere, fenced or not, the two things 0.8.0 introduced. Fences don't hide them, so a 0.8.0 plan with a broken fence still reaches the wave script, which reports the fence. Many older plans do have `**Depends on:**` lines, often in forms the wave script rejects (`Tasks 1, 2`, `T1. Better after T2`), so those lines don't decide it. Don't run the wave script on such a plan. Run its tasks one at a time in the plan worktree, as 0.7.0 did — dispatch, spot-check, `task` line, next task, with no task worktrees, merges or post-merge checks. Say so to the user in one line, and don't edit the approved plan or send it back to plan review.
 - On a plan `--format` calls `0.8.0`, exit 0 from the wave script prints one line per wave, `wave <k>: <id>, <id>, …`. The waves show the dependency order; what you dispatch follows the ready rule below, not the wave boundaries.
 - Any non-zero exit on a 0.8.0 plan goes back to plan review (`fablepowers:implementation-plan`), with the script's stderr lines as the findings. Don't dispatch from a plan the script rejects.
+- Then, on a 0.8.0 plan, establish the baseline and the mode (see Checks, baseline and mode) unless the ledger already has a `mode` line or is a legacy ledger. Nothing is dispatched before the `mode` line is in.
 
 **Ready and in flight:**
 
@@ -157,21 +241,13 @@ bash "<this skill's base dir>/plan-waves" <plan-file>
 2. **On a conflict,** run `git merge --abort` and dispatch a merge fix: a `fablepowers:implementer` in the task worktree that merges the plan branch's current tip into the task branch, resolves it, and runs both sides' targeted tests and the pre-commit suite, and of the serialized parts only those it holds; a side's tests that live in a serialized part it doesn't hold are left to the post-merge check, which runs the true full suite. Conflict resolution is implementation work, so the orchestrator never does it, however small the conflict. Dispatch it only once no in-flight agent holds a `serialize` resource on the task's Touches line (see Ready and in flight). The dispatch names the two sides (the task branch, and the plan branch with its tip SHA), the conflicting files from the aborted merge, the headings of the merged tasks that touched those files, the plan and spec paths, the full suite to run under the pre-commit suite rule (the `pre-commit suite`, plus the part of each `serialize` run resource on the task's Touches line, which the merge fix holds), the task worktree's `isolate` instances, and the report path `reports/task-<id>-merge<k>.md`, where k counts from 1 for each task.
 3. Meanwhile other tasks keep merging. When the merge fix returns, add its `merge <id>-<k>` line and retry the merge; a new conflict means merge fix k+1.
 
-**After each merge,** and after a task run in place commits, run the full suite in the plan worktree. The suite is the plan's full-suite command, or the project's when the plan names none — never the `pre-commit suite`. The run holds every run resource (see Ready and in flight), and no file-contention resource: start it only when no in-flight agent holds a run resource, and dispatch nothing that touches one until it ends.
+**After each merge,** and after a task run in place commits, run a check in the plan worktree (see Checks, baseline and mode), with the task's id as the check id. The suite is the plan's full-suite command, or the project's when the plan names none — never the `pre-commit suite`. The run holds every run resource (see Ready and in flight), and no file-contention resource: start it only when no in-flight agent holds a run resource, and dispatch nothing that touches one until it ends.
 
 - The suite must not descend into `.worktrees/`, where other tasks' worktrees sit while it runs (`fablepowers:implementation-plan` has the planner check this). If a check FAILs on files under `.worktrees/`, the failure is not on the plan branch: take it to the user as a plan gap rather than dispatching a check fix.
 
-- Wait on the run the same way implementers wait on a long run (`fablepowers:behavioral-testing`, "Waiting on a long run"). Unless the harness reference names a verified native mechanism, write the run into a script file in your scratch space that runs the suite in the plan worktree with output to `<workspace>/reports/check-<id>.log`, then writes `exit <status>` to `<workspace>/reports/check-<id>.done` (removed beforehand if an earlier run left one):
-
-  ```bash
-  cd <plan worktree>
-  <full-suite command> > <workspace>/reports/check-<id>.log 2>&1
-  echo "exit $?" > <workspace>/reports/check-<id>.done
-  ```
-
-  Start it as a background command (on Claude Code, Bash with `run_in_background`), then wait on the marker or the harness's completion notification, in separate bounded calls, each under the harness's tool timeout: `timeout 540 bash -c 'until [ -f <workspace>/reports/check-<id>.done ]; do sleep 5; done'`. Never wait with `pgrep -f <pattern>`, and never with a sleep loop that has no completion condition. The overall wait is capped at the plan's stated suite budget, or 30 minutes when it states none. At the cap, report the hang to the user with the output's tail, and stop waiting.
-- The check is PASS when the marker reads `exit 0`, and FAIL otherwise. Append `check <id> | <head7> | PASS|FAIL | —`.
-- **A FAIL holds new dispatches** until a check fix lands and a re-run passes. The check fix is a `fablepowers:implementer` in the plan worktree, dispatched once no in-flight agent holds a run resource (see Ready and in flight). Its dispatch names the log path, the failing tests as its test obligations (failing before the fix, passing after), the full suite to run under the pre-commit suite rule (a check fix holds every run resource, so the pre-commit suite plus every part, which is the true full suite), and the report path `reports/check-<id>-fix<k>.md`. It commits on the plan branch. Add its `check <id>-fix<k>` line, re-run the check, and add the new `check <id>` line. In-flight tasks continue, and their merges, queued until then, pick up the fix.
+- Prepare, start and wait on the run with `suite-check` as Running a check says, never with a hand-written script file or an `until [ -f … ]` loop.
+- The check is PASS when its `.done` reads `exit 0`, and FAIL otherwise. Append `check <id> | <head7> | PASS|FAIL | tree <tree12> <seconds>s`.
+- **A FAIL holds new dispatches** until a check fix lands and a re-run passes. The check fix is a `fablepowers:implementer` in the plan worktree, dispatched once no in-flight agent holds a run resource (see Ready and in flight). Its dispatch names the run's log path (`reports/check-<id>-r<k>.log`), the failing tests as its test obligations (failing before the fix, passing after), the full suite to run under the pre-commit suite rule (a check fix holds every run resource, so the pre-commit suite plus every part, which is the true full suite), and the report path `reports/check-<id>-fix<k>.md`. It commits on the plan branch. Add its `check <id>-fix<k>` line, re-run the check under a new run name from `prepare`, and add the new `check <id>` line. In-flight tasks continue, and their merges, queued until then, pick up the fix.
 - After a PASS, append the task's `task` line.
 
 **Cleanup:** after a task's `task` line goes in, run these from the plan worktree to remove the task's worktree and delete its branch:

@@ -12,11 +12,12 @@ a quote found in the document) and a rejected answer is asked again, at most
 three calls in all.
 
 The real judge is one `claude -p` call per attempt, with the argument template
-JUDGE_ARGV, in a fresh empty directory that is removed afterwards; the rubric
-and the request reach it on stdin. AB_JUDGE, when set, names a program called
-instead: it reads the request as JSON on stdin and prints the answer object as
-JSON on stdout (the tests' stand-in). CLAUDE_BIN names the claude program
-(default claude).
+JUDGE_ARGV, in a fresh empty directory that is removed afterwards, with an
+environment built from the allow-list JUDGE_ENV (nothing else of the caller's);
+the rubric and the request reach it on stdin. AB_JUDGE, when set, names a
+program called instead: it reads the request as JSON on stdin and prints the
+answer object as JSON on stdout (the tests' stand-in). CLAUDE_BIN names the
+claude program (default claude); it is not passed on.
 
 pins(repo, kind) is what the A/B driver records: the judge model, the
 argument template, the per-call cap and the sha256 of the rubric and of every
@@ -69,20 +70,39 @@ QUESTIONS = {
 SYSTEM_PROMPT = ("You are a checklist judge. The user message holds a rubric and a request. Follow the "
                  "rubric exactly and reply with the single JSON object it asks for, nothing else.")
 
-# The built-in plugins of Claude Code 2.1.341, which --safe-mode leaves enabled and the start-up
-# record lists. An experiment pins the CLI version; a CLI with another built-in plugin makes the
-# start-up check reject every answer until this list is updated, which is the intended failure.
+# Every built-in plugin name the Claude Code 2.1.341 binary carries, sorted. --safe-mode leaves
+# the built-in plugins enabled and the start-up record lists the active ones; which of them are
+# active depends on the environment and on the account, not on the version alone, so all are
+# disabled by name (disabling one that is not active is harmless). A built-in plugin this list
+# does not name, a plugin synced from the account, or another CLI version can still be listed at
+# start-up: every answer is then rejected, validate stops at once and the A/B driver stops at
+# that run (the failure is closed and cheap, never a wrong count).
 BUILTIN_PLUGINS = (
     "cc-plugin-agents-md",
-    "cc-plugin-telemetry",
-    "cc-plugin-privacy",
-    "cc-plugin-plugin-authoring",
-    "cc-plugin-verbs",
+    "cc-plugin-buddy",
+    "cc-plugin-claude-test",
+    "cc-plugin-diff",
     "cc-plugin-easel",
+    "cc-plugin-example-prompts",
+    "cc-plugin-hipaa-default",
+    "cc-plugin-keep-awake",
+    "cc-plugin-mermaid",
+    "cc-plugin-mods-guide",
+    "cc-plugin-plugin-authoring",
+    "cc-plugin-privacy",
+    "cc-plugin-promos",
+    "cc-plugin-responsive-mode",
+    "cc-plugin-sec-default",
+    "cc-plugin-telemetry",
+    "cc-plugin-terminal-progress",
+    "cc-plugin-tips",
+    "cc-plugin-title-mark",
+    "cc-plugin-verbs",
+    "cc-plugin-you-should-know",
 )
 
-# The --settings value that disables every built-in plugin by name: fixed key order and
-# separators, so the template is the same on every call and every machine.
+# The --settings value that disables every built-in plugin by name: fixed key order (the
+# sorted list) and separators, so the template is the same on every call and every machine.
 DISABLE_BUILTIN_PLUGINS = json.dumps(
     {"enabledPlugins": {name + "@builtin": False for name in BUILTIN_PLUGINS}},
     separators=(", ", ": "))
@@ -106,10 +126,14 @@ JUDGE_ARGV = [
     "--verbose",
 ]
 
-# What the judge's own process does not inherit: names that point at this checkout, the
-# results or the experiment.
-SCRUB_ENV = ("OLDPWD", "CLAUDE_BIN")
-SCRUB_PREFIXES = ("AB_", "EVAL_")
+# The real call's environment: these names when the caller has them, the LC_* names, and PWD
+# (the fresh directory); nothing else of the caller's (no CLAUDE_CODE_*, AB_*, EVAL_*, no
+# CLAUDE_BIN), so the judge starts alike from validate, from a Claude Code session and from the
+# A/B driver. The same names the driver hands a run (abdriver.ALLOWED_ENV) minus the driver's own
+# pass-throughs; the two are separate programs, and a test checks that they agree.
+JUDGE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "TZ",
+             "CLAUDE_CONFIG_DIR")
+JUDGE_ENV_PREFIXES = ("LC_",)
 
 CURLY = {"‘": "'", "’": "'", "‚": "'", "‛": "'",
          "“": '"', "”": '"', "„": '"', "‟": '"'}
@@ -404,8 +428,8 @@ def prompt_text(request):
 
 
 def judge_env(cwd):
-    env = {k: v for k, v in os.environ.items()
-           if k not in SCRUB_ENV and not k.startswith(SCRUB_PREFIXES)}
+    """The real call's environment, built from the allow-list JUDGE_ENV, with PWD the call's directory."""
+    env = {k: v for k, v in os.environ.items() if k in JUDGE_ENV or k.startswith(JUDGE_ENV_PREFIXES)}
     env["PWD"] = cwd
     return env
 

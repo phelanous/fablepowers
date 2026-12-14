@@ -48,6 +48,11 @@ are recorded at the first start and must be unchanged on a resume and before
 every run. A run starts only while spent + the worst case (run cap + 3 judge
 calls at the judge's cap) fits under --cap minus --reserve; an attempt whose
 metrics cannot be read, or whose cost_usd is null, is charged the worst case.
+After a run whose metrics have judge_cannot_answer true (every judge call
+rejected for a judge-level reason) the driver starts no further run: it says
+so, names the run, and the same command resumes once the cause is fixed (that
+attempt is the slot's invalid one). A dry run whose latest attempt (the last in
+run order) has it true says so before its list.
 --candidate-seat and --seat-model are not taken by these kinds; the
 implementer kind takes none of --candidate-dir, --session-model, --run-cap.
 
@@ -920,6 +925,36 @@ def run_cell(repo, runner, results, arms, version, pass_names, fixture, arm, slo
     valid, cost = read_attempt(out, budget.charge)
     print("  runner exit status %d; %s, cost %s" % (rc, "valid" if valid else "invalid", money(cost)),
           flush=True)
+    return out
+
+
+def judge_cannot_answer(d):
+    """True when the attempt's metrics say its judge could not answer (judge_cannot_answer true)."""
+    try:
+        with open(os.path.join(d, "metrics.json"), encoding="utf-8") as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(m, dict) and m.get("judge_cannot_answer") is True
+
+
+def latest_attempt(results, runs, fixtures):
+    """The directory of the attempt the driver started last: the last existing one in run order."""
+    last = None
+    for fixture, arm, slot in run_order(runs, fixtures):
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            d = attempt_dir(results, fixture, arm, slot, attempt)
+            if os.path.isdir(d):
+                last = d
+    return last
+
+
+def say_judge_stop(d, dry_run=False):
+    print("%s: the judge could not answer in the run %s (every call rejected for a judge-level reason)"
+          % ("judge" if dry_run else "stopped", d))
+    print("  the judge's rejections are in that run's judge_errors (%s)" % os.path.join(d, "metrics.json"))
+    print("  once the cause is fixed, the same command resumes the experiment%s"
+          % (" (a resume started now would run the judge as it is)" if dry_run else ""))
 
 
 # --- settings -----------------------------------------------------------------------------
@@ -1150,6 +1185,10 @@ def drive(args):
         stored_seat(results, exp)  # read-only, so a dry run refuses a stored copy the resume would
 
     if args.dry_run:
+        if kind != IMPLEMENTER:
+            last = latest_attempt(results, runs, budget.fixtures)
+            if last is not None and judge_cannot_answer(last):
+                say_judge_stop(last, dry_run=True)
         owed = owed_runs(results, runs, budget.fixtures)
         listed = owed if args.max_runs is None else owed[:args.max_runs]
         for fixture, arm, slot, attempt in listed:
@@ -1227,9 +1266,15 @@ def drive(args):
             refuse_on(pin_problems(repo, arms, exp, seat_want), "the arms do not match the experiment")
             if kind != IMPLEMENTER:
                 check_judge_pins(repo, exp, kind)
-            run_cell(repo, runner, results, arms, version, args.pass_env, fixture, arm, slot, attempt,
-                     settings["run_cap_usd"], settings["session_model"], budget)
+            out = run_cell(repo, runner, results, arms, version, args.pass_env, fixture, arm, slot, attempt,
+                           settings["run_cap_usd"], settings["session_model"], budget)
             started += 1
+            # A judge that cannot answer would reject every later run alike: stop here, the
+            # attempt counting as this slot's invalid one, so a resume gives it its next attempt.
+            if kind != IMPLEMENTER and judge_cannot_answer(out):
+                say_judge_stop(out)
+                stopped = True
+                break
         if stopped:
             break
 

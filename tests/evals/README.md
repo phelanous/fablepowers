@@ -423,7 +423,9 @@ item (`items`: answer, quote and, for
 `plan-review`, the severity the report gave), `other_count`,
 `session_cost_usd`, `judge_cost_usd`, `cost_usd` (their sum; null when the
 session recorded no cost), `judge_calls`, `judge_errors` (one line per
-rejected judge answer), the judge pins with the model the judge named,
+rejected judge answer), `judge_cannot_answer` (true when this scoring's
+judging failed and every rejection was judge-level; false otherwise, also
+when no judge call was made), the judge pins with the model the judge named,
 `orchestrator_models`, for `plan-review` `reviewer_models`, for `planner`
 `plan_waves_pass`, `task_count` and `word_count`, and turns and output
 tokens. A fault in one of those last measures, which gate nothing (a
@@ -467,13 +469,23 @@ judging is one `claude -p` call on `claude-sonnet-5-5` with a spending limit
 of $0.25, in a fresh empty directory removed afterwards, with no tools, no
 plugins, no MCP servers and no slash commands, user and project instruction
 files not loaded, and the rubric and request on standard input; the
-argument list is `abjudge.JUDGE_ARGV`, recorded as `judge.argv`. Two of its
+argument list is `abjudge.JUDGE_ARGV`, recorded as `judge.argv`. Its
+environment is built from an allow-list (`abjudge.JUDGE_ENV`: `PATH`,
+`HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, the `LC_*` names, `TERM`,
+`TMPDIR`, `TZ` and `CLAUDE_CONFIG_DIR`, the same names the driver hands a
+run, plus `PWD` set to the fresh directory); nothing else of the caller's reaches it
+(no `CLAUDE_CODE_*`, `AB_*` or `EVAL_*` name, not `CLAUDE_BIN`), so the
+judge starts alike from `validate`, from inside a Claude Code session and
+from the driver. Two of its
 arguments keep plugins out of the start-up record: `--setting-sources ""`
 loads no user, project or local settings, which is where the installed
-plugins come from, and `--settings` disables by name the built-in plugins
-of Claude Code 2.1.341 (`abjudge.BUILTIN_PLUGINS`), which no setting source
-holds. A CLI with another built-in plugin lists it at start-up, so every
-answer is rejected until that list is updated. Every answer
+plugins come from, and `--settings` disables by name every built-in plugin
+the Claude Code 2.1.341 binary carries (`abjudge.BUILTIN_PLUGINS`, 21
+names), which no setting source holds. Which of them are active depends on
+the environment and on the account, not only on the CLI version. A built-in
+plugin that list does not name, a plugin synced from the account, or another
+CLI version can still be listed at start-up: every answer is then rejected,
+`validate` stops at once, and the driver stops at that run (below). Every answer
 is checked mechanically: it parses with every field; each item is answered
 exactly once and no other id appears; its model id starts with
 `claude-sonnet-5-5`; its start-up record lists no tool, plugin or MCP
@@ -481,7 +493,18 @@ server; every yes has a quote found in the document once both are
 normalised (whitespace runs to one space; `*`, `_` and backticks removed;
 curly quotes made straight). A rejected answer is asked again, at most three
 calls in all; after the third the run is invalid and is retried like any
-invalid run. A call whose cost cannot be read is charged $0.25.
+invalid run (a second attempt for its slot), except when every rejection was
+judge-level (`abjudge.REJECTIONS`: the call, the start-up record, the model,
+the cost or the answer as a whole, never the document): the judge could not
+answer, which would fail every later run alike, so the run's metrics say
+`judge_cannot_answer: true` and the driver starts no further run. It prints
+that the judge could not answer, the run's directory, that the rejections are
+in that run's `judge_errors`, and that the same command resumes the
+experiment once the cause is fixed, then its usual closing lines (exit
+status 0). The stopped attempt is that slot's invalid one, so a resume gives
+the slot its second attempt; a `--dry-run` whose latest attempt (the last in
+run order) has the flag says so before its list. A call whose cost cannot be
+read is charged $0.25.
 
 The judge is pinned like the candidate: the first start records
 `abjudge.pins` in `experiment.json` (`judge`: the model, the argument list,

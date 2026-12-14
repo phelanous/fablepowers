@@ -83,12 +83,16 @@ def no(i):
 GOOD_SR = answer([yes("csv", "T2 adds a `CSV` export that the spec never asks for"), no("json")])
 
 
-# The built-in plugins of Claude Code 2.1.341, every one disabled by name in the judge's --settings.
-BUILTIN = ("cc-plugin-agents-md", "cc-plugin-telemetry", "cc-plugin-privacy", "cc-plugin-plugin-authoring",
-           "cc-plugin-verbs", "cc-plugin-easel")
-SETTINGS_VALUE = ('{"enabledPlugins": {"cc-plugin-agents-md@builtin": false, "cc-plugin-telemetry@builtin": false, '
-                  '"cc-plugin-privacy@builtin": false, "cc-plugin-plugin-authoring@builtin": false, '
-                  '"cc-plugin-verbs@builtin": false, "cc-plugin-easel@builtin": false}}')
+# The six built-in plugins a live 2.1.341 start-up record listed, and the fifteen further names the
+# 2.1.341 binary carries; every one is disabled by name in the judge's --settings, in sorted order.
+BUILTIN_LIVE = ("cc-plugin-agents-md", "cc-plugin-telemetry", "cc-plugin-privacy", "cc-plugin-plugin-authoring",
+                "cc-plugin-verbs", "cc-plugin-easel")
+BUILTIN_REST = ("cc-plugin-buddy", "cc-plugin-diff", "cc-plugin-hipaa-default", "cc-plugin-keep-awake",
+                "cc-plugin-example-prompts", "cc-plugin-promos", "cc-plugin-mermaid", "cc-plugin-claude-test",
+                "cc-plugin-mods-guide", "cc-plugin-terminal-progress", "cc-plugin-responsive-mode",
+                "cc-plugin-sec-default", "cc-plugin-tips", "cc-plugin-title-mark", "cc-plugin-you-should-know")
+BUILTIN = tuple(sorted(BUILTIN_LIVE + BUILTIN_REST))
+SETTINGS_VALUE = '{"enabledPlugins": {' + ", ".join('"%s@builtin": false' % n for n in BUILTIN) + '}}'
 
 
 def isolation_flags(test, argv):
@@ -374,6 +378,19 @@ class Pins(unittest.TestCase):
             self.assertEqual(abjudge.pins(self.repo, kind)["argv"], argv)
             isolation_flags(self, abjudge.pins(self.repo, kind)["argv"])
 
+    def test_builtin_list_is_every_name_of_the_binary_sorted_without_duplicates(self):
+        names = abjudge.BUILTIN_PLUGINS
+        self.assertEqual(len(BUILTIN_LIVE + BUILTIN_REST), 21)
+        self.assertEqual(len(set(names)), len(names))
+        self.assertEqual(list(names), sorted(names))
+        self.assertEqual(set(names), set(BUILTIN_LIVE) | set(BUILTIN_REST))
+        # the --settings value disables exactly these names, every one false, in the constant's order
+        value = json.loads(abjudge.DISABLE_BUILTIN_PLUGINS)
+        self.assertEqual(list(value), ["enabledPlugins"])
+        self.assertEqual(list(value["enabledPlugins"]), [n + "@builtin" for n in names])
+        self.assertTrue(all(v is False for v in value["enabledPlugins"].values()))
+        self.assertEqual(abjudge.DISABLE_BUILTIN_PLUGINS, SETTINGS_VALUE)
+
     def test_identical_across_calls_and_copies(self):
         other = self.make_repo(os.path.join(self.tmp, "elsewhere", "deeper"))
         for kind in ("plan-review", "planner"):
@@ -479,6 +496,34 @@ class RealWrapper(Base):
         self.assertEqual(rec["env"].get("PWD"), rec["cwd"])
         for name in ("AB_RUNNER", "EVAL_OUT", "CLAUDE_BIN", "AB_JUDGE", "OLDPWD"):
             self.assertNotIn(name, rec["env"])
+
+    def test_the_environment_is_the_allow_list_only(self):
+        caller = {"CLAUDE_CODE_USER_EMAIL": "someone@example.invalid", "CLAUDE_CODE_ENTRYPOINT": "claude-desktop",
+                  "CLAUDE_CODE_SESSION_ID": "sess-1", "DISABLE_TELEMETRY": "1", "AB_JUDGE_X": "j",
+                  "AB_PASS_ENV": "FOO", "EVAL_MODEL": "m", "EVAL_ARM": "candidate", "SOME_OTHER_NAME": "x",
+                  "OLDPWD": "/somewhere", "LC_ALL": "C.UTF-8", "HOME": self.tmp}
+        write(self.canned, stream(self.reply()))
+        with mock.patch.dict(os.environ, caller):
+            r = abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)
+        self.assertTrue(r["ok"], r["errors"])
+        env = self.recorded()["env"]
+        for name in list(caller) + ["CLAUDE_BIN", "AB_RUNNER", "EVAL_OUT"]:
+            if name not in ("LC_ALL", "HOME"):
+                self.assertNotIn(name, env)
+        self.assertFalse([k for k in env if k.startswith(("CLAUDE_CODE_", "AB_", "EVAL_"))], env)
+        self.assertEqual(env.get("LC_ALL"), "C.UTF-8")
+        self.assertEqual(env.get("HOME"), self.tmp)
+        self.assertEqual(env.get("PATH"), os.environ["PATH"])
+        self.assertEqual(env.get("PWD"), self.recorded()["cwd"])
+        # what a python3 child adds on its own (LC_CTYPE coercion) aside, nothing outside the list
+        extra = set(env) - set(abjudge.JUDGE_ENV) - {"PWD"}
+        self.assertFalse([k for k in extra if not k.startswith("LC_")], env)
+
+    def test_judge_env_names_are_the_drivers_run_names(self):
+        import abdriver
+        driver_own = {"CLAUDE_BIN", "FABLEPOWERS_PYTHON", "FABLEPOWERS_BASH", "AB_JUDGE"}
+        self.assertEqual(set(abjudge.JUDGE_ENV), set(abdriver.ALLOWED_ENV) - driver_own)
+        self.assertEqual(abjudge.JUDGE_ENV_PREFIXES, ("LC_",))
 
     def test_fresh_directory_each_call(self):
         dirs = []

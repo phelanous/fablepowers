@@ -373,6 +373,45 @@ class ReviewValidity(unittest.TestCase):
         self.assertAlmostEqual(m["judge_cost_usd"], 0.03)
 
 
+class JudgeCannotAnswer(unittest.TestCase):
+    """metrics.json's judge_cannot_answer: true only for a failed judging whose every rejection is judge-level."""
+
+    def test_three_answers_listing_a_plugin_cannot_answer(self):
+        r = Run(self, "plan-review").valid()
+        plugin = dict(GOOD_SR, startup={"tools": [], "plugins": [{"name": "cc-plugin-tips"}], "mcp_servers": []})
+        r.answers(plugin, plugin, plugin)
+        m = r.score()
+        self.assertFalse(m["valid"])
+        self.assertIn("mechanical checks", m["invalid_reason"])
+        self.assertEqual((r.judge_calls(), m["judge_calls"]), (3, 3))
+        self.assertTrue(all("startup lists plugins" in e for e in m["judge_errors"]), m["judge_errors"])
+        self.assertIs(m["judge_cannot_answer"], True)
+
+    def test_a_judging_that_failed_on_a_quote_can_answer(self):
+        r = Run(self, "plan-review").valid()
+        bad_quote = answer([yes("env-width", "a sentence the report never wrote"), no("wrap")])
+        r.answers(bad_quote, bad_quote, bad_quote)
+        m = r.score()
+        self.assertFalse(m["valid"])
+        self.assertEqual(m["judge_calls"], 3)
+        self.assertTrue(all("quote not found" in e for e in m["judge_errors"]), m["judge_errors"])
+        self.assertIs(m["judge_cannot_answer"], False)
+
+    def test_an_ok_judging_can_answer(self):
+        r = Run(self, "planner").valid()
+        m = r.score()
+        self.assertTrue(m["valid"], m)
+        self.assertIs(m["judge_cannot_answer"], False)
+
+    def test_a_run_invalid_before_the_judge_is_false(self):
+        r = Run(self, "plan-review").valid()
+        r.result["subtype"] = "error_max_budget_usd"
+        m = r.score()
+        self.assertFalse(m["valid"])
+        self.assertEqual((r.judge_calls(), m["judge_calls"]), (0, 0))
+        self.assertIs(m["judge_cannot_answer"], False)
+
+
 class PlannerValidity(unittest.TestCase):
     def test_valid_run(self):
         r = Run(self, "planner").valid()

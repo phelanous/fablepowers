@@ -45,10 +45,12 @@ repo-path.txt as it was; without them it is an error, as for any failed save.
 
 A run is valid only when its transcript shows at least one orchestrator model
 id (and, for plan-review, the reviewer's), since the comparison tool cannot
-count it otherwise. A fault in a measure that gates nothing (plan_waves_pass,
-task_count, word_count, turns, output_tokens) goes to measure_errors and leaves
-that measure null; errors holds the faults that touch validity or the judged
-items.
+count it otherwise. judge_cannot_answer is true when this scoring's judging
+failed and every rejection was judge-level (abjudge's cannot_answer), false
+otherwise, also when no judge call was made; the driver stops on it. A fault
+in a measure that gates nothing (plan_waves_pass, task_count, word_count,
+turns, output_tokens) goes to measure_errors and leaves that measure null;
+errors holds the faults that touch validity or the judged items.
 """
 import argparse
 import json
@@ -418,6 +420,9 @@ def measure(out, fixture_dir, labels, kind):
     prior_errors = [e for e in stored.get("judge_errors") or [] if isinstance(e, str)] \
         if isinstance(stored.get("judge_errors"), list) else []
     judge_cost, judge_calls, m["judge_errors"], m["judge"] = prior_cost, prior_calls, prior_errors, pins
+    # True only when this scoring's judging failed with every rejection judge-level: the driver
+    # then starts no further run.
+    m["judge_cannot_answer"] = False
 
     if reason is None:
         if isinstance(stored.get("items"), dict) and pins is not None and same_pins(stored.get("judge"), pins):
@@ -438,6 +443,7 @@ def measure(out, fixture_dir, labels, kind):
                     m.update(items=r["answers"], other_count=r["other_count"])
                 else:
                     reason = "the judge's answer failed its mechanical checks in %d call(s)" % r["calls"]
+                    m["judge_cannot_answer"] = r.get("cannot_answer") is True
     m.update(valid=reason is None, invalid_reason=reason)
 
     session = number(result_of(out).get("total_cost_usd"))

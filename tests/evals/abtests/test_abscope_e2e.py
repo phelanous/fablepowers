@@ -198,7 +198,7 @@ with open(os.environ["STUB_LOG"], "a") as f:
 # The stand-in judge: answers with the expected answers of the reference document it is shown.
 JUDGE_PY = r'''
 import glob, json, os, sys
-ROOT, LOG, MODEL, COST = %(root)r, %(log)r, %(model)r, %(cost)r
+ROOT, LOG, MODEL, COST, FAULT = %(root)r, %(log)r, %(model)r, %(cost)r, %(fault)r
 req = json.load(sys.stdin)
 doc = req["document"]
 ids = sorted(it["id"] for it in req["items"])
@@ -218,9 +218,20 @@ for i in ids:
     yes = bool(expected and expected[i])
     answers.append({"id": i, "answer": yes, "quote": quote if yes else None,
                     "severity": ("should-fix" if yes and req["kind"] == "plan-review" else None)})
+# FAULT: None answers well; "plugin" lists a plugin at start-up on every call (a judge that cannot
+# answer); "quote-first-run" answers its first three calls (one run's whole judging) with a quote
+# the document does not hold.
+plugins = []
 with open(LOG, "a") as f:
     f.write(json.dumps({"cost": COST, "ref": which, "kind": req["kind"], "keys": sorted(req)}) + "\n")
-json.dump({"model": MODEL, "cost_usd": COST, "startup": {"tools": [], "plugins": [], "mcp_servers": []},
+with open(LOG) as f:
+    calls = len(f.read().splitlines())
+if FAULT == "plugin":
+    plugins = [{"name": "cc-plugin-tips", "path": "builtin"}]
+elif FAULT == "quote-first-run" and calls <= 3:
+    answers[0] = {"id": answers[0]["id"], "answer": True, "quote": "words the document never holds",
+                  "severity": "should-fix" if req["kind"] == "plan-review" else None}
+json.dump({"model": MODEL, "cost_usd": COST, "startup": {"tools": [], "plugins": plugins, "mcp_servers": []},
            "answers": answers, "other_count": 0}, sys.stdout)
 '''
 
@@ -278,9 +289,13 @@ class Stubs:
         write(self.runner, "#!/usr/bin/env bash\nset -euo pipefail\nexec %s -B -I %s \"$@\"\n"
               % (shlex.quote(sys.executable), shlex.quote(self.runner_py)), 0o755)
         self.judge = os.path.join(self.tmp, "bin", "judge")
-        write(self.judge, "#!%s -B\n" % sys.executable + JUDGE_PY % {
-            "root": ROOT, "log": self.judge_log, "model": JUDGE_DATED, "cost": JUDGE_COST}, 0o755)
+        self.set_judge(None)
         self.repo = None
+
+    def set_judge(self, fault):
+        """(Re)write the stand-in judge at the same path, with a FAULT of JUDGE_PY's (None: a working one)."""
+        write(self.judge, "#!%s -B\n" % sys.executable + JUDGE_PY % {
+            "root": ROOT, "log": self.judge_log, "model": JUDGE_DATED, "cost": JUDGE_COST, "fault": fault}, 0o755)
 
     def env(self, **extra):
         env = dict(os.environ, **GIT_ENV)
@@ -460,6 +475,84 @@ class LostTranscript(unittest.TestCase):
         second = json.loads(read(os.path.join(results, "sp-knob", "candidate", "s1-a2", "metrics.json")))
         self.assertTrue(second["valid"], second)
         self.assertEqual(len(s.judgings()), 24)  # no judge call for the lost run
+        rc, out, err = s.compare(results)
+        self.assertEqual(verdict(out), "VERDICT: KEEP", out + err)
+        self.assertEqual(rc, 0, out + err)
+
+
+class JudgeCannotAnswer(unittest.TestCase):
+    """A judge that cannot answer stops the driver at the first run; a judging that fails on a quote does not."""
+
+    def test_a_judge_listing_a_plugin_stops_at_the_first_run_and_the_same_command_resumes(self):
+        s = Stubs(self)
+        results = s.results("results")
+        s.set_judge("plugin")
+        rc, out, err = s.experiment("plan-review", results)
+        self.assertEqual(rc, 0, out + err)
+        # exactly one run: one session and its three judge calls
+        runs = s.runs()
+        self.assertEqual(len(runs), 1, out)
+        first = (runs[0]["fixture"], runs[0]["arm"], runs[0]["slot"], runs[0]["attempt"])
+        self.assertEqual(first, ("sr-knob", "candidate", 1, 1))
+        self.assertEqual(len(s.judgings()), 3)
+        d = abdriver.attempt_dir(results, "sr-knob", "candidate", 1, 1)
+        m = json.loads(read(os.path.join(d, "metrics.json")))
+        self.assertFalse(m["valid"])
+        self.assertIs(m["judge_cannot_answer"], True)
+        self.assertEqual(m["judge_calls"], 3)
+        self.assertTrue(all("startup lists plugins" in e for e in m["judge_errors"]), m["judge_errors"])
+        spent = Fraction(repr(runs[0]["session_cost"])) + 3 * Fraction(repr(JUDGE_COST))
+        self.assertEqual(abdriver.spent(results, abdriver.Budget(CONTRACT_FIXTURES["plan-review"], Fraction(3))),
+                         spent)
+        # the stop message, then the usual closing lines; the arms are kept for the resume
+        self.assertIn("stopped: the judge could not answer in the run %s" % d, out)
+        self.assertIn("judge_errors", out)
+        self.assertIn("once the cause is fixed, the same command resumes the experiment", out)
+        stop = out.index("stopped: the judge could not answer")
+        self.assertLess(stop, out.index("spent: %s" % abdriver.money(spent)))
+        self.assertIn("compare: ", out[stop:])
+        self.assertNotIn("clean up:", out)
+        # a dry run says so before its list
+        rc, out, err = s.run_ab(results, "--dry-run")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("judge: the judge could not answer in the run %s" % d, out)
+        self.assertLess(out.index("judge: the judge could not answer"), out.index("sr-knob candidate s1-a2"))
+        self.assertEqual(len(s.runs()), 1)
+        # a working judge: the same command resumes, the stopped slot gets its second attempt
+        s.set_judge(None)
+        rc, out, err = s.run_ab(results)
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("the judge could not answer", out)
+        runs = s.runs()
+        self.assertEqual(len(runs), 25, out)
+        self.assertEqual(sorted(r["attempt"] for r in runs if (r["fixture"], r["arm"], r["slot"]) == first[:3]),
+                         [1, 2])
+        second = json.loads(read(os.path.join(abdriver.attempt_dir(results, "sr-knob", "candidate", 1, 2),
+                                              "metrics.json")))
+        self.assertTrue(second["valid"], second)
+        self.assertIs(second["judge_cannot_answer"], False)
+        # and its dry run no longer warns
+        rc, out, err = s.run_ab(results, "--dry-run")
+        self.assertNotIn("the judge could not answer", out)
+        rc, out, err = s.compare(results)
+        self.assertEqual(verdict(out), "VERDICT: KEEP", out + err)
+        self.assertEqual(rc, 0, out + err)
+
+    def test_a_judging_failed_on_a_quote_in_one_run_does_not_stop(self):
+        s = Stubs(self)
+        results = s.results("results")
+        s.set_judge("quote-first-run")
+        rc, out, err = s.experiment("plan-review", results)
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("the judge could not answer", out)
+        runs = s.runs()
+        self.assertEqual(len(runs), 25, out)  # 24 slots and the one retry
+        m = json.loads(read(os.path.join(abdriver.attempt_dir(results, "sr-knob", "candidate", 1, 1),
+                                         "metrics.json")))
+        self.assertFalse(m["valid"])
+        self.assertEqual(m["judge_calls"], 3)
+        self.assertTrue(all("quote not found" in e for e in m["judge_errors"]), m["judge_errors"])
+        self.assertIs(m["judge_cannot_answer"], False)
         rc, out, err = s.compare(results)
         self.assertEqual(verdict(out), "VERDICT: KEEP", out + err)
         self.assertEqual(rc, 0, out + err)

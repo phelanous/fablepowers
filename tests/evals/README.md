@@ -128,6 +128,20 @@ prompts name no review step. Limit: `eval11-rebase` checks the carried line and 
 `asks-user` (eval 12-ladder) and `final-no-unreviewed-claim` (eval 12, eval 12-clean2) are wording heuristics with known gaps, in both directions.
 Settle a failing or surprising result on either by reading the run's final message (`result.json`), not by the assertion alone.
 
+Ledger forms (0.9.0): a case named `...-new-ledger` carries `check baseline`
+and `mode fast` lines before the first task and `tree <tree12> <n>s` as each
+check line's last field; a case named `...-legacy-ledger` is a resume that
+writes `mode fast | … | legacy ledger | —` over seeded old-form check lines.
+Every eval with a ledger has a passing case in each form it can meet (the
+legacy form only for resume fixtures). Test 15 pins the ledger helpers in
+`lib/evalcheck.py` that later checkers use: `parse_check_line`,
+`check_lines`, `covers`, `covering_checks`, `covering_pass`,
+`written_check_lines`, `parse_mode_line`, `mode_lines`, and the exact
+full-suite matcher `runs_full_suite_text` / `full_suite_calls` /
+`ran_full_suite` (a whole command, a `bash -c` argument, a script the agent
+wrote and ran, or `suite-check run` inline or by a command file whose content
+is the command; a run of one test file under the same runner does not count).
+
 `checker-fixtures/build.py` generates the
 cases; after changing it, run `python3 -I tests/evals/checker-fixtures/build.py`
 to rewrite them (the test fails while they differ). No login needed.

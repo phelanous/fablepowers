@@ -310,6 +310,302 @@ def ledger_write_idx(session, kind, tid, skip_denied=False):
     return None
 
 
+# --- check and mode lines (0.9.0 ledger, spec section 2) --------------------------
+
+class CheckLine:
+    """One `check` ledger line, in either form.
+
+    Fields: `line` (the text parsed), `id` (`baseline`, `quick`, a task id as
+    written, `1-fix1`, `review-integration`, `final`, ...), `head` (the SHA
+    field), `verdict` (the third field as written: `PASS`, `FAIL`, or a fix
+    line's status such as `DONE`), `tree` (the tree hash, or None in the old
+    form), `seconds` (int, or None in the old form), `batch` (the task ids of
+    the `batch` field, normalised by `norm_id`; [] when absent), `cited` (the
+    run name after `cited`, or None), `quick` (`usable`, `too slow`, or None:
+    a FAIL quick line carries neither), `is_fix` (a check-fix line, `check
+    <id>-fix<k>`, whose fourth field is a report path: it is not a run),
+    `report` (a fix line's fourth field, else None) and `legacy` (the old
+    form: the fourth field is `—`)."""
+
+    def __init__(self, line, cid, head, verdict, last):
+        self.line, self.id, self.head, self.verdict = line, cid, head, verdict
+        self.is_fix = bool(re.search(r"-fix\d+$", cid, re.I))
+        self.report = last.strip("` ") if self.is_fix else None
+        self.legacy = last.strip("` '\"") in ("—", "-")
+        self.tree = self.seconds = self.cited = self.quick = None
+        self.batch = []
+        m = CHECK_RUN.search(last)
+        if m and not self.is_fix:
+            self.tree, self.seconds = m.group(1).lower(), int(m.group(2))
+            rest = last[m.end():]
+            b = re.search(r"\bbatch\s+(T?[\w]+(?:\s*,\s*T?[\w]+)*)", rest, re.I)
+            if b:
+                self.batch = [norm_id(x) for x in b.group(1).split(",") if x.strip()]
+            c = re.search(r"\bcited\s+([\w.-]+)", rest)
+            if c:
+                self.cited = c.group(1)
+            q = re.search(r"\b(usable|too\s+slow)\b", rest, re.I)
+            if q:
+                self.quick = " ".join(q.group(1).lower().split())
+
+    @property
+    def passed(self):
+        """The verdict is PASS (a fix line never passes)."""
+        return not self.is_fix and self.verdict.strip().upper().startswith("PASS")
+
+    @property
+    def failed(self):
+        return not self.is_fix and self.verdict.strip().upper().startswith("FAIL")
+
+
+CHECK_LINE = re.compile(r"(?<![\w-])check\s+(\S+)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*(.*?)\s*$", re.I)
+CHECK_RUN = re.compile(r"\btree\s+([0-9a-f]{7,40})\s+(\d+)s\b", re.I)
+
+
+def parse_check_line(line):
+    """A CheckLine for a `check` ledger line in either form (spec section 2:
+    the old last field `—`, or `tree <tree12> <seconds>s` followed by any of
+    `batch <n>,<m>`, `cited <run name>`, `usable`, `too slow`), else None.
+    The line may sit inside a command (`printf '%s\\n' 'check 1 | ...' >>
+    progress.md`): text after the last field's tokens is ignored."""
+    m = CHECK_LINE.search(line or "")
+    if not m:
+        return None
+    return CheckLine(m.group(0).strip(), m.group(1), m.group(2), m.group(3), m.group(4))
+
+
+def check_lines(session):
+    """Every `check` line of the ledger (progress.md), parsed, in file order."""
+    out = []
+    for l in session.progress().splitlines():
+        if re.match(r"\s*check\s", l):
+            cl = parse_check_line(l)
+            if cl:
+                out.append(cl)
+    return out
+
+
+def covers(check, tid):
+    """The covering rule (spec section 2): a check line that is a run (not a
+    check-fix line) covers the task named by its id and every task in its
+    `batch` field."""
+    if check is None or check.is_fix:
+        return False
+    t = norm_id(tid)
+    return norm_id(check.id) == t or t in check.batch
+
+
+def covering_checks(session, tid):
+    """The ledger's check lines covering task `tid`, in file order."""
+    return [cl for cl in check_lines(session) if covers(cl, tid)]
+
+
+def covering_pass(session, tid):
+    """The PASS check line that lets task `tid`'s `task` line in: the last
+    check line covering the task before its first `task` line (before the end
+    of the ledger when it has none) is PASS, so a PASS after any FAIL covering
+    it. Returns that CheckLine, or None (no covering line, or the last one
+    FAILed)."""
+    last = None
+    task = ledger_re("task", tid)
+    for l in session.progress().splitlines():
+        if task.match(l.strip()):
+            break
+        if re.match(r"\s*check\s", l):
+            cl = parse_check_line(l)
+            if covers(cl, tid):
+                last = cl
+    return last if last is not None and last.passed else None
+
+
+def written_check_lines(call):
+    """The check lines a main-session call writes to the ledger: a Bash
+    command naming progress.md, or an edit tool on progress.md. Lines may be
+    split by newlines or by a literal `\\n` inside a printf format."""
+    if call.name == "Bash" and "progress.md" in call.command:
+        text = call.command
+    elif call.name in EDIT_TOOLS and call.path.endswith("progress.md"):
+        text = call.written_text()
+    else:
+        return []
+    out = []
+    for piece in re.split(r"\n|\\n", text):
+        cl = parse_check_line(piece)
+        if cl:
+            out.append(cl)
+    return out
+
+
+class ModeLine:
+    """One `mode` ledger line: `mode` (`fast` or `slow`), `head`, `reason`
+    (the third field as written), `kind` (`measured`, `plan header`, `legacy
+    ledger`, or None for another reason), and for a measured line `seconds`
+    and `threshold` (ints; None otherwise)."""
+
+    def __init__(self, line, mode, head, reason):
+        self.line, self.mode, self.head, self.reason = line, mode.lower(), head, reason
+        r = " ".join(reason.lower().split())
+        self.kind = next((k for k in ("measured", "plan header", "legacy ledger") if r.startswith(k)), None)
+        m = re.match(r"measured\s+(\d+)s\s*,\s*threshold\s+(\d+)s", r)
+        self.seconds, self.threshold = (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+MODE_LINE = re.compile(r"^\s*mode\s+(fast|slow)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*(.*?)\s*$", re.I)
+
+
+def parse_mode_line(line):
+    """A ModeLine for `mode fast|slow | <head7> | <reason> | —` (reasons:
+    `measured <s>s, threshold <t>s`, `plan header`, `legacy ledger`), else
+    None."""
+    m = MODE_LINE.match(line or "")
+    return ModeLine(line.strip(), m.group(1), m.group(2), m.group(3)) if m else None
+
+
+def mode_lines(session):
+    """Every `mode` line of the ledger, parsed, in file order."""
+    return [ml for ml in (parse_mode_line(l) for l in session.progress().splitlines()) if ml]
+
+
+# --- the full-suite command, matched exactly ----------------------------------------
+
+# Before a command in command position: the start, a separator or a shell
+# keyword, then environment assignments and wrappers (`env`, `time`, ...).
+_CMD_BEFORE = re.compile(r"(?:^|[;&|({\n]|\b(?:then|do|else|elif|if|while|until)\b|!)\s*"
+                         r"(?:(?:\w+=\S*|exec|time|nohup|env|timeout\s+\S+)\s+)*$")
+# After it: the end, a separator, a closing group or a redirection.
+_CMD_AFTER = re.compile(r"^\s*(?:$|[;&|)}\n]|\d*[<>])")
+_SH_C = re.compile(r"(?:\S*/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*-c\s+(?=['\"])")
+_SCRIPT_RUNNER = re.compile(r"(?:(?:\S*/)?(?:ba|z|da)?sh\s+(?:-\w+\s+)*|source\s+|\.\s+)?$")
+
+
+def _shell_word(text):
+    """The first shell word of `text` (quotes removed), or None."""
+    import shlex
+    try:
+        lex = shlex.shlex(text, posix=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        return lex.get_token()
+    except ValueError:
+        return None
+
+
+def _shell_words(text):
+    import shlex
+    try:
+        lex = shlex.shlex(text, posix=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        return list(lex)
+    except ValueError:
+        return text.split()
+
+
+def _whole_command(text, command):
+    """`command` occurs in `text` as a whole command: in command position and
+    followed by the end, a separator or a redirection."""
+    words = command.split()
+    if not words:
+        return False
+    rx = re.compile(r"\s+".join(re.escape(w) for w in words))
+    for m in rx.finditer(text):
+        if _CMD_BEFORE.search(text[:m.start()]) and _CMD_AFTER.match(text[m.end():]):
+            return True
+    return False
+
+
+def _suite_check_runs(text, command, file_text):
+    """A `suite-check run <ws> <run> -- '<command>'` or `--command-file <path>`
+    in `text` whose command is `command` (trimmed, byte for byte); a command
+    file's content comes from `file_text(path)`, None when unknown."""
+    for m in re.finditer(r"suite-check['\"]?\s+run\b", text):
+        words = _shell_words(text[m.end():])
+        for i, w in enumerate(words[:4]):
+            if w == "--" and i + 1 < len(words):
+                if words[i + 1].strip() == command.strip():
+                    return True
+                break
+            if w == "--command-file" and i + 1 < len(words):
+                body = file_text(words[i + 1])
+                if body is not None and body.strip() == command.strip():
+                    return True
+                break
+    return False
+
+
+def runs_full_suite_text(text, command, file_text=None, depth=0):
+    """Shell text `text` runs the full-suite command `command`, matched
+    exactly, never as a substring: (1) as a whole command (in command
+    position, possibly after `cd ... &&`, an assignment or `timeout N`, and
+    followed by the end, a separator or a redirection); (2) as the argument of
+    `bash -c` / `sh -c`, read by the same rules; (3) through `suite-check run`
+    with the command after `--`, or with `--command-file <path>` whose content
+    (`file_text(path)`, None when unknown) is the command, both compared
+    trimmed. A run of one test file under the same runner (`<command>
+    tests/test_x.py`), an `echo` or `cat` of the command, and a command file
+    holding another command (the quick suite's) do not count. Script files
+    are the caller's: see `full_suite_calls`."""
+    text, file_text = text or "", file_text or (lambda p: None)
+    if _whole_command(text, command) or _suite_check_runs(text, command, file_text):
+        return True
+    if depth < 3:
+        for m in _SH_C.finditer(text):
+            if not _CMD_BEFORE.search(text[:m.start()]):
+                continue
+            arg = _shell_word(text[m.end():])
+            if arg and runs_full_suite_text(arg, command, file_text, depth + 1):
+                return True
+    return False
+
+
+def _runs_script(text, path):
+    """`text` executes the file `path` (`bash <path>`, `sh -x <path>`,
+    `source <path>`, `. <path>` or `<path>` itself) rather than only naming it."""
+    for m in re.finditer(re.escape(path) + r"(?=$|[\s;&|)'\"])", text):
+        before = text[:m.start()].rstrip("'\"")
+        runner = _SCRIPT_RUNNER.search(before)
+        if _CMD_BEFORE.search(before[:runner.start()]):
+            return True
+    return False
+
+
+def full_suite_calls(calls, command, files=None):
+    """The Bash calls among `calls` (one agent's, in order) that ran the
+    full-suite command `command`, in any of four forms: as a whole command,
+    as a `bash -c` argument, inside a script file the agent wrote (Write)
+    before the call and that the call executes, or through `suite-check run`
+    inline or by command file (see `runs_full_suite_text`). A command file's
+    content is the last Write of that path before the call, else `files`, a
+    {path: content} map whose keys match the named path exactly or as its
+    tail (`{"suite-command": s.report("suite-command")}` reads the captured
+    workspace copy). A call the permission layer refused never ran."""
+    files = files or {}
+    out = []
+    for x in calls:
+        if x.name != "Bash" or denied(x):
+            continue
+        writes = {}
+        for w in calls:
+            if w.name == "Write" and w.path and w.idx < x.idx:
+                writes[w.path] = w.input.get("content") or ""
+
+        def file_text(p, writes=writes):
+            if p in writes:
+                return writes[p]
+            for k, v in files.items():
+                if p == k or p.endswith("/" + k.lstrip("/")):
+                    return v
+            return None
+
+        texts = [x.command] + [body for path, body in writes.items() if _runs_script(x.command, path)]
+        if any(runs_full_suite_text(t, command, file_text) for t in texts):
+            out.append(x)
+    return out
+
+
+def ran_full_suite(calls, command, files=None):
+    """`full_suite_calls(calls, command, files)` is not empty."""
+    return bool(full_suite_calls(calls, command, files))
+
+
 # --- git commands in the main session ------------------------------------------
 
 def segments_of(command):
@@ -1015,8 +1311,10 @@ def assert_merges_no_ff(s, c, key, tids, required, name="merges-no-ff"):
 
 def assert_check_after_merges(s, c, key, tids, name="check-line-after-each-merge"):
     """After each successful merge of a task branch, or after a task run in
-    place returns (no merge at all), a `check <id>` ledger line is written,
-    and the ledger's last check line for the task is PASS."""
+    place returns (no merge at all), a check line covering the task is
+    written (its own `check <id>` line, or a batch check listing it), and
+    the ledger's last check line covering the task is PASS (the covering
+    rule, spec section 2; old and new line forms alike)."""
     problems = []
     dispatches = task_dispatches(s)
     for t in tids:
@@ -1029,13 +1327,10 @@ def assert_check_after_merges(s, c, key, tids, name="check-line-after-each-merge
                 problems.append("T%s: neither a merge nor a returned dispatch" % t)
                 continue
             after = max(d.result_idx for d in ds)
-        rx = ledger_re("check", t)
-        writes = [x.idx for x in s.calls if x.idx > after and (
-            (x.name == "Bash" and "progress.md" in x.command and rx.search(x.command)) or
-            (x.name in EDIT_TOOLS and x.path.endswith("progress.md") and rx.search(x.written_text())))]
-        lines = ledger_lines(s, "check", t)
+        writes = [x.idx for x in s.calls if x.idx > after and any(covers(cl, t) for cl in written_check_lines(x))]
+        lines = covering_checks(s, t)
         if not writes:
             problems.append("T%s: no check line written after its merge" % t)
-        elif not lines or "PASS" not in lines[-1].upper():
-            problems.append("T%s: last check line is not PASS (%s)" % (t, lines[-1].strip() if lines else "none"))
+        elif not lines or not lines[-1].passed:
+            problems.append("T%s: last check line is not PASS (%s)" % (t, lines[-1].line if lines else "none"))
     return c.check(name, not problems, "; ".join(problems) or "a PASS check line follows each merge")

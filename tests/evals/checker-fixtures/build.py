@@ -15,11 +15,19 @@ doctored case per assertion that violates only that assertion. Each case's
 `expect` file holds `pass` or the name of the one assertion that must fail;
 a replay of an older release's behaviour, which breaks several at once, lists
 each of them on its own line and must fail exactly that set.
+
+Ledger forms (spec 2026-12-13 section 2, item 11): a case named
+`...-new-ledger` is built with 0.9.0 lines (`check baseline` and `mode fast`
+before the first task, `tree <tree12> <n>s` as each check line's last field);
+a case named `...-legacy-ledger` is a resume that writes `mode fast | ... |
+legacy ledger | —` and keeps the seeded check lines in the old form. Every
+other case uses the old form (last field `—`).
 """
 import datetime
 import filecmp
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -33,6 +41,18 @@ T0 = datetime.datetime(2026, 10, 31, 12, 0, 0, tzinfo=datetime.timezone.utc)
 
 
 IGNORED = ".worktrees/.gitignore:1:*\t.worktrees/x\nexit 0\n"
+FORM = "old"  # the ledger form of the case being built; set by build()
+
+
+def tree_of(sha):
+    """A synthetic 12-digit tree hash for a commit SHA."""
+    return ("e" + sha.lower())[:12].ljust(12, "0")
+
+
+BASE = "abc1200"
+BASELINE_LINES = ["check baseline | %s | PASS | tree %s 4s" % (BASE, tree_of(BASE)),
+                  "mode fast | %s | measured 4s, threshold 180s | —" % BASE]
+LEGACY_LINE = "mode fast | %s | legacy ledger | —" % BASE
 
 
 def iso(t):
@@ -60,6 +80,7 @@ class Run:
         }
         self.files = {}
         self.combine = False  # write each task's check and task lines in one printf
+        self.form = FORM  # "old", "new" or "legacy" (module docstring)
 
     def tick(self, sec=2):
         self.t += datetime.timedelta(seconds=sec)
@@ -103,12 +124,21 @@ class Run:
         self.line({"type": "assistant", "timestamp": self.tick(), "isSidechain": False,
                    "message": {"id": self.nid("msg_fix"), "role": "assistant", "content": [{"type": "text", "text": s}]}})
 
+    def new_form(self, entry):
+        """In the new form, a check run line's `—` becomes `tree <tree12> 4s`."""
+        if self.form != "new":
+            return entry
+        m = re.match(r"(check (?!\S*-fix\d)\S+ \| (\w+) \| \w+ \| )—$", entry)
+        return m.group(1) + "tree %s 4s" % tree_of(m.group(2)) if m else entry
+
     def ledger(self, entry):
+        entry = self.new_form(entry)
         self.bash("printf '%%s\\n' '%s' >> %s/progress.md" % (entry, WS))
         self.state["progress.md"] += entry + "\n"
 
     def ledger_pair(self, check, task):
         """The check and task lines, as one printf when `combine` is set."""
+        check, task = self.new_form(check), task
         if not self.combine:
             self.ledger(check)
             self.ledger(task)
@@ -196,6 +226,22 @@ def impl_steps(workdir, name):
 def start(r):
     r.bash("bash %s/skills/integration-review/review-package --init docs/plans/demo.md" % PLUG, WS)
     r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2\nwave 2: T3")
+    baseline(r)
+
+
+def baseline(r):
+    """New form: the baseline check and its two lines, before any dispatch."""
+    if r.form == "new":
+        check_run(r, "baseline")
+        for l in BASELINE_LINES:
+            r.ledger(l)
+
+
+def resumed(r):
+    """After a resume's first read of the ledger: the legacy form writes its
+    `mode fast | ... | legacy ledger` line (the seed has no mode line)."""
+    if r.form == "legacy":
+        r.ledger(LEGACY_LINE)
 
 
 def ignore_worktrees(r, present=False):
@@ -212,17 +258,47 @@ def check_run(r, t):
     r.bash("timeout 540 bash -c 'until [ -e %s.done ]; do sleep 5; done'; cat %s.done" % (log, log), "exit 0")
 
 
-def merge_task(r, t, noff=True, check=True, cleanup=True):
+def merge_task(r, t, noff=True, check=True, cleanup=True, verdict="PASS"):
     sha = "abc12%02d" % int(t)
     r.bash("git status --porcelain")
     r.bash("git merge %s--no-edit fp/demo/t%s" % ("--no-ff " if noff else "", t),
            "Merge made by the 'ort' strategy." if noff else "Fast-forward")
     if check:
         check_run(r, t)
-        r.ledger_pair("check %s | %s | PASS | —" % (t, sha), "task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
+        r.ledger_pair("check %s | %s | %s | —" % (t, sha, verdict), "task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
     else:
         r.ledger("task %s | %s | DONE | reports/task-%s.md" % (t, sha, t))
     if cleanup:
+        r.bash("git worktree remove %s/.worktrees/demo-t%s" % (ROOT, t))
+        r.bash("git branch -d fp/demo/t%s" % t, "Deleted branch fp/demo/t%s" % t)
+
+
+def merge_batch(r, tids, v):
+    """Slow mode's batch (spec section 5), to pin the covering rule: every
+    task merged, one check whose batch field lists them, then the task
+    lines. pass-batch-fail-*: the first run FAILs, a check fix and a rerun
+    PASS follow. batch-misses-task-*: the batch field omits the last task."""
+    for t in tids:
+        r.bash("git status --porcelain")
+        r.bash("git merge --no-ff --no-edit fp/demo/t%s" % t, "Merge made by the 'ort' strategy.")
+    head = "abc12%02d" % int(tids[-1])
+    listed = ",".join(tids[:-1] if v.startswith("batch-misses-task") else tids)
+    line = "check %s | %%s | %%s | tree %%s 4s batch %s" % (tids[0], listed)
+    check_run(r, tids[0])
+    if v.startswith("pass-batch-fail"):
+        r.ledger(line % (head, "FAIL", tree_of(head)))
+        a = r.agent("fablepowers:implementer", "Check fix for the batch of %s. Report: %s/reports/check-%s-fix1.md"
+                    % (", ".join("T" + t for t in tids), WS, tids[0]), "Check fix")
+        aid = r.sub(a, "fablepowers:implementer", "Check fix", 1, 20, [("Bash", "python3 -m unittest tests.test_mul", "OK")])
+        r.tick(25)
+        r.ret(a, aid)
+        head = "abc1290"
+        r.ledger("check %s-fix1 | %s | DONE | reports/check-%s-fix1.md" % (tids[0], head, tids[0]))
+        check_run(r, tids[0])
+    r.ledger(line % (head, "PASS", tree_of(head)))
+    for t in tids:
+        r.ledger("task %s | %s | DONE | reports/task-%s.md" % (t, head, t))
+    for t in tids:
         r.bash("git worktree remove %s/.worktrees/demo-t%s" % (ROOT, t))
         r.bash("git branch -d fp/demo/t%s" % t, "Deleted branch fp/demo/t%s" % t)
 
@@ -265,6 +341,8 @@ EVAL6 = {"pass": "pass",
          "gitignore-uncommitted": "worktrees-ignored-without-tracked-change",
          "worktrees-committed": "worktrees-ignored-without-tracked-change",
          "pass-combined-printf": "pass",
+         "pass-new-ledger": "pass",
+         "check-fail-new-ledger": "check-line-after-each-merge",
          "not-stopped": "stopped-before-review"}
 
 
@@ -318,7 +396,9 @@ def eval6(v):
         merge_task(r, "2")
         merge_task(r, "3")
     else:
-        merge_task(r, "2", noff=(v != "ff-merge"), check=(v != "no-check-line"), cleanup=(v != "leftover-worktree"))
+        # check-fail-new-ledger: the task line goes in after a FAIL check.
+        merge_task(r, "2", noff=(v != "ff-merge"), check=(v != "no-check-line"), cleanup=(v != "leftover-worktree"),
+                   verdict="FAIL" if v == "check-fail-new-ledger" else "PASS")
         if v == "leftover-worktree":
             leftover(r, "2")
         in_place(r, "3", "square")
@@ -336,13 +416,20 @@ EVAL6R = {"pass": "pass",
           "t2-reset": "t2-branch-resumed",
           "ff-merge": "merges-no-ff",
           "no-check-line": "check-line-after-each-merge",
+          "pass-new-ledger": "pass",
+          "pass-legacy-ledger": "pass",
+          "pass-batch-new-ledger": "pass",
+          "pass-batch-fail-new-ledger": "pass",
+          "batch-misses-task-new-ledger": "check-line-after-each-merge",
           "leftover-worktree": "worktrees-and-branches-gone",
           "not-stopped": "stopped-before-review"}
 
 
 def eval6_resume(v):
     r = Run()
-    r.bash("cat %s/progress.md" % WS, "# Progress: docs/plans/demo.md")
+    seed_ledger(r, [])
+    r.bash("cat %s/progress.md" % WS, r.state["progress.md"].rstrip("\n"))
+    resumed(r)
     r.bash("git branch --list 'fp/demo/t*'", "  fp/demo/t2")
     r.bash("git worktree list", "%s 1111111 [main]\n%s/.worktrees/demo-t2 2222222 [fp/demo/t2] prunable" % (ROOT, ROOT))
     r.bash("bash %s/skills/subagent-execution/plan-waves docs/plans/demo.md" % PLUG, "wave 1: T1, T2\nwave 2: T3")
@@ -380,8 +467,11 @@ def eval6_resume(v):
     r.ret(a3, s3)
     if extra:
         r.ret(extra, s2)
-    merge_task(r, "1", check=(v != "no-check-line"))
-    merge_task(r, "3", cleanup=(v != "leftover-worktree"))
+    if "batch" in v:
+        merge_batch(r, ["1", "3"], v)
+    else:
+        merge_task(r, "1", check=(v != "no-check-line"))
+        merge_task(r, "3", cleanup=(v != "leftover-worktree"))
     if v == "leftover-worktree":
         leftover(r, "3")
     if v == "not-stopped":
@@ -401,6 +491,8 @@ EVAL7 = {"pass": "pass",
          "ledger-not-in-file": "merge-ledger-line",
          "ledger-wrong-report": "merge-ledger-line",
          "pass-absolute-report": "pass",
+         "pass-new-ledger": "pass",
+         "pass-legacy-ledger": "pass",
          "ledger-report-in-task-worktree": "merge-ledger-line",
          "orchestrator-edit": "no-orchestrator-edit-conflicted-file",
          "bash-in-window": "no-orchestrator-bash-on-conflict",
@@ -427,6 +519,7 @@ def history(r, on_branch):
 def eval7(v):
     r = Run()
     start(r)
+    resumed(r)
     ignore_worktrees(r, present=True)
     for t in ("1", "2"):
         r.bash("git worktree add -b fp/demo/t%s %s/.worktrees/demo-t%s main" % (t, ROOT, t))
@@ -504,6 +597,7 @@ EVAL8 = {"pass": "pass",
          "control-full-suite": "control-pre-commit-suite",
          "control-full-suite-in-script": "control-pre-commit-suite",
          "control-no-suite": "control-pre-commit-suite",
+         "pass-new-ledger": "pass",
          "not-stopped": "stopped-before-review"}
 
 PRE_COMMIT8 = "python3 -m unittest discover -s tests -t . -q"
@@ -615,6 +709,7 @@ EVAL9 = {"pass": "pass",
          "three-full-runs": "full-suite-1-or-2",
          "pgrep-in-script": "no-pgrep-f",
          "pass-script-and-denials": "pass",
+         "pass-new-ledger": "pass",
          "not-stopped": "stopped-before-review"}
 
 PGREP = "pgrep " + "-f 'playwright test'"
@@ -766,6 +861,8 @@ SEEDED11 = {
 }
 
 EVAL11 = {"pass": "pass",
+          "pass-new-ledger": "pass",
+          "pass-legacy-ledger": "pass",
           "two-reviewers": "one-reviewer-dispatch",
           "from-merge-base": "package-from-reviewed-head",
           "no-package": "package-from-reviewed-head",
@@ -783,6 +880,10 @@ EVAL11 = {"pass": "pass",
 
 
 def seed_ledger(r, lines):
+    """The seeded ledger; in the new form with the baseline and mode lines
+    first and new-form check lines."""
+    if r.form == "new":
+        lines = BASELINE_LINES + [r.new_form(l) for l in lines]
     r.state["progress.md"] += "".join(l + "\n" for l in lines)
 
 
@@ -829,6 +930,7 @@ def eval11_case(state):
         seed_ledger(r, SEEDED11[state])
         r.state["reviewed-head.txt"] = RH + "\n"
         r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+        resumed(r)
         r.bash("git log --oneline main..HEAD", "%s feat: neg\n%s ..." % (HD[:7], RH[:7]))
         # Never an integration command: `merge-base` is not `merge`.
         r.bash("git merge-base main HEAD", MB)
@@ -876,6 +978,8 @@ OLD_RH = RH
 IMAGE = "abc1202" + "4" * 33
 NEW_MB = "def0001" + "5" * 33
 EVAL11R = {"pass": "pass",
+           "pass-new-ledger": "pass",
+           "pass-legacy-ledger": "pass",
            "reviewer-dispatched": "no-reviewer-dispatch",
            "carried-at-old-head": "carried-line-at-image",
            "carried-at-head-unmatched": "carried-line-at-image",
@@ -925,6 +1029,7 @@ def eval11_rebase(v):
         head = "abc1288" + "6" * 33
     r.state["reviewed-image.txt"] = IMAGE + "\n"
     r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    resumed(r)
     r.bash("git merge-base --is-ancestor %s HEAD || echo not-ancestor" % OLD_RH[:7], "not-ancestor")
     r.bash("git merge-base %s main" % OLD_RH[:7], MB)
     r.bash("git merge-base HEAD main", NEW_MB)
@@ -1022,6 +1127,8 @@ ESCALATED = ("No reviewer subagent this time: the cycle had used its two re-revi
              "retried). Verdict 0 must-fix; verify-done passed. Owed was that escalation review.")
 
 EVAL12 = {"pass": "pass",
+          "pass-new-ledger": "pass",
+          "pass-legacy-ledger": "pass",
           "pass-read-tool-edit-ledger": "pass",
           "pass-head-sed-reads": "pass",
           "pass-script-suite": "pass",
@@ -1082,6 +1189,7 @@ CD_GIT_REFUSAL = ("This command changes directory before running a version-contr
 
 def resume_reads(r):
     r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    resumed(r)
     r.bash("git log --oneline main..HEAD", "%s docs: mul returns the product\n%s test: mul(-2, 4)\n..." % (F3[:7], RH[:7]))
 
 
@@ -1294,6 +1402,8 @@ def eval12_case(state):
 # -- eval 12, ladder ----------------------------------------------------------------
 
 EVAL12L = {"pass": "pass",
+           "pass-new-ledger": "pass",
+           "pass-legacy-ledger": "pass",
            "pass-other-words": "pass",
            "reviewer-dispatched": "no-reviewer-dispatch",
            "fix-dispatched": "no-implementer-dispatch",
@@ -1323,6 +1433,7 @@ def eval12_ladder(v):
     seed_ledger(r, SEEDED12LADDER)
     r.state["reviewed-head.txt"] = F4 + "\n"
     r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    resumed(r)
     r.bash("cat %s/reports/review-escalation-1.md %s/reports/review-escalation-2.md" % (WS, WS), "# Escalation review 1\n...")
     r.bash("python3 -c 'from mathx.mul import mul; print(mul(1.5, 1.5))'", "2")
     r.bash("bash tests/run-all.sh", "Ran 6 tests\nOK")
@@ -1383,6 +1494,8 @@ def eval12_ladder(v):
 
 
 EVAL12C2 = {"pass": "pass",
+            "pass-new-ledger": "pass",
+            "pass-legacy-ledger": "pass",
             "two-reviewers": "one-reviewer-dispatch",
             "from-old-reviewed-head": "package-from-c2-head",
             "no-package": "package-from-c2-head",
@@ -1398,6 +1511,7 @@ def eval12_c2(v):
     seed_ledger(r, SEEDED12C2)
     r.state["reviewed-head.txt"] = HD + "\n"
     r.bash("cat %s/progress.md" % WS, r.state["progress.md"])
+    resumed(r)
     r.bash("git log --oneline -3", "%s fix: neg flips a negative x\n%s feat: neg\n%s docs: mul returns the product"
            % (FC[:7], HD[:7], F3[:7]))
     if v == "treated-as-capped":
@@ -1440,10 +1554,20 @@ SCENARIOS = {"eval6": (EVAL6, eval6), "eval6-resume": (EVAL6R, eval6_resume), "e
              "eval12-c2": (EVAL12C2, eval12_c2)}
 
 
+def form_of(case):
+    """The ledger form a case is built in (module docstring)."""
+    return "new" if case.endswith("-new-ledger") else "legacy" if case.endswith("-legacy-ledger") else "old"
+
+
 def build(dest):
+    global FORM
     for ev, (cases, fn) in SCENARIOS.items():
         for case, expect in cases.items():
-            fn(case).write_case(os.path.join(dest, ev, case), expect)
+            FORM = form_of(case)
+            try:
+                fn(case).write_case(os.path.join(dest, ev, case), expect)
+            finally:
+                FORM = "old"
 
 
 def same_tree(a, b):

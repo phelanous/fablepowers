@@ -34,6 +34,7 @@
 #        bash tests/evals/run-ab.sh <results-dir> --kind plan-review|planner
 #          --candidate-dir <dir> --session-model <model id> [--run-cap USD]
 #          [--runs N] [--cap USD] [--reserve USD] [--dry-run] [--max-runs N]
+#          [--accept-incomplete]
 #        bash tests/evals/run-ab.sh --size-from <pilot-results-dir>
 #          --kind plan-review|planner --cap USD [--run-cap USD]
 #

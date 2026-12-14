@@ -34,7 +34,8 @@ implementer, everything above). The two others score a plan review
 session (planner: sp-knob, sp-task, sp-layer, sp-control):
 
     abdriver.py <results-dir> --kind {plan-review,planner} --candidate-dir <dir>
-        --session-model <model id> [--run-cap USD] [--runs N] [--cap USD] [--reserve USD] ...
+        --session-model <model id> [--run-cap USD] [--runs N] [--cap USD] [--reserve USD]
+        [--accept-incomplete] ...
 
 The candidate is a directory mirroring plugin paths (KIND_FILES lists the
 files each kind may change); each file must be the base commit's file plus
@@ -50,13 +51,27 @@ calls at the judge's cap) fits under --cap minus --reserve; an attempt whose
 metrics cannot be read, or whose cost_usd is null, is charged the worst case.
 After a run whose metrics have judge_cannot_answer true (every judge call
 rejected for a judge-level reason) the driver starts no further run: it says
-so and names the run (that attempt is the slot's invalid one). The same command
-resumes only when the cause was outside the pins (the environment, the login, a
-passing fault); a fix that changes a judge pin or the CLI version is refused on
-resume, so that experiment cannot be continued. A dry run whose latest attempt
-(the last in run order) has it true says so before its list.
+so and names the run. That attempt is awaiting its judge: neither valid nor a
+used-up invalid attempt. Before any run, a start judges every such attempt
+again, in run order, with no session (abscope.py score on its output
+directory, the fixture repository from its repo-path.txt or, when that is
+gone, the files the scorer saved), each only while spent + three judge calls
+at the judge's cap fits under the limit; the scorer adds the judge's cost and
+calls to the stored ones. A judged attempt then counts as any other (an
+invalid one owes its slot's next attempt); one whose judge still could not
+answer stops the driver again, using nothing up. The cause must lie outside
+the pins (the login, a passing fault, the environment apart from the CLI
+version): a fix that changes a judge pin or the CLI version is refused on
+resume, so that experiment cannot be continued. A slot that has used both
+attempts (two invalid runs) leaves its cell short of its valid runs, so
+ab-compare.py can only print INCOMPLETE: the driver then starts no further
+run (nor judging) and says so, unless --accept-incomplete (this invocation
+only, not recorded) is given, which says once that there is no verdict to
+reach and goes on. A dry run says both before its list, lists an attempt
+awaiting its judge as "judge again" and counts its worst case first.
 --candidate-seat and --seat-model are not taken by these kinds; the
-implementer kind takes none of --candidate-dir, --session-model, --run-cap.
+implementer kind takes none of --candidate-dir, --session-model, --run-cap,
+--accept-incomplete.
 
     abdriver.py --size-from <pilot results dir> --kind K --cap USD [--run-cap USD]
 
@@ -219,10 +234,11 @@ class Budget:
     """What one run is charged before its cost is known, and the experiment's fixtures.
 
     The implementer kind: the run cap ($2). The other kinds: the worst case, the run cap plus three
-    judge calls at the judge's cap."""
+    judge calls at the judge's cap; judging is the worst case of judging a stopped run again (the
+    three judge calls alone), None for the implementer kind, which has no judge."""
 
-    def __init__(self, fixtures=FIXTURES, charge=RUN_CAP_USD, what="cap"):
-        self.fixtures, self.charge, self.what = fixtures, charge, what
+    def __init__(self, fixtures=FIXTURES, charge=RUN_CAP_USD, what="cap", judging=None):
+        self.fixtures, self.charge, self.what, self.judging = fixtures, charge, what, judging
 
 
 IMPLEMENTER_BUDGET = Budget()
@@ -295,27 +311,80 @@ def owed_attempt(results, fixture, arm, slot):
     return None
 
 
-def owed_runs(results, runs, fixtures=FIXTURES):
-    """(fixture, arm, slot, attempt) of every run owed, in the run order."""
+def judge_cannot_answer(d):
+    """True when the attempt's metrics say its judge could not answer (judge_cannot_answer true)."""
+    try:
+        with open(os.path.join(d, "metrics.json"), encoding="utf-8") as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(m, dict) and m.get("judge_cannot_answer") is True
+
+
+def slot_state(results, fixture, arm, slot, judged=False):
+    """(state, attempt) of one slot: ("owed", n) when attempt n is the next to run, ("done", None),
+    ("exhausted", None) when every attempt was used, or, with judged (the kinds other than
+    implementer), ("awaiting", n) when attempt n's judge could not answer: that attempt is awaiting
+    its judge, neither valid nor a used-up invalid attempt. Without judged, owed_attempt's rule."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        d = attempt_dir(results, fixture, arm, slot, attempt)
+        if not os.path.isdir(d):
+            return "owed", attempt
+        if read_attempt(d)[0]:
+            return "done", None
+        if judged and judge_cannot_answer(d):
+            return "awaiting", attempt
+    return "exhausted", None
+
+
+def owed_runs(results, runs, fixtures=FIXTURES, judged=False):
+    """(fixture, arm, slot, attempt) of every run owed, in the run order (with judged, an attempt
+    awaiting its judge is not a run owed: see awaiting_attempts)."""
     out = []
     for fixture, arm, slot in run_order(runs, fixtures):
-        attempt = owed_attempt(results, fixture, arm, slot)
+        if judged:
+            state, attempt = slot_state(results, fixture, arm, slot, True)
+            attempt = attempt if state == "owed" else 0
+        else:
+            attempt = owed_attempt(results, fixture, arm, slot)
         if attempt:
             out.append((fixture, arm, slot, attempt))
     return out
 
 
-def budget_allows(results, limit, budget=IMPLEMENTER_BUDGET):
-    return spent(results, budget) + budget.charge <= limit
+def awaiting_attempts(results, runs, fixtures):
+    """(fixture, arm, slot, attempt) of every attempt awaiting its judge, in the run order."""
+    out = []
+    for fixture, arm, slot in run_order(runs, fixtures):
+        state, attempt = slot_state(results, fixture, arm, slot, True)
+        if state == "awaiting":
+            out.append((fixture, arm, slot, attempt))
+    return out
 
 
-def runs_that_fit(results, limit, budget=IMPLEMENTER_BUDGET):
-    """How many more runs fit under the limit if each costs its charge."""
-    room = limit - spent(results, budget)
+def exhausted_slots(results, runs, fixtures, judged=False):
+    """(fixture, arm, slot) of every slot that has used both attempts, in the run order."""
+    return [(fixture, arm, slot) for fixture, arm, slot in run_order(runs, fixtures)
+            if slot_state(results, fixture, arm, slot, judged)[0] == "exhausted"]
+
+
+def budget_allows(results, limit, budget=IMPLEMENTER_BUDGET, charge=None):
+    return spent(results, budget) + (budget.charge if charge is None else charge) <= limit
+
+
+def runs_that_fit(results, limit, budget=IMPLEMENTER_BUDGET, room=None):
+    """How many more runs fit under the limit (or in room) if each costs its charge."""
+    if room is None:
+        room = limit - spent(results, budget)
     return max(0, math.floor(room / budget.charge))
 
 
-def say_budget_stop(results, limit, budget=IMPLEMENTER_BUDGET):
+def say_budget_stop(results, limit, budget=IMPLEMENTER_BUDGET, judging=False):
+    if judging:
+        print("INCOMPLETE for budget: %s spent; judging a stopped run again at its %s worst case (%d judge "
+              "calls) would pass %s" % (money(spent(results, budget)), money(budget.judging), JUDGE_CALLS,
+                                         money(limit)))
+        return
     print("INCOMPLETE for budget: %s spent; one more run at its %s %s would pass %s"
           % (money(spent(results, budget)), money(budget.charge), budget.what, money(limit)))
 
@@ -930,41 +999,98 @@ def run_cell(repo, runner, results, arms, version, pass_names, fixture, arm, slo
     return out
 
 
-def judge_cannot_answer(d):
-    """True when the attempt's metrics say its judge could not answer (judge_cannot_answer true)."""
+def read_metrics(d):
+    """The attempt's metrics.json as a dict, {} when it cannot be read."""
     try:
         with open(os.path.join(d, "metrics.json"), encoding="utf-8") as f:
             m = json.load(f)
     except (OSError, ValueError):
-        return False
-    return isinstance(m, dict) and m.get("judge_cannot_answer") is True
+        return {}
+    return m if isinstance(m, dict) else {}
 
 
-def latest_attempt(results, runs, fixtures):
-    """The directory of the attempt the driver started last: the last existing one in run order."""
-    last = None
-    for fixture, arm, slot in run_order(runs, fixtures):
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            d = attempt_dir(results, fixture, arm, slot, attempt)
-            if os.path.isdir(d):
-                last = d
-    return last
+def judge_spend(m):
+    """(judge cost, judge calls) a metrics dict records, zero for what it lacks."""
+    c, n = m.get("judge_cost_usd"), m.get("judge_calls")
+    return (Fraction(repr(c)) if is_number(c) else Fraction(0),
+            n if isinstance(n, int) and not isinstance(n, bool) else 0)
+
+
+def rejudge(repo, results, version, pass_names, fixture, arm, slot, attempt):
+    """Judge a stopped attempt again: the scorer (abscope.py score, beside this file) on its output
+    directory, which asks the judge again and adds the cost and calls to the stored ones. No session
+    starts. The fixture repository is the one the attempt's repo-path.txt names; when it is gone the
+    scorer decides from the files it saved. Returns the attempt's directory."""
+    d = attempt_dir(results, fixture, arm, slot, attempt)
+    before = judge_spend(read_metrics(d))
+    try:
+        with open(os.path.join(d, "repo-path.txt"), encoding="utf-8") as f:
+            fixture_repo = f.read().strip()
+    except OSError:
+        fixture_repo = ""
+    if not fixture_repo:  # not a repository: the scorer decides from the files it saved
+        fixture_repo = os.path.join(d, "no-repo-path")
+    # The scorer's environment as run-eval.sh gives its post step: the runner's, git's own
+    # configuration left out, no bytecode beside the checkout's modules.
+    env = run_env(pass_names, {"EVAL_CLAUDE_VERSION": version, "GIT_CONFIG_GLOBAL": "/dev/null",
+                               "GIT_CONFIG_NOSYSTEM": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    print("judge again: %s %s s%d-a%d (no session; judge calls only)" % (fixture, arm, slot, attempt), flush=True)
+    rc = subprocess.call([sys.executable, "-I", "-B", os.path.join(HERE, "abscope.py"), "score",
+                          "--repo", fixture_repo, "--out", d,
+                          "--fixture", os.path.join(repo, "tests", "evals", "fixtures", fixture),
+                          "--arm", arm, "--slot", str(slot), "--attempt", str(attempt)],
+                         cwd="/", env=env, stdin=subprocess.DEVNULL)
+    m = read_metrics(d)
+    after = judge_spend(m)
+    if m.get("judge_cannot_answer") is True:
+        what = "the judge still could not answer"
+    elif m.get("valid") is True:
+        what = "valid"
+    else:
+        what = "invalid (%s)" % m.get("invalid_reason")
+    print("  scorer exit status %d; %s; judge cost %s added (%d call(s))"
+          % (rc, what, money(after[0] - before[0]), after[1] - before[1]), flush=True)
+    return d
 
 
 def say_judge_stop(d, dry_run=False):
     print("%s: the judge could not answer in the run %s (every call rejected for a judge-level reason)"
           % ("judge" if dry_run else "stopped", d))
     print("  the judge's rejections are in that run's judge_errors (%s)" % os.path.join(d, "metrics.json"))
-    print("  the same command resumes only when the cause was outside what the experiment pins (the"
-          " environment, the login, a passing fault)")
-    print("  a fix that changes a pin (the judge's argument list, its built-in plugin list included; the"
-          " rubric; an items file; the CLI version) is refused on resume: this experiment cannot then be"
-          " continued, its completed runs stay readable with ab-compare.py, and a new experiment needs a"
-          " new results directory and its own budget")
+    print("  the stopped run is kept and has used none of its slot's attempts: the next start judges it again"
+          " before any other run, at the cost of judge calls only (at most %d at the judge's cap), and"
+          " starts no session for it" % JUDGE_CALLS)
+    print("  that helps only when the cause was outside what the experiment pins: the login, a passing fault,"
+          " or the environment apart from the CLI version")
+    print("  a fix that changes a pin (the CLI version, whichever binary PATH or CLAUDE_BIN finds; the judge's"
+          " argument list, its built-in plugin list included; the rubric; an items file) is refused on resume:"
+          " this experiment cannot then be continued, its completed runs stay readable with ab-compare.py,"
+          " and a new experiment needs a new results directory and its own budget")
     if dry_run:
-        print("  this checkout's pins match the recorded ones, so a resume started now runs the judge as it is")
+        print("  this checkout's pins match the recorded ones, so a start now judges it again as the judge is")
     else:
         print("  a --dry-run of the same command shows which it is before any money is spent")
+
+
+def say_exhausted(results, slots, runs, budget, dry_run=False, accept=False):
+    """An experiment that can no longer give a verdict: which slots, and what going on needs."""
+    names = ", ".join("%s %s s%d" % s for s in slots)
+    cells = ", ".join(sorted({"%s/%s" % s[:2] for s in slots}))
+    print("%s: %s %s used both attempts (two invalid runs), so %s cannot reach its %d valid runs"
+          % ("exhausted" if dry_run else "stopped", names, "has" if len(slots) == 1 else "have", cells, runs))
+    print("  ab-compare.py will print INCOMPLETE for the whole experiment, whatever the remaining runs do")
+    print("  spent so far: %s; the completed runs stay readable with ab-compare.py"
+          % money(spent(results, budget)))
+    print("  going on needs --accept-incomplete: the same command with it runs the rest, for per-fixture"
+          " counts only")
+    if dry_run:
+        print("  --accept-incomplete: %s" % ("given, so a start now carries on with the runs below" if accept
+                                             else "not given, so a start now starts no run"))
+
+
+def say_accepted(slots):
+    print("accept-incomplete: %s used both attempts, so this experiment has no verdict to reach; carrying on"
+          " (--accept-incomplete)" % ", ".join("%s %s s%d" % s for s in slots))
 
 
 # --- settings -----------------------------------------------------------------------------
@@ -1055,6 +1181,9 @@ def check_kind_flags(kind, args, first_start):
             if value is not None:
                 raise UsageError("%s is not taken by the implementer kind (only by %s)"
                                  % (flag, ", ".join(k for k in KINDS if k != IMPLEMENTER)))
+        if args.accept_incomplete:
+            raise UsageError("--accept-incomplete is not taken by the implementer kind (only by %s)"
+                             % ", ".join(k for k in KINDS if k != IMPLEMENTER))
         return
     for flag, value in (("--candidate-seat", args.candidate_seat), ("--seat-model", args.seat_model)):
         if value is not None:
@@ -1178,7 +1307,8 @@ def drive(args):
         else:
             judge = judge_pins(repo, kind)  # refuses fixtures that are not the kind's
         budget = Budget(KIND_FIXTURES[kind], worst_case(settings["run_cap_usd"], as_fraction(judge["cap_usd"])),
-                        "worst case")
+                        "worst case", worst_case(0, as_fraction(judge["cap_usd"])))
+    judged = kind != IMPLEMENTER
     say_settings(settings, exp, results, budget)
     runs, seat_model = settings["runs"], settings["seat_model"]
     limit = settings["cap_usd"] - settings["reserve_usd"]
@@ -1195,20 +1325,34 @@ def drive(args):
         stored_seat(results, exp)  # read-only, so a dry run refuses a stored copy the resume would
 
     if args.dry_run:
-        if kind != IMPLEMENTER:
-            last = latest_attempt(results, runs, budget.fixtures)
-            if last is not None and judge_cannot_answer(last):
-                say_judge_stop(last, dry_run=True)
-        owed = owed_runs(results, runs, budget.fixtures)
+        awaiting = awaiting_attempts(results, runs, budget.fixtures) if judged else []
+        if judged:
+            exhausted = exhausted_slots(results, runs, budget.fixtures, True)
+            if exhausted:
+                say_exhausted(results, exhausted, runs, budget, dry_run=True, accept=args.accept_incomplete)
+        if awaiting:
+            say_judge_stop(attempt_dir(results, *awaiting[0]), dry_run=True)
+        owed = owed_runs(results, runs, budget.fixtures, judged)
         listed = owed if args.max_runs is None else owed[:args.max_runs]
+        for fixture, arm, slot, attempt in awaiting:
+            print("judge again: %s %s s%d-a%d" % (fixture, arm, slot, attempt))
         for fixture, arm, slot, attempt in listed:
             print("%s %s s%d-a%d" % (fixture, arm, slot, attempt))
-        fit = runs_that_fit(results, limit, budget)
+        room = limit - spent(results, budget)
+        if awaiting:
+            judgings_fit = min(len(awaiting), max(0, math.floor(room / budget.judging)))
+            print("judge again: %d stopped run(s); %d of them fit under the cost limit if each costs its %s"
+                  " worst case (%d judge calls), counted before the runs"
+                  % (len(awaiting), judgings_fit, money(budget.judging), JUDGE_CALLS))
+            room -= judgings_fit * budget.judging
+        fit = runs_that_fit(results, limit, budget, room)
         print("owed: %d run(s); %d of them fit under the cost limit if each costs its %s %s"
               % (len(owed), min(len(owed), fit), money(budget.charge), budget.what))
         if len(listed) < len(owed):
             print("listed: the first %d (--max-runs)" % len(listed))
-        if owed and fit == 0:  # the real run would stop before the next owed run
+        if awaiting and judgings_fit == 0:  # the real start would stop before judging again
+            say_budget_stop(results, limit, budget, judging=True)
+        elif owed and fit == 0:  # the real run would stop before the next owed run
             say_budget_stop(results, limit, budget)
         print("spent: %s" % money(spent(results, budget)))
         return 0
@@ -1256,9 +1400,59 @@ def drive(args):
     runner = os.path.abspath(os.environ.get("AB_RUNNER") or os.path.join(repo, "tests", "evals", "run-eval.sh"))
     started = 0
     stopped = False
-    for fixture, arm, slot in run_order(runs, budget.fixtures):
+    accepted = []  # the exhausted slots --accept-incomplete has been said to go on past
+
+    def lost_verdict():
+        """With judged: True (the stop said) when a slot has used both attempts and the flag is not
+        given; with the flag, says once that there is no verdict to reach, and False."""
+        slots = exhausted_slots(results, runs, budget.fixtures, True)
+        if not slots:
+            return False
+        if not args.accept_incomplete:
+            say_exhausted(results, slots, runs, budget)
+            return True
+        if not accepted:
+            say_accepted(slots)
+        accepted[:] = slots
+        return False
+
+    if judged:
+        # Before any run: a slot that has used both attempts ends the spending; then every attempt
+        # awaiting its judge is judged again, in the run order, with no session.
+        stopped = lost_verdict()
+        for fixture, arm, slot, _ in ([] if stopped else awaiting_attempts(results, runs, budget.fixtures)):
+            while not stopped:
+                state, attempt = slot_state(results, fixture, arm, slot, True)
+                if state != "awaiting":
+                    break
+                if not budget_allows(results, limit, budget, budget.judging):
+                    say_budget_stop(results, limit, budget, judging=True)
+                    stopped = True
+                    break
+                check_judge_pins(repo, exp, kind)
+                out = rejudge(repo, results, version, args.pass_env, fixture, arm, slot, attempt)
+                if judge_cannot_answer(out):
+                    say_judge_stop(out)
+                    stopped = True
+                    break
+                stopped = lost_verdict()
+            if stopped:
+                break
+
+    for fixture, arm, slot in ([] if stopped else run_order(runs, budget.fixtures)):
         while not stopped:
-            attempt = owed_attempt(results, fixture, arm, slot)
+            if judged:
+                state, attempt = slot_state(results, fixture, arm, slot, True)
+                if state == "awaiting":  # not left by the judging above; stop rather than run past it
+                    say_judge_stop(attempt_dir(results, fixture, arm, slot, attempt))
+                    stopped = True
+                    break
+                if state == "exhausted" and lost_verdict():
+                    stopped = True
+                    break
+                attempt = None if state == "exhausted" else (0 if state == "done" else attempt)
+            else:
+                attempt = owed_attempt(results, fixture, arm, slot)
             if not attempt:
                 if attempt is None:
                     print("exhausted: %s %s s%d has two invalid attempts" % (fixture, arm, slot))
@@ -1279,9 +1473,9 @@ def drive(args):
             out = run_cell(repo, runner, results, arms, version, args.pass_env, fixture, arm, slot, attempt,
                            settings["run_cap_usd"], settings["session_model"], budget)
             started += 1
-            # A judge that cannot answer would reject every later run alike: stop here, the
-            # attempt counting as this slot's invalid one, so a resume gives it its next attempt.
-            if kind != IMPLEMENTER and judge_cannot_answer(out):
+            # A judge that cannot answer would reject every later run alike: stop here. The attempt
+            # awaits its judge, using none of the slot's attempts: the next start judges it again.
+            if judged and judge_cannot_answer(out):
                 say_judge_stop(out)
                 stopped = True
                 break
@@ -1291,8 +1485,11 @@ def drive(args):
     print("spent: %s" % money(spent(results, budget)))
     print("candidate arm: %s" % os.path.join(arms, "candidate"))
     print("compare: python3 -I %s %s" % (os.path.join(repo, "tests", "evals", "ab-compare.py"), results))
-    # While a run is owed and could still fit, the arms are kept for the resume.
-    if not owed_runs(results, runs, budget.fixtures) or not budget_allows(results, limit, budget):
+    # While a run is owed (or an attempt awaits its judge, which may leave one owed) and could still
+    # fit, the arms are kept for the resume.
+    pending = owed_runs(results, runs, budget.fixtures, judged) or (
+        judged and awaiting_attempts(results, runs, budget.fixtures))
+    if not pending or not budget_allows(results, limit, budget):
         print("clean up: rm -rf -- %s" % shlex.quote(arms))
     return 0
 
@@ -1388,6 +1585,9 @@ def main(argv=None):
     ap.add_argument("--runs", type=odd_runs, metavar="N", help="valid runs per fixture and arm, odd (default 3)")
     ap.add_argument("--cap", type=usd, metavar="USD", help="the experiment's cost limit (default 45)")
     ap.add_argument("--reserve", type=usd, metavar="USD", help="the part of the limit kept back (default 3)")
+    ap.add_argument("--accept-incomplete", action="store_true",
+                    help="go on with an experiment a slot of which has used both attempts, so that it has no "
+                         "verdict to reach (this invocation only; the kinds other than %s)" % IMPLEMENTER)
     ap.add_argument("--size-from", metavar="PILOT",
                     help="print the runs per cell the --cap affords from this pilot's results; with --kind, "
                          "--cap and --run-cap, and no results directory; runs and writes nothing")

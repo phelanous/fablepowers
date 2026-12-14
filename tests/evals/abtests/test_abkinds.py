@@ -265,6 +265,10 @@ class FlagRules(KindCase):
                 with self.subTest(implementer=flag, kind_args=kind_args):
                     self.assert_refused_before_any_run(list(kind_args) + [flag, value],
                                                        "%s is not taken by the implementer kind" % flag, 2)
+        for kind_args in ((), ("--kind", "implementer")):
+            with self.subTest(implementer="--accept-incomplete", kind_args=kind_args):
+                self.assert_refused_before_any_run(list(kind_args) + ["--accept-incomplete"],
+                                                   "--accept-incomplete is not taken by the implementer kind", 2)
 
     def test_a_run_cap_above_3_is_refused_and_3_is_taken(self):
         self.make_repo()
@@ -658,6 +662,23 @@ class WorstCase(KindCase):
         self.assertIn("spent: $9.25", out)  # 2.75 x 3 + 1
         self.assertIn("owed: 21 run(s); 0 of them fit", out)
         self.assertIn("INCOMPLETE for budget: $9.25 spent; one more run at its $2.75 worst case would pass", out)
+
+    def test_the_dry_run_counts_a_judging_again_before_the_runs(self):
+        self.make_repo()
+        self.first_start("--cap", "10")
+        rc, out, err = self.drive("--max-runs", "0", *self.flags)
+        self.assertEqual(rc, 0, err)
+        # an attempt awaiting its judge, $1.50 spent: its judging again ($0.75) fits the $8.50 left, and
+        # leaves $7.75, room for two runs at $2.75 (three without the judging)
+        self.put_attempt("sr-knob", "candidate", 1, 1, {"valid": False, "judge_cannot_answer": True, "cost_usd": 1.5})
+        rc, out, err = self.drive("--dry-run")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        self.assertIn("judge again: sr-knob candidate s1-a1", lines)
+        self.assertNotIn("sr-knob candidate s1-a2", lines)
+        self.assertIn("judge again: 1 stopped run(s); 1 of them fit under the cost limit if each costs its $0.75"
+                      " worst case (3 judge calls), counted before the runs", out)
+        self.assertIn("owed: 23 run(s); 2 of them fit", out)
 
 
 class SizeFrom(KindCase):

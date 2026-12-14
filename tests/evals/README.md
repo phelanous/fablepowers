@@ -89,7 +89,10 @@ fail, 2 a usage or setup error.
 
 **Auth.** The runs use your Claude Code login (`claude auth status`). Headless
 `claude -p` keeps its own auth state; if it reports not logged in, run `claude`
-once interactively. Your user settings and hooks still apply: a user PreToolUse
+once interactively. The plan-stage experiments' judge needs more: a login the
+CLI finds from `HOME` or `CLAUDE_CONFIG_DIR` alone, since no API-key,
+provider or proxy variable reaches it (see **The judge** under the
+plan-stage experiments). Your user settings and hooks still apply: a user PreToolUse
 hook that blocks certain commands affects the evals too. The eval 9 checker
 reads `pgrep -f` from the tool calls the agent made, so a blocked attempt still
 counts.
@@ -405,8 +408,8 @@ id (a date suffix is allowed). `--run-cap USD` (default 2, at most 3) is
 each session's `--max-budget-usd`. Kind, candidate, session model, runs,
 cap, reserve, run cap and the judge's pins are all recorded at the first
 start, and a resume giving any other value is refused, naming the flag. The
-`implementer` kind refuses `--candidate-dir`, `--session-model` and
-`--run-cap`, and is otherwise exactly as above.
+`implementer` kind refuses `--candidate-dir`, `--session-model`, `--run-cap`
+and `--accept-incomplete` (below), and is otherwise exactly as above.
 
 **Scoring a run.** Each fixture's `post.sh` runs `lib/abscope.py score`. It
 saves into the attempt directory `document.md` (the judged document),
@@ -505,20 +508,39 @@ answer, which would fail every later run alike, so the run's metrics say
 `judge_cannot_answer: true` and the driver starts no further run. It prints
 that the judge could not answer, the run's directory, that the rejections are
 in that run's `judge_errors`, and what a resume can do, then its usual
-closing lines (exit status 0). The same command resumes only when the cause
-was outside what the experiment pins: the environment, the login, a passing
-fault. A fix that changes a pin (the judge's argument list, which includes
-the built-in plugin list; the rubric; an items file; the CLI version) is
-refused on resume, by design, since a different judge cannot be mixed into
-one count: that experiment then cannot be continued, its completed runs stay
-readable with `ab-compare.py`, and a new experiment needs a new results
-directory and its own budget. A `--dry-run` of the same command shows which
-it is before any money is spent: it is refused, naming the pin, or it says
-that the judge could not answer before its list. The stopped attempt is that
-slot's invalid one, so a resume gives the slot its second attempt; when the
-stopped attempt was already the slot's second, the slot has used both
-attempts and the experiment ends INCOMPLETE for that cell. A call whose cost
-cannot be read is charged $0.25.
+closing lines (exit status 0).
+
+The stopped run is kept, and it uses none of its slot's two attempts: the
+session was fine, only its judging failed, so the attempt is awaiting its
+judge, neither valid nor an invalid attempt. The next start of the same
+command, before any other run, judges each attempt awaiting its judge again
+(in run order) and starts no session for it: it runs the scorer on that
+attempt's directory, which asks the judge and adds the cost and calls to the
+recorded ones (from the files the scorer saved, when the fixture repository
+is gone). It prints `judge again: <fixture> <arm> s<n>-a<m>`, then the result
+and the judge cost it added; the spent total includes every judge call, the
+failed ones too. A judging again starts only while the spent total plus its
+worst case, three calls at $0.25, stays within the limit; otherwise the
+driver stops with INCOMPLETE for budget. Once judged, the attempt counts as
+any other: valid, or invalid for an ordinary reason, which owes its slot the
+next attempt as for any invalid run. When the judge still cannot answer, the
+driver stops again with the same message and the attempt still awaits its
+judge: however often that happens, it costs judge calls only and uses no
+attempt up.
+
+So a resume helps only when the cause was outside what the experiment pins:
+the login, a passing fault, or the environment apart from the CLI version. A
+fix that changes a pin (the CLI version, whichever binary `PATH` or
+`CLAUDE_BIN` finds; the judge's argument list, which includes the built-in
+plugin list; the rubric; an items file) is refused on resume, by design, since
+a different judge cannot be mixed into one count: that experiment then
+cannot be continued, its completed runs stay readable with `ab-compare.py`,
+and a new experiment needs a new results directory and its own budget. A
+`--dry-run` of the same command shows which it is before any money is spent:
+it is refused, naming the pin, or it says that the judge could not answer
+before its list, lists the stopped run as `judge again: ...` rather than as a
+run, and counts that judging's worst case before the runs in what fits. A
+call whose cost cannot be read is charged $0.25.
 
 The judge is pinned like the candidate: the first start records
 `abjudge.pins` in `experiment.json` (`judge`: the model, the argument list,
@@ -619,7 +641,8 @@ judge calls at $0.25 ($2.75 at a $2 run cap, $3.75 at $3). A run starts only
 while the recorded cost plus that worst case stays within `--cap` minus
 `--reserve`; an attempt whose `metrics.json` cannot be read, or whose
 `cost_usd` is null, is charged the worst case; the dry run's count of runs
-that fit uses it too. No experiment is restarted with other settings to get
+that fit uses it too. Judging a stopped run again (above) is charged its own
+worst case, three judge calls at $0.25, and starts only while that fits. No experiment is restarted with other settings to get
 under a cap, and no run happens outside these limits without a new approval.
 
 Every results directory must be outside every git work tree (the driver and
@@ -678,6 +701,28 @@ python3 -I tests/evals/ab-compare.py "$HOME/ab-results/R"
 python3 -I tests/evals/ab-compare.py "$HOME/ab-results/P-opus"
 python3 -I tests/evals/ab-compare.py "$HOME/ab-results/P-fable"
 ```
+
+**A slot that has used both attempts.** Each slot has two attempts. When
+both are invalid (for an ordinary reason: an attempt whose judge could not
+answer uses none, above), that slot's cell can no longer reach its valid
+runs, so `ab-compare.py` can only print INCOMPLETE for the whole experiment,
+whatever the remaining runs do. The driver then starts no further run and no
+judging: it prints which slot, that `ab-compare.py` will print INCOMPLETE for
+the whole experiment, what has been spent, that the completed runs stay
+readable, and that going on needs `--accept-incomplete`, then its usual
+closing lines. The same command again starts nothing and says it again; a
+`--dry-run` says it before its list, and whether `--accept-incomplete` was
+given. Going on spends the experiment's budget on per-fixture counts that the
+keep rules cannot use, so it needs the user's approval; then add the flag to
+the same command, for that invocation only (it is not recorded, and the
+implementer kind refuses it). The driver prints one line saying the
+experiment has no verdict to reach and runs the rest as before. For R:
+
+```sh
+bash tests/evals/run-ab.sh "$HOME/ab-results/R" --kind plan-review --candidate-dir tests/evals/candidates/scope-review --session-model claude-opus-5-5 --run-cap 2 --runs 5 --cap 55 --reserve 0 --accept-incomplete
+```
+
+`--max-runs N` counts sessions: judging a stopped run again is not one.
 
 **The keep rules**, fixed before any run, over each experiment's counted
 valid runs. The threshold is 5 at five runs per cell (15 runs per arm on the

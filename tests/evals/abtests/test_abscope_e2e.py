@@ -143,10 +143,12 @@ write(os.path.join(ws, "progress.md"), "started\n")
 main = [said("Starting.", rid="m0")]
 subagents = {}
 brk = os.environ.get("STUB_BREAK", "")
-# "<break>@<fixture>/<arm>/<slot>/<attempt>" breaks only that attempt.
+# "<break>@<fixture>/<arm>/<slot>/<attempt>" breaks only that attempt; "*" as the attempt, every
+# attempt of that slot.
 if "@" in brk:
     brk, where = brk.split("@", 1)
-    if where != "%%s/%%s/%%d/%%d" %% (fixture, os.environ.get("EVAL_ARM"), slot, attempt):
+    if where not in ("%%s/%%s/%%d/%%d" %% (fixture, os.environ.get("EVAL_ARM"), slot, attempt),
+                     "%%s/%%s/%%d/*" %% (fixture, os.environ.get("EVAL_ARM"), slot)):
         brk = ""
 if kind == "plan-review":
     write(os.path.join(ws, "reports", "review-plan.md"), document)
@@ -220,15 +222,17 @@ for i in ids:
                     "severity": ("should-fix" if yes and req["kind"] == "plan-review" else None)})
 # FAULT: None answers well; "plugin" lists a plugin at start-up on every call (a judge that cannot
 # answer); "quote-first-run" answers its first three calls (one run's whole judging) with a quote
-# the document does not hold.
+# the document does not hold; "quote-until-<n>" does so up to its n-th call, counted over the log;
+# "plugin-after-<n>" lists a plugin from its (n+1)-th call on.
 plugins = []
 with open(LOG, "a") as f:
     f.write(json.dumps({"cost": COST, "ref": which, "kind": req["kind"], "keys": sorted(req)}) + "\n")
 with open(LOG) as f:
     calls = len(f.read().splitlines())
-if FAULT == "plugin":
+if FAULT == "plugin" or (FAULT and FAULT.startswith("plugin-after-") and calls > int(FAULT[len("plugin-after-"):])):
     plugins = [{"name": "cc-plugin-tips", "path": "builtin"}]
-elif FAULT == "quote-first-run" and calls <= 3:
+elif (FAULT == "quote-first-run" and calls <= 3) or (
+        FAULT and FAULT.startswith("quote-until-") and calls <= int(FAULT[len("quote-until-"):])):
     answers[0] = {"id": answers[0]["id"], "answer": True, "quote": "words the document never holds",
                   "severity": "should-fix" if req["kind"] == "plan-review" else None}
 json.dump({"model": MODEL, "cost_usd": COST, "startup": {"tools": [], "plugins": plugins, "mcp_servers": []},
@@ -481,9 +485,30 @@ class LostTranscript(unittest.TestCase):
 
 
 class JudgeCannotAnswer(unittest.TestCase):
-    """A judge that cannot answer stops the driver at the first run; a judging that fails on a quote does not."""
+    """A judge that cannot answer stops the driver at the first run without using up an attempt; a resume
+    judges that run again; a judging that fails on a quote does not stop."""
 
-    def test_a_judge_listing_a_plugin_stops_at_the_first_run_a_changed_pin_is_refused_and_an_unchanged_one_resumes(self):
+    def assert_judge_stop_message(self, out, d):
+        self.assertIn("stopped: the judge could not answer in the run %s" % d, out)
+        self.assertIn("the judge's rejections are in that run's judge_errors (%s)" % os.path.join(d, "metrics.json"),
+                      out)
+        # the stopped run uses none of its slot's attempts and is judged again, with no session
+        self.assertIn("the stopped run is kept and has used none of its slot's attempts: the next start judges it"
+                      " again before any other run, at the cost of judge calls only (at most 3 at the judge's"
+                      " cap), and starts no session for it", out)
+        self.assertNotIn("second attempt", out)
+        self.assertNotIn("once the cause is fixed", out)
+        # the CLI version is named among the pins, and the environment is resumable only apart from it
+        self.assertIn("that helps only when the cause was outside what the experiment pins: the login, a passing"
+                      " fault, or the environment apart from the CLI version", out)
+        self.assertIn("a fix that changes a pin (the CLI version, whichever binary PATH or CLAUDE_BIN finds; the"
+                      " judge's argument list, its built-in plugin list included; the rubric; an items file) is"
+                      " refused on resume", out)
+        self.assertIn("its completed runs stay readable with ab-compare.py, and a new experiment needs a new"
+                      " results directory and its own budget", out)
+        self.assertIn("a --dry-run of the same command shows which it is before any money is spent", out)
+
+    def test_a_judge_stop_uses_no_attempt_and_a_resume_judges_the_stopped_run_again_with_no_session(self):
         s = Stubs(self)
         results = s.results("results")
         s.set_judge("plugin")
@@ -501,33 +526,39 @@ class JudgeCannotAnswer(unittest.TestCase):
         self.assertIs(m["judge_cannot_answer"], True)
         self.assertEqual(m["judge_calls"], 3)
         self.assertTrue(all("startup lists plugins" in e for e in m["judge_errors"]), m["judge_errors"])
-        spent = Fraction(repr(runs[0]["session_cost"])) + 3 * Fraction(repr(JUDGE_COST))
-        self.assertEqual(abdriver.spent(results, abdriver.Budget(CONTRACT_FIXTURES["plan-review"], Fraction(3))),
-                         spent)
+        session_cost = Fraction(repr(runs[0]["session_cost"]))
+        budget = abdriver.Budget(CONTRACT_FIXTURES["plan-review"], Fraction(11, 4))
+        spent = session_cost + 3 * Fraction(repr(JUDGE_COST))
+        self.assertEqual(abdriver.spent(results, budget), spent)
         # the stop message, then the usual closing lines; the arms are kept for the resume
-        self.assertIn("stopped: the judge could not answer in the run %s" % d, out)
-        self.assertIn("judge_errors", out)
-        # it says what a resume can and cannot do, never that the same command always resumes
-        self.assertNotIn("once the cause is fixed", out)
-        self.assertIn("the same command resumes only when the cause was outside what the experiment pins", out)
-        self.assertIn("a fix that changes a pin (the judge's argument list, its built-in plugin list included;"
-                      " the rubric; an items file; the CLI version) is refused on resume", out)
-        self.assertIn("its completed runs stay readable with ab-compare.py, and a new experiment needs a new"
-                      " results directory and its own budget", out)
-        self.assertIn("a --dry-run of the same command shows which it is before any money is spent", out)
+        self.assert_judge_stop_message(out, d)
         stop = out.index("stopped: the judge could not answer")
         self.assertLess(stop, out.index("spent: %s" % abdriver.money(spent)))
         self.assertIn("compare: ", out[stop:])
         self.assertNotIn("clean up:", out)
-        # a dry run says so before its list
+        # the attempt awaits its judge: the slot has used no attempt
+        self.assertEqual(abdriver.slot_state(results, "sr-knob", "candidate", 1, True), ("awaiting", 1))
+        self.assertEqual(abdriver.exhausted_slots(results, 3, CONTRACT_FIXTURES["plan-review"], True), [])
+        # a dry run says so before its list, and lists the stopped run as judged again, not as a new run
         rc, out, err = s.run_ab(results, "--dry-run")
         self.assertEqual(rc, 0, out + err)
+        lines = out.splitlines()
         self.assertIn("judge: the judge could not answer in the run %s" % d, out)
-        self.assertLess(out.index("judge: the judge could not answer"), out.index("sr-knob candidate s1-a2"))
-        self.assertIn("this checkout's pins match the recorded ones", out)
+        self.assertIn("this checkout's pins match the recorded ones, so a start now judges it again as the judge is",
+                      out)
+        self.assertIn("judge again: sr-knob candidate s1-a1", lines)
+        self.assertNotIn("sr-knob candidate s1-a2", lines)
+        self.assertNotIn("sr-knob candidate s1-a1", lines)
+        self.assertLess(lines.index("judge again: sr-knob candidate s1-a1"), lines.index("sr-knob baseline s1-a1"))
+        self.assertLess(out.index("judge: the judge could not answer"), out.index("judge again: sr-knob"))
+        # its worst case (three judge calls at $0.25) is counted before the runs
+        self.assertIn("judge again: 1 stopped run(s); 1 of them fit under the cost limit if each costs its $0.75"
+                      " worst case (3 judge calls), counted before the runs", out)
+        fit = (Fraction(40) - spent - Fraction(3, 4)) // Fraction(11, 4)
+        self.assertIn("owed: 23 run(s); %d of them fit under the cost limit" % min(23, fit), out)
         self.assertEqual(len(s.runs()), 1)
         # a fix that changes a judge pin (here the rubric) is refused, naming the pin, by the dry run
-        # and by the resume, and starts nothing
+        # and by the resume, and starts nothing, not even a judging
         rubric = os.path.join(s.repo, "tests", "evals", "judge", "rubric.md")
         original = read(rubric)
         write(rubric, original + "\nOne more rule.\n")
@@ -539,25 +570,143 @@ class JudgeCannotAnswer(unittest.TestCase):
         self.assertEqual(len(s.runs()), 1)
         self.assertEqual(len(s.judgings()), 3)
         write(rubric, original)
-        # a working judge: the same command resumes, the stopped slot gets its second attempt
+        # the fixture repository is gone (the system temp directory was cleared): the scorer's saved files
+        fixture_repo = read(os.path.join(d, "repo-path.txt")).strip()
+        self.assertTrue(os.path.isdir(fixture_repo))
+        shutil.rmtree(fixture_repo)
+        # resumed with the judge still broken, twice: no session, judge calls only, the same stop, and
+        # nothing accumulates but the judge's cost
+        for n in (2, 3):
+            rc, out, err = s.run_ab(results)
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(len(s.runs()), 1, out)
+            self.assertNotRegex(out, r"(?m)^run: ")
+            self.assertEqual(len(s.judgings()), 3 * n)
+            self.assertIn("judge again: sr-knob candidate s1-a1 (no session; judge calls only)", out)
+            self.assertIn("the judge still could not answer; judge cost $0.04 added (3 call(s))", out)
+            self.assertIn("is not a git repository; deciding from the files saved in %s" % d, out)
+            self.assert_judge_stop_message(out, d)
+            self.assertFalse(os.path.exists(abdriver.attempt_dir(results, "sr-knob", "candidate", 1, 2)))
+            m = json.loads(read(os.path.join(d, "metrics.json")))
+            self.assertFalse(m["valid"])
+            self.assertIs(m["judge_cannot_answer"], True)
+            self.assertEqual(m["judge_calls"], 3 * n)
+            self.assertEqual(abdriver.slot_state(results, "sr-knob", "candidate", 1, True), ("awaiting", 1))
+            spent = session_cost + 3 * n * Fraction(repr(JUDGE_COST))
+            self.assertEqual(abdriver.spent(results, budget), spent)
+            self.assertIn("spent: %s" % abdriver.money(spent), out)
+            self.assertNotIn("clean up:", out)
+        # a working judge: the stopped attempt is judged and becomes valid, no new session for its slot,
+        # and the remaining runs follow
         s.set_judge(None)
         rc, out, err = s.run_ab(results)
         self.assertEqual(rc, 0, out + err)
         self.assertNotIn("the judge could not answer", out)
+        self.assertIn("judge again: sr-knob candidate s1-a1 (no session; judge calls only)", out)
+        self.assertIn("valid; judge cost $0.01 added (1 call(s))", out)
+        self.assertLess(out.index("judge again: sr-knob"), out.index("run: "))
         runs = s.runs()
-        self.assertEqual(len(runs), 25, out)
-        self.assertEqual(sorted(r["attempt"] for r in runs if (r["fixture"], r["arm"], r["slot"]) == first[:3]),
-                         [1, 2])
-        second = json.loads(read(os.path.join(abdriver.attempt_dir(results, "sr-knob", "candidate", 1, 2),
-                                              "metrics.json")))
-        self.assertTrue(second["valid"], second)
-        self.assertIs(second["judge_cannot_answer"], False)
+        self.assertEqual(len(runs), 24, out)  # exactly the number of slots
+        self.assertEqual([r["attempt"] for r in runs if (r["fixture"], r["arm"], r["slot"]) == first[:3]], [1])
+        self.assertFalse(os.path.exists(abdriver.attempt_dir(results, "sr-knob", "candidate", 1, 2)))
+        m = json.loads(read(os.path.join(d, "metrics.json")))
+        self.assertTrue(m["valid"], m)
+        self.assertIs(m["judge_cannot_answer"], False)
+        self.assertEqual(m["judge_calls"], 10)
+        judgings = s.judgings()
+        self.assertEqual(len(judgings), 9 + 24)
+        # the spent total is every session's and every judge call's cost, the failed judgings included
+        reported = sum((Fraction(repr(r["session_cost"])) for r in runs), Fraction(0)) \
+            + sum((Fraction(repr(j["cost"])) for j in judgings), Fraction(0))
+        self.assertEqual(abdriver.spent(results, budget), reported)
+        self.assertIn("spent: %s" % abdriver.money(reported), out)
         # and its dry run no longer warns
         rc, out, err = s.run_ab(results, "--dry-run")
         self.assertNotIn("the judge could not answer", out)
+        self.assertNotIn("judge again", out)
         rc, out, err = s.compare(results)
         self.assertEqual(verdict(out), "VERDICT: KEEP", out + err)
         self.assertEqual(rc, 0, out + err)
+
+    def test_a_stopped_run_judged_invalid_for_an_ordinary_reason_gets_its_slots_second_attempt(self):
+        s = Stubs(self)
+        results = s.results("results")
+        s.set_judge("plugin")
+        rc, out, err = s.experiment("planner", results, runs=1)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(s.runs()), 1, out)
+        d = abdriver.attempt_dir(results, "sp-knob", "candidate", 1, 1)
+        # the judge answers again, but with a quote the document does not hold: a document-level rejection
+        s.set_judge("quote-until-6")
+        rc, out, err = s.run_ab(results)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("judge again: sp-knob candidate s1-a1 (no session; judge calls only)", out)
+        self.assertIn("invalid (the judge's answer failed its mechanical checks in 3 call(s)); judge cost $0.04"
+                      " added (3 call(s))", out)
+        self.assertNotIn("is not a git repository", out)  # its fixture repository was still there
+        self.assertNotIn("the judge could not answer", out)
+        self.assertNotIn("used both attempts", out)
+        m = json.loads(read(os.path.join(d, "metrics.json")))
+        self.assertFalse(m["valid"])
+        self.assertIs(m["judge_cannot_answer"], False)
+        self.assertEqual(m["judge_calls"], 6)
+        self.assertEqual(len(m["judge_errors"]), 6)
+        self.assertTrue(all("quote not found" in e for e in m["judge_errors"][3:]), m["judge_errors"])
+        runs = s.runs()
+        self.assertEqual(len(runs), 9, out)  # the eight slots and the second attempt
+        self.assertEqual(sorted(r["attempt"] for r in runs if (r["fixture"], r["arm"], r["slot"])
+                                == ("sp-knob", "candidate", 1)), [1, 2])
+        self.assertLess(out.index("judge again: sp-knob"), out.index("run: sp-knob candidate s1-a2"))
+        second = json.loads(read(os.path.join(abdriver.attempt_dir(results, "sp-knob", "candidate", 1, 2),
+                                              "metrics.json")))
+        self.assertTrue(second["valid"], second)
+
+    def test_the_arms_are_kept_while_the_last_slots_run_awaits_its_judge(self):
+        s = Stubs(self)
+        results = s.results("results")
+        s.set_judge("plugin-after-7")  # the eighth run, the last slot, cannot be judged
+        rc, out, err = s.experiment("planner", results, runs=1)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(s.runs()), 8, out)
+        last = abdriver.attempt_dir(results, "sp-control", "candidate", 1, 1)
+        self.assertIn("stopped: the judge could not answer in the run %s" % last, out)
+        self.assertEqual(abdriver.owed_runs(results, 1, CONTRACT_FIXTURES["planner"], True), [])
+        self.assertNotIn("clean up:", out)  # judged again, it may still owe its slot a run
+        s.set_judge(None)
+        rc, out, err = s.run_ab(results)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(s.runs()), 8, out)
+        self.assertIn("judge again: sp-control candidate s1-a1", out)
+        self.assertIn("clean up: rm -rf -- ", out)
+
+    def test_a_judging_again_is_not_started_when_its_worst_case_does_not_fit(self):
+        s = Stubs(self)
+        results = s.results("results")
+        s.set_judge("plugin")
+        # a run's worst case is three judge calls ($0.75) at a $0 run cap: the first run fits a $0.75 limit
+        args = ("--kind", "planner", "--candidate-dir", CANDIDATES["planner"], "--session-model", SESSION_MODEL,
+                "--run-cap", "0", "--runs", "1", "--cap", "0.75", "--reserve", "0")
+        rc, out, err = s.run_ab(results, *args)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual((len(s.runs()), len(s.judgings())), (1, 3), out)
+        self.assertIn("stopped: the judge could not answer", out)
+        budget = abdriver.Budget(CONTRACT_FIXTURES["planner"], Fraction(3, 4))
+        spent = abdriver.spent(results, budget)
+        self.assertGreater(spent + Fraction(3, 4), Fraction(3, 4))
+        s.set_judge(None)
+        stop = ("INCOMPLETE for budget: %s spent; judging a stopped run again at its $0.75 worst case (3 judge"
+                " calls) would pass $0.75" % abdriver.money(spent))
+        rc, out, err = s.run_ab(results, "--dry-run")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("judge again: 1 stopped run(s); 0 of them fit", out)
+        self.assertIn(stop, out)
+        rc, out, err = s.run_ab(results)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(stop, out)
+        self.assertNotIn("judge again: sp-knob", out)
+        self.assertEqual((len(s.runs()), len(s.judgings())), (1, 3), out)
+        self.assertEqual(abdriver.spent(results, budget), spent)
+        self.assertEqual(abdriver.slot_state(results, "sp-knob", "candidate", 1, True), ("awaiting", 1))
 
     def test_a_judging_failed_on_a_quote_in_one_run_does_not_stop(self):
         s = Stubs(self)
@@ -577,6 +726,65 @@ class JudgeCannotAnswer(unittest.TestCase):
         rc, out, err = s.compare(results)
         self.assertEqual(verdict(out), "VERDICT: KEEP", out + err)
         self.assertEqual(rc, 0, out + err)
+
+
+class ExhaustedSlot(unittest.TestCase):
+    """A slot that has used both attempts leaves the experiment no verdict: the driver stops spending."""
+
+    def test_an_exhausted_slot_stops_the_driver_until_accept_incomplete(self):
+        s = Stubs(self)
+        results = s.results("results")
+        env = s.env(STUB_BREAK="lost-transcript@sp-knob/candidate/1/*")
+        rc, out, err = s.experiment("planner", results, env=env)
+        self.assertEqual(rc, 0, out + err)
+        got = [(r["fixture"], r["arm"], r["slot"], r["attempt"]) for r in s.runs()]
+        self.assertEqual(got, [("sp-knob", "candidate", 1, 1), ("sp-knob", "candidate", 1, 2)], out)
+        budget = abdriver.Budget(CONTRACT_FIXTURES["planner"], Fraction(11, 4))
+        spent = abdriver.spent(results, budget)
+        message = ["stopped: sp-knob candidate s1 has used both attempts (two invalid runs), so sp-knob/candidate"
+                   " cannot reach its 3 valid runs",
+                   "ab-compare.py will print INCOMPLETE for the whole experiment, whatever the remaining runs do",
+                   "spent so far: %s; the completed runs stay readable with ab-compare.py" % abdriver.money(spent),
+                   "going on needs --accept-incomplete"]
+        for line in message:
+            self.assertIn(line, out)
+        self.assertLess(out.index("run: sp-knob candidate s1-a2"), out.index("stopped: sp-knob candidate s1"))
+        self.assertIn("compare: ", out)
+        # the same command again starts nothing and says it again
+        rc, out, err = s.experiment("planner", results, env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(s.runs()), 2, out)
+        self.assertNotRegex(out, r"(?m)^run: ")
+        for line in message:
+            self.assertIn(line, out)
+        # a dry run says the same before its list, and whether the flag was given
+        for extra, said in (((), "--accept-incomplete: not given, so a start now starts no run"),
+                            (("--accept-incomplete",), "--accept-incomplete: given, so a start now carries on with"
+                                                       " the runs below")):
+            rc, out, err = s.run_ab(results, "--dry-run", *extra, env=env)
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("exhausted: sp-knob candidate s1 has used both attempts (two invalid runs)", out)
+            self.assertIn("ab-compare.py will print INCOMPLETE for the whole experiment", out)
+            self.assertIn(said, out)
+            self.assertLess(out.index(said), out.index("\nsp-knob baseline s1-a1\n"))
+            self.assertIn("owed: 23 run(s)", out)
+        self.assertEqual(len(s.runs()), 2)
+        # with --accept-incomplete it says once that there is no verdict to reach, and runs the rest
+        rc, out, err = s.experiment("planner", results, extra=("--accept-incomplete",), env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("accept-incomplete: sp-knob candidate s1 used both attempts, so this experiment has no"
+                      " verdict to reach; carrying on (--accept-incomplete)", out)
+        self.assertEqual(out.count("so this experiment has no verdict to reach"), 1)
+        self.assertNotIn("stopped:", out)
+        self.assertEqual(len(s.runs()), 25, out)
+        # it is not recorded: the next start without the flag stops again (nothing is owed now but the
+        # exhausted slot, so it starts nothing either way)
+        exp = json.loads(read(os.path.join(results, "experiment.json")))
+        self.assertNotIn("accept_incomplete", exp)
+        rc, out, err = s.compare(results)
+        self.assertEqual(rc, 3, out + err)
+        self.assertTrue(verdict(out).startswith("VERDICT: INCOMPLETE ("), out)
+        self.assertIn("sp-knob/candidate has 2 of 3 valid runs", verdict(out))
 
 
 class PilotAndSizing(unittest.TestCase):
@@ -730,7 +938,8 @@ class ReadmeCommands(unittest.TestCase):
         home = os.path.join(s.tmp, "home")
         os.makedirs(home)
         env = s.env(HOME=home)
-        seen = {"validate": 0, "smoke": 0, "run-ab": set(), "size-from": set(), "compare": set()}
+        seen = {"validate": 0, "smoke": 0, "run-ab": set(), "size-from": set(), "compare": set(), "accept": [],
+                "argv": {}}
         for cmd in cmds:
             argv = shlex.split(cmd)  # quotes kept literal as the shell would see them, $HOME unexpanded
             with self.subTest(cmd=cmd):
@@ -780,9 +989,22 @@ class ReadmeCommands(unittest.TestCase):
                     self.assertRegex(out, r"(?m)^runs per cell: (5|3|none)$")
                     shutil.rmtree(os.path.join(home, "ab-results", name))
                     seen["size-from"].add(name)
+                elif argv[:2] == ["bash", "tests/evals/run-ab.sh"] and "--accept-incomplete" in argv:
+                    # going on past an exhausted slot: an experiment's own command shown earlier, plus the flag
+                    self.assertEqual(argv[-1], "--accept-incomplete")
+                    self.assertEqual(argv[:-1], seen["argv"].get(results_name(argv[2])))
+                    # in a results directory of its own: the comparison commands above wrote a stand-in
+                    # experiment.json into the experiment's
+                    fresh = cmd.replace(argv[2], argv[2] + "-accept", 1)
+                    self.assertNotEqual(fresh, cmd)
+                    rc, out = self.shell(fresh + " --dry-run --repo " + shlex.quote(s.make_repo()), env)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn("owed: %d run(s)" % (8 * int(SETTINGS[results_name(argv[2])][5])), out)
+                    seen["accept"].append(results_name(argv[2]))
                 elif argv[:2] == ["bash", "tests/evals/run-ab.sh"]:
                     name = results_name(argv[2])
                     self.assertIn(name, SETTINGS)
+                    seen["argv"][name] = argv
                     kind, cand, model, run_cap, cap, runs, max_runs = SETTINGS[name]
                     self.assertEqual(
                         (flag(argv, "--kind"), flag(argv, "--candidate-dir"), flag(argv, "--session-model"),
@@ -810,6 +1032,7 @@ class ReadmeCommands(unittest.TestCase):
         self.assertEqual(seen["run-ab"], set(SETTINGS))
         self.assertEqual(seen["size-from"], set(SIZE_FROM))
         self.assertEqual(seen["compare"], set(SETTINGS))
+        self.assertEqual(seen["accept"], ["R"])
 
     def shell(self, cmd, env):
         p = subprocess.run(["bash", "-c", cmd], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,

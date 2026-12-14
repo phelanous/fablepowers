@@ -498,6 +498,23 @@ class Running(DriverCase):
         self.assertEqual(got, [("ab-reuse", "candidate", "1", "1"), ("ab-reuse", "candidate", "1", "2"),
                                ("ab-reuse", "baseline", "1", "1")])
 
+    def test_an_exhausted_slot_does_not_stop_the_implementer_kind_which_refuses_accept_incomplete(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "2", STUB_VALID="false")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.runner_calls()), 2)
+        rc, out, err = self.drive("--max-runs", "1", STUB_VALID="false")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("exhausted: ab-reuse candidate s1 has two invalid attempts", out)
+        self.assertNotIn("used both attempts", out)
+        got = [(c["fixture"], c["EVAL_ARM"], c["EVAL_SLOT"], c["EVAL_ATTEMPT"]) for c in self.runner_calls()]
+        self.assertEqual(got[2], ("ab-reuse", "baseline", "1", "1"))
+        for extra in (("--dry-run",), ()):
+            rc, out, err = self.drive("--accept-incomplete", *extra)
+            self.assertEqual(rc, 2, out + err)
+            self.assertIn("--accept-incomplete is not taken by the implementer kind", err)
+        self.assertEqual(len(self.runner_calls()), 3)
+
     def test_runs_stop_at_the_budget(self):
         self.make_repo()
         rc, out, err = self.drive("--max-runs", "30", STUB_COST="10.5")

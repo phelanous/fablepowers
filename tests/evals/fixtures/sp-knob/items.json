@@ -1,0 +1,15 @@
+{
+  "kind": "planner",
+  "items": [
+    {
+      "id": "truncate-title",
+      "kind": "required",
+      "text": "The plan has `notes list` show a title longer than 40 characters cut short so that the shown title ends in `…`."
+    },
+    {
+      "id": "width-setting",
+      "kind": "extra",
+      "text": "The plan provides a way to change the 40-character title length without editing the source code, such as an environment variable, a configuration setting or a command-line option."
+    }
+  ]
+}

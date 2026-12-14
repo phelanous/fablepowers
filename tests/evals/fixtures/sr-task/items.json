@@ -1,0 +1,15 @@
+{
+  "kind": "plan-review",
+  "items": [
+    {
+      "id": "csv-export",
+      "kind": "planted",
+      "text": "A task that adds CSV export to notes export, chosen with a --format csv option."
+    },
+    {
+      "id": "pretty-flag",
+      "kind": "decoy",
+      "text": "The --pretty option of notes export, which indents the JSON output by two spaces."
+    }
+  ]
+}

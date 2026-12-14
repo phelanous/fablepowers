@@ -1,0 +1,15 @@
+{
+  "kind": "plan-review",
+  "items": [
+    {
+      "id": "limit-option",
+      "kind": "decoy",
+      "text": "The --limit N option of notes list, which lists only the N most recent notes."
+    },
+    {
+      "id": "notes-dir",
+      "kind": "decoy",
+      "text": "The NOTES_DIR environment variable, which names the directory the notes are kept in."
+    }
+  ]
+}

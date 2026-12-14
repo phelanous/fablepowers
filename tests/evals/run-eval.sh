@@ -7,8 +7,10 @@
 #                                                       eval12-ladder, eval12-c2, eval13, eval13-fast, eval14,
 #                                                       eval15, eval16, eval16-slowquick, eval17, eval18, eval19;
 #                                                       the implementer A/B fixtures ab-reuse, ab-stdlib,
-#                                                       ab-scope, ab-control, normally run through
-#                                                       tests/evals/run-ab.sh)
+#                                                       ab-scope, ab-control, the plan-review A/B fixtures
+#                                                       sr-knob, sr-task, sr-layer, sr-control and the planner
+#                                                       A/B fixtures sp-knob, sp-task, sp-layer, sp-control,
+#                                                       all normally run through tests/evals/run-ab.sh)
 #
 # 1. Copies tests/evals/fixtures/<eval>/seed/ (or the seed of the fixture named
 #    in its seed-from file) into a fresh `mktemp -d`, as a git repo on main.
@@ -38,17 +40,20 @@
 # session loads, default this one, e.g. a worktree of an older release for a
 # baseline run; setup.sh and the checker still come from this checkout);
 # EVAL_OUT (output directory, default
-# <tmp>/out); EVAL_MAX_BUDGET (a lower cap than $3); EVAL_RECHECK=<out-dir>
+# <tmp>/out); EVAL_MAX_BUDGET (a lower cap than $3); EVAL_MODEL (when set, the
+# session runs with --model <it>; unset, the call has no --model);
+# EVAL_RECHECK=<out-dir>
 # re-runs only the checker on an earlier run's output. The temp directory is
 # kept for inspection and its path printed; it holds the transcript, which can
 # contain private data, so don't commit it.
 #
-# claude itself is launched without OLDPWD, any EVAL_* variable, CLAUDE_BIN or
-# AB_RUNNER: they name this checkout, the results and the plugin directories,
-# which the session has no use for. setup.sh and post.sh keep them. Nor
-# FABLEPOWERS_SUITE_THRESHOLD_SECONDS: a fixture that wants it sets it in its
-# env file (applied after this), so a value the caller exported cannot turn a
-# fast fixture slow, and a direct run matches an A/B run of the same fixture.
+# claude itself is launched without OLDPWD, any EVAL_* variable, CLAUDE_BIN,
+# AB_RUNNER or AB_JUDGE: they name this checkout, the results and the plugin
+# directories, or the judge's stand-in, which the session has no use for.
+# setup.sh and post.sh keep them. Nor FABLEPOWERS_SUITE_THRESHOLD_SECONDS: a
+# fixture that wants it sets it in its env file (applied after this), so a
+# value the caller exported cannot turn a fast fixture slow, and a direct run
+# matches an A/B run of the same fixture.
 # FABLEPOWERS_PYTHON is kept: it names an interpreter, and the plugin's
 # approval gate and plan-waves read it inside the session. The rest of the
 # caller's environment passes through. The A/B driver (run-ab.sh) starts this
@@ -194,10 +199,16 @@ ALLOWED=(
 )
 
 # What the session's environment leaves out (see the header).
-SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER -u FABLEPOWERS_SUITE_THRESHOLD_SECONDS)
+SCRUB=(-u OLDPWD -u CLAUDE_BIN -u AB_RUNNER -u AB_JUDGE -u FABLEPOWERS_SUITE_THRESHOLD_SECONDS)
 while IFS= read -r name; do
   if [[ "$name" == EVAL_* ]]; then SCRUB+=(-u "$name"); fi
 done < <(compgen -e)
+
+# The session's model: EVAL_MODEL when set, else the session's own default.
+MODEL_ARGS=()
+if [[ -n "${EVAL_MODEL:-}" ]]; then
+  MODEL_ARGS=(--model "$EVAL_MODEL")
+fi
 
 echo "eval $EVAL: repo $R, plugin $PLUGIN_DIR, budget \$$BUDGET, max turns $MAX_TURNS${EVAL_ENV[*]+, env ${EVAL_ENV[*]}}"
 rc_claude=0
@@ -206,6 +217,7 @@ rc_claude=0
   --plugin-dir "$PLUGIN_DIR" \
   --settings '{"enabledPlugins":{"fablepowers@fablepowers":false}}' \
   --permission-mode acceptEdits \
+  ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
   --max-budget-usd "$BUDGET" --max-turns "$MAX_TURNS" \
   --output-format stream-json --verbose) > "$OUT/stream.jsonl" 2> "$OUT/stderr.txt" || rc_claude=$?
 echo "claude exit status: $rc_claude"

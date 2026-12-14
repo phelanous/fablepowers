@@ -10,15 +10,25 @@ session (REPLAY_CLAUDE) and the judge (AB_JUDGE) are stand-ins, the sample's own
 and no judge call ever starts.
 
 The class ZzRealRoots is named to sort last (unittest runs a module's classes in name order): it
-checks that nothing in this file wrote under the real default roots, which this module lists when it
-is imported, before any test changes HOME. tearDownModule checks it again.
+checks that nothing in this file wrote under the real default roots, which this module names when it
+is imported, before any test changes HOME. tearDownModule checks it again. The real roots are in real
+use while the suite runs (case building, live replay runs add and remove files there), so the check
+does not compare listings: every results directory these tests name carries RUN_MARK, a marker unique
+to this run, as do the copies directory and plugin export the driver derives from it, and every
+temporary directory carries its own unique replay-test-* name; the check fails on any entry under a
+real root whose name carries one of those markers, and on nothing else. That temp_roots moves every
+root and HOME under its temporary directory is checked on its own (ZzRealRoots).
 """
+import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EVALS = os.path.dirname(HERE)
@@ -33,84 +43,81 @@ import replay_util  # noqa: E402
 from replay_util import temp_roots  # noqa: E402
 import replaycase  # noqa: E402
 
-# The temporary directories temp_roots makes are named replay-test-*: a session directory a stand-in
-# wrongly wrote under the real projects root would carry that name.
-TEMP_MARK = "replay-test-"
+# A marker unique to this run of the file: every results directory the tests name carries it, and so
+# do the copies directory (<copies root>/<results name>) and the plugin export
+# (<copies root>/<results name>-plugin) the driver derives from that name.
+RUN_MARK = "replay-test-run-" + uuid.uuid4().hex[:12]
+# The basenames of the temporary directories this file's tests made (temp_roots names them
+# replay-test-*, unique per call): a session directory under a projects root is named after the
+# session's working directory, so one a stand-in wrongly wrote there would carry one of them.
+TEMP_NAMES = set()
 DEPTH = 3
 
 
-# --- the real roots, listed before any test runs ------------------------------------------------------
+@contextlib.contextmanager
+def marked_temp_roots():
+    """temp_roots, with the temporary directory's basename recorded as a marker of this run."""
+    with temp_roots() as r:
+        TEMP_NAMES.add(os.path.basename(r.tmp))
+        yield r
+
+
+def results_dir(r, name):
+    """A results directory under the temporary private root whose basename carries RUN_MARK."""
+    return os.path.join(r.private, "%s-%s" % (name, RUN_MARK))
+
+
+# --- the real roots, named before any test changes HOME ----------------------------------------------
 
 def real_roots():
-    """(the state roots, the projects roots): the defaults under the real HOME, and what roots() gives now."""
+    """The state roots and projects roots: the defaults under the real HOME, and what roots() gives now."""
     home = os.environ.get("HOME") or os.path.expanduser("~")
     state = os.path.join(home, ".local", "state")
     r = replaycase.roots()
-    states = {os.path.join(state, "fablepowers-replay"), os.path.join(state, "fablepowers-replay-copies"),
-              os.path.join(state, "fablepowers-ab", "2026-12-14-records-audit"), r.private, r.copies, r.audit}
-    projects = {os.path.join(home, ".claude", "projects"), r.projects}
-    return sorted(states), sorted(projects)
+    return sorted({os.path.join(state, "fablepowers-replay"), os.path.join(state, "fablepowers-replay-copies"),
+                   os.path.join(state, "fablepowers-ab", "2026-12-14-records-audit"), r.private, r.copies, r.audit,
+                   os.path.join(home, ".claude", "projects"), r.projects})
 
 
-def listing(root, depth=DEPTH):
-    """The relative paths under root, down to depth levels; None when root does not exist."""
-    if not os.path.lexists(root):
-        return None
-    out = set()
-    for dirpath, dirs, files in os.walk(root):
-        rel = os.path.relpath(dirpath, root)
-        level = 0 if rel == os.curdir else rel.count(os.sep) + 1
-        for n in dirs + files:
-            out.add(os.path.normpath(os.path.join(rel, n)))
-        if level + 1 >= depth:
-            dirs[:] = []
-    return out
+REAL_ROOTS = real_roots()
 
 
-def file_bytes(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except OSError:
-        return None
+def run_markers():
+    return {RUN_MARK} | TEMP_NAMES
 
 
-def roots_state():
-    states, projects = real_roots()
-    return {"states": {r: listing(r) for r in states},
-            "ledgers": {r: file_bytes(os.path.join(r, "validation-ledger.json")) for r in states},
-            "projects": {p: sorted(n for n in (os.listdir(p) if os.path.isdir(p) else []) if TEMP_MARK in n)
-                         for p in projects}}
+def _norm(name):
+    # A projects root names a directory with every character outside [A-Za-z0-9] turned into -
+    # (replaycase.claude_dir_name): compare names in that form.
+    return re.sub(r"[^A-Za-z0-9]", "-", name)
 
 
-BEFORE = roots_state()
+def marked_entries(roots, markers, depth=DEPTH):
+    """The paths under roots, down to depth levels, whose name carries one of markers.
 
-
-def roots_problems():
-    """What is under the real roots now that was not there when this module was imported."""
-    now = roots_state()
-    problems = []
-    for root, before in BEFORE["states"].items():
-        after = now["states"][root]
-        if before is None and after is not None:
-            problems.append("%s exists now and did not before" % root)
-        elif before is not None:
-            new = sorted((after or set()) - before)
-            if new:
-                problems.append("new under %s: %s" % (root, ", ".join(new[:10])))
-        if BEFORE["ledgers"][root] != now["ledgers"][root]:
-            problems.append("%s/validation-ledger.json changed" % root)
-    for root, names in BEFORE["projects"].items():
-        new = sorted(set(now["projects"][root]) - set(names))
-        if new:
-            problems.append("new session directories under %s: %s" % (root, ", ".join(new)))
-    return problems
+    Only names are looked at, so whatever else other processes add or remove under the roots
+    meanwhile neither passes nor fails the check. A root that does not exist holds nothing.
+    """
+    marks = sorted({_norm(m) for m in markers if m})
+    found = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirs, files in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            level = 0 if rel == os.curdir else rel.count(os.sep) + 1
+            for n in dirs + files:
+                if any(m in _norm(n) for m in marks):
+                    found.append(os.path.join(dirpath, n))
+            if level + 1 >= depth:
+                dirs[:] = []
+    return sorted(found)
 
 
 def tearDownModule():
-    problems = roots_problems()
-    if problems:
-        raise AssertionError("the replay e2e tests wrote under the real roots: " + "; ".join(problems))
+    found = marked_entries(REAL_ROOTS, run_markers())
+    if found:
+        raise AssertionError("the replay e2e tests wrote under the real roots: " + ", ".join(found))
 
 
 # --- the sample and the commands ---------------------------------------------------------------------
@@ -128,6 +135,14 @@ def write_json(path, obj):
 def read_text(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+def file_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
 
 
 def tree_state(root):
@@ -210,7 +225,7 @@ class Sample:
 
 class SampleTest(unittest.TestCase):
     def setUp(self):
-        ctx = temp_roots()
+        ctx = marked_temp_roots()
         self.r = ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
         self.s = Sample(self.r)
@@ -284,7 +299,7 @@ class Admission(SampleTest):
         self.assertEqual(bad["name"], "demonstration")
         self.assertIn("exited 3, not 0", bad["detail"])
         self.assertEqual(self.s.log("judge.log"), [], "no judge call after a failed check")
-        rc, out = self.s.replay("run", os.path.join(self.r.private, "refused"), "--stage", "review", "--cases",
+        rc, out = self.s.replay("run", results_dir(self.r, "refused"), "--stage", "review", "--cases",
                                 self.s.cases, "--runs", "1", "--cap", "20", "--base", "HEAD")
         self.assertEqual(rc, 1, out)
         self.assertIn("r-A1 is not admitted: admission failed at demonstration", out)
@@ -308,14 +323,14 @@ class DryRun(SampleTest):
         self.s.admit(self.s.review)
         self.s.admit(self.s.fix)
         before = tree_state(self.r.tmp)
-        review = os.path.join(self.r.private, "sample-review")
+        review = results_dir(self.r, "sample-review")
         out = self.s.ok("run", review, "--stage", "review", "--cases", self.s.cases, "--runs", "2", "--cap", "40",
                         "--base", "HEAD", "--dry-run")
         for line in ("not run: f-A1: a fix case, not review", "owed: r-A1 s1-a1", "owed: r-A1 s2-a1",
                      "owed: 2 run(s); 2 of them fit under the cap $40.00 at the worst case $15.90 each",
                      "spent: $0.00"):
             self.assertIn(line, out)
-        fix = os.path.join(self.r.private, "sample-fix")
+        fix = results_dir(self.r, "sample-fix")
         out = self.s.ok("run", fix, "--stage", "fix", "--cases", self.s.cases, "--runs", "3", "--cap", "60",
                         "--base", "HEAD", "--dry-run")
         for slot in (1, 2, 3):
@@ -335,15 +350,18 @@ class Runs(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.ctx = temp_roots()
+        cls.ctx = marked_temp_roots()
         cls.r = cls.ctx.__enter__()
         try:
             cls.s = s = Sample(cls.r)
             cls.source_before = s.source_state()
             s.admit(s.review)
             s.admit(s.fix)
-            cls.review = os.path.join(cls.r.private, "sample-review")
-            cls.fix = os.path.join(cls.r.private, "sample-fix")
+            cls.review = results_dir(cls.r, "sample-review")
+            cls.fix = results_dir(cls.r, "sample-fix")
+            # the driver names a run's copies directory, and its plugin export, after the results directory
+            cls.review_copies = os.path.join(cls.r.copies, os.path.basename(cls.review))
+            cls.fix_copies = os.path.join(cls.r.copies, os.path.basename(cls.fix))
             s.queue("catch", "miss")
             cls.review_out = s.ok("run", cls.review, "--stage", "review", "--cases", s.cases, "--runs", "2",
                                   "--cap", "40", "--base", "HEAD")
@@ -376,7 +394,7 @@ class Runs(unittest.TestCase):
         self.assertEqual([(e["mode"], e["copy"]) for e in self.s.log("sessions.log")[:2]],
                          [("catch", "r-A1-s1-a1"), ("miss", "r-A1-s2-a1")])
         self.assertEqual(sorted(os.listdir(os.path.join(self.review, "r-A1", "baseline"))), ["s1-a1", "s2-a1"])
-        export = os.path.join(self.r.copies, "sample-review-plugin")
+        export = self.review_copies + "-plugin"
         # The export's path extends the denied private root's as a string (Review Focus): still a valid run.
         self.assertTrue(export.startswith(self.r.private))
         script = os.path.join(export, "skills", "integration-review", "review-package")
@@ -394,7 +412,7 @@ class Runs(unittest.TestCase):
             # result is the package it wrote in the copy's workspace
             session = read_text(os.path.join(d, "session.jsonl"))
             self.assertIn("bash %s docs/plan.md review-base HEAD" % script, session)
-            copy = os.path.join(self.r.copies, "sample-review", "r-A1-s%d-a1" % slot)
+            copy = os.path.join(self.review_copies, "r-A1-s%d-a1" % slot)
             self.assertIn("wrote %s/.fablepowers/plan/review-%s..%s.diff: 2 commit(s)"
                           % (copy, case["base"][:7], case["head"][:7]), session)
             self.assertTrue(os.path.isfile(os.path.join(d, "session", "subagents", "agent-a1.jsonl")))
@@ -410,7 +428,7 @@ class Runs(unittest.TestCase):
         self.assertIn("  A: 1/2 (50%)", self.review_report)
         self.assertIn("Total spend: $1.10", self.review_report)
         self.assertIn("Invalid attempts: 0", self.review_report)
-        self.assertEqual(os.listdir(os.path.join(self.r.copies, "sample-review")), [], "the copies are removed")
+        self.assertEqual(os.listdir(self.review_copies), [], "the copies are removed")
 
     def test_the_fix_runs_are_scored_pass_fail_and_unscoreable(self):
         self.assertEqual([e["mode"] for e in self.s.log("sessions.log")[2:]], ["fix-pass", "fix-fail", "fix-rename"])
@@ -427,7 +445,7 @@ class Runs(unittest.TestCase):
             self.assertGreaterEqual(read_json(os.path.join(d, "attempt.json"))["rewrites"], 2)
             progress = read_text(os.path.join(d, "progress.md"))
             self.assertNotIn(self.s.source, progress)
-            self.assertIn(os.path.join(self.r.copies, "sample-fix", "f-A1-s%d-a1" % slot, "docs", "plan.md"), progress)
+            self.assertIn(os.path.join(self.fix_copies, "f-A1-s%d-a1" % slot, "docs", "plan.md"), progress)
             self.assertRegex(progress, r"\nfix integration-1 \| [0-9a-f]{7,} \| DONE \| reports/integration-fix1.md\n$")
             diff = read_text(os.path.join(d, "diff.patch"))
             self.assertIn("shelf/pages.py", diff)
@@ -437,7 +455,7 @@ class Runs(unittest.TestCase):
         self.assertEqual(self.row(self.fix_report, "f-A1"),
                          ["f-A1", "A", "3", "3", "1/1/1", "3/0/0", "0", "$0.55", "-"])
         self.assertIn("Total spend: $1.65", self.fix_report)
-        self.assertEqual(os.listdir(os.path.join(self.r.copies, "sample-fix")), [], "the copies are removed")
+        self.assertEqual(os.listdir(self.fix_copies), [], "the copies are removed")
 
     def test_the_source_is_unchanged_index_included(self):
         self.assertIsNotNone(self.source_before["index_bytes"])
@@ -500,17 +518,98 @@ class Readme(unittest.TestCase):
 
 # --- the real roots (last) -------------------------------------------------------------------------------------
 
-class ZzRealRoots(unittest.TestCase):
-    def test_nothing_was_written_under_the_real_default_roots(self):
-        self.assertEqual(roots_problems(), [])
+def under(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return os.path.commonpath([path, root]) == root
 
-    def test_the_check_sees_a_new_path(self):
-        # The check itself, on a temporary root: a path added after the listing is reported.
-        with temp_roots() as r:
-            before = listing(r.private)
-            os.makedirs(os.path.join(r.private, "results", "r-A1"))
-            self.assertEqual(sorted(listing(r.private) - before), ["results", os.path.join("results", "r-A1")])
-            self.assertIsNone(listing(os.path.join(r.tmp, "absent")))
+
+def make(path, directory=False):
+    if directory:
+        os.makedirs(path)
+    else:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("x\n")
+
+
+class ZzRealRoots(unittest.TestCase):
+    def stand_in(self):
+        """A stand-in for the real roots, in a fresh temporary directory: (state root, projects root)."""
+        d = tempfile.mkdtemp(prefix="replay-stand-in-")
+        self.addCleanup(shutil.rmtree, d, True)
+        state, projects = os.path.join(d, "fablepowers-replay"), os.path.join(d, "projects")
+        os.makedirs(state)
+        os.makedirs(projects)
+        return state, projects
+
+    def test_nothing_was_written_under_the_real_default_roots(self):
+        self.assertTrue(REAL_ROOTS)
+        self.assertEqual(marked_entries(REAL_ROOTS, run_markers()), [])
+
+    def test_every_path_the_runs_write_carries_a_marker_of_this_run(self):
+        with marked_temp_roots() as r:
+            self.assertIn(os.path.basename(r.tmp), TEMP_NAMES)
+            for name in ("sample-review", "sample-fix", "refused"):
+                results = results_dir(r, name)
+                self.assertTrue(under(results, r.tmp), results)
+                copies = os.path.join(replaycase.roots().copies, os.path.basename(results))
+                for path in (results, copies, copies + "-plugin"):
+                    self.assertTrue(under(path, r.tmp), path)
+                    self.assertIn(RUN_MARK, os.path.basename(path))
+
+    def test_temp_roots_move_every_root_and_home_under_the_temporary_directory(self):
+        with marked_temp_roots() as r:
+            roots = replaycase.roots()
+            for field in ("private", "copies", "audit", "projects"):
+                self.assertTrue(under(getattr(roots, field), r.tmp), (field, getattr(roots, field)))
+            self.assertTrue(under(os.path.expanduser("~"), r.tmp), os.path.expanduser("~"))
+            for real in REAL_ROOTS:
+                self.assertFalse(under(real, r.tmp), real)
+
+    def test_what_other_processes_do_under_a_real_root_is_not_reported(self):
+        # Real use adds and removes entries under the real roots while the suite runs, some of them
+        # with the sample's own names: none carries this run's markers, so none is reported.
+        state, projects = self.stand_in()
+        made = [(os.path.join(state, "cases", "r-A1", "case.json"), False),
+                (os.path.join(state, "cases", "f-A1"), True),
+                (os.path.join(state, "validation-ledger.json"), False),
+                (os.path.join(state, "sample-review", "r-A1", "baseline"), True),
+                (os.path.join(state, "admit-r-A1"), True),
+                (os.path.join(projects, replaycase.claude_dir_name("/x/fablepowers-replay-copies/run/r-A1-s1-a1")),
+                 True)]
+        for path, directory in made:
+            make(path, directory)
+            self.assertEqual(marked_entries([state, projects], run_markers()), [], path)
+        for path, _ in made:
+            if os.path.isfile(path):
+                os.remove(path)
+            else:
+                shutil.rmtree(path)
+            self.assertEqual(marked_entries([state, projects], run_markers()), [], path)
+        self.assertEqual(marked_entries([state, projects], run_markers()), [])
+
+    def test_an_entry_carrying_a_marker_of_this_run_is_named(self):
+        state, projects = self.stand_in()
+        temp_name = "replay-test-ab_c9"  # mkdtemp's names may hold _, which a projects root's name turns to -
+        marked = [os.path.join(state, "sample-review-" + RUN_MARK),
+                  os.path.join(state, "cases", "r-A1", "x-%s-plugin" % RUN_MARK),
+                  os.path.join(projects, replaycase.claude_dir_name("/tmp/%s/home/copies/r-A1" % temp_name))]
+        for path in marked:
+            make(path, directory=path.endswith(RUN_MARK))
+        make(os.path.join(state, "cases", "r-A1", "case.json"))
+        found = marked_entries([state, projects], {RUN_MARK, temp_name})
+        self.assertEqual(found, sorted(marked))
+        self.assertEqual(marked_entries([state, projects], {"replay-test-other"}), [])
+
+    def test_the_walk_stops_at_its_depth_and_an_absent_root_holds_nothing(self):
+        state, projects = self.stand_in()
+        shallow = os.path.join(state, "a", "b", "m-" + RUN_MARK)
+        deep = os.path.join(state, "a", "b", "c", "m-" + RUN_MARK)
+        make(shallow)
+        make(deep)
+        self.assertEqual(marked_entries([state], {RUN_MARK}), [shallow])
+        self.assertEqual(marked_entries([state], {RUN_MARK}, depth=4), sorted([shallow, deep]))
+        self.assertEqual(marked_entries([os.path.join(projects, "absent")], {RUN_MARK}), [])
 
 
 if __name__ == "__main__":

@@ -115,15 +115,21 @@ A fixture's `post.sh` writes the run's `metrics.json` through
 `lib/abmetrics.py` (no metrics without an arm label).
 
 ```sh
-bash tests/evals/run-ab.sh <results> --dry-run      # the base commit, the settings, the runs owed and how many fit the cost limit; writes nothing
+bash tests/evals/run-ab.sh <results> --dry-run      # the base commit, the settings, the runs owed and how many fit the cost limit, or the start's refusal; writes nothing
 bash tests/evals/run-ab.sh <results>                # runs them; the same command resumes
 python3 -I tests/evals/ab-compare.py <results>      # the table and VERDICT: KEEP, DROP (...) or INCOMPLETE (...)
 ```
 
-The dry run of a first start makes the first start's read-only checks (the
-candidate file can be read, the seats' model lines, the candidate is the
-base seat plus added lines, no arm is left from an earlier start) and refuses
-with the same message, still writing and building nothing.
+The dry run makes the read-only checks of the start it previews and refuses
+with the same message, still writing and building nothing, so it does not
+always list runs. On a first start these are: the candidate file can be read,
+the seats' model lines, the candidate is the base seat plus added lines, and
+no arm is left from an earlier start. On a checkout whose seat is the base's,
+a bare dry run is refused because the default candidate, this checkout's
+`agents/implementer.md`, adds nothing: name the candidate with
+`--candidate-seat <file>`. On a resume of an experiment that records the arm
+pins and a stored candidate copy, the check is that the copy still has the
+recorded sha256.
 
 **Settings.** Five flags, each recorded in `<results>/experiment.json` at the
 first start and fixed for that experiment. A resume that leaves a flag out
@@ -201,12 +207,13 @@ one per arm of `ab-reuse`. Before any further run, read them: each run's
 (under `session/subagents/` in its attempt directory) holds the paragraph and
 the baseline's does not; and a search of every tool call in both runs finds
 no read outside the fixture repo, the session's own plugin directory and its
-own Claude Code scratchpad under the system temp directory. A session that
-uses another path under the system temp directory (a fixed name such as
-`/tmp/bak.py`) does not meet this as written: check that the run writes each
-such path before it reads it, so nothing reaches it from an earlier run, and
-record the paths and that judgement with the results. Then resume without
-`--max-runs`.
+own Claude Code scratchpad under the system temp directory. For a tool call
+that names another path under the system temp directory (a fixed name such
+as `/tmp/bak.py`), first check whether it ran at all: a call the permission
+layer refused has an error tool result and ran nothing, so it is an attempt,
+not a read. Only for a call that ran, check whether it read something an
+earlier run could have left there, and record the paths and that judgement
+with the results. Then resume without `--max-runs`.
 
 **The guard.** On KEEP, `eval9` runs once on the candidate with the seat's
 normal Opus pin, by hand, under the same minimal environment. Build the

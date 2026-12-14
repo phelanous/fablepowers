@@ -17,9 +17,12 @@
 # first start records these in experiment.json; the same command resumes an
 # interrupted experiment, and a resume giving another value is refused.
 # --dry-run prints the settings, lists the runs owed and how many fit under
-# the cost limit, and writes nothing. Each run starts with an environment the
-# driver builds from an allow-list; AB_PASS_ENV=NAME,NAME adds further
-# variables. Everything else is in tests/evals/lib/abdriver.py.
+# the cost limit, and writes nothing; it first makes the start's read-only
+# checks and refuses as the start would (so a bare dry run on a checkout whose
+# seat is the base's is refused: name --candidate-seat <file>). Each run
+# starts with an environment the driver builds from an allow-list;
+# AB_PASS_ENV=NAME,NAME adds further variables. Everything else is in
+# tests/evals/lib/abdriver.py.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

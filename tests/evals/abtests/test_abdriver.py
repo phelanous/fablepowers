@@ -1334,6 +1334,24 @@ class FirstStartDryRun(DriverCase):
         write(os.path.join(self.repo, "agents", "implementer.md"), FM_BASE)  # no added line
         self.assert_refused_like_the_start((), "does not differ from the base's agents/implementer.md")
 
+    def test_a_candidate_equal_to_the_base_is_refused_naming_the_candidate_seat_flag(self):
+        """The refusal says the way out, in the dry run and the real start alike."""
+        how = ("name the candidate with --candidate-seat <file> "
+               "(the default is this checkout's agents/implementer.md)")
+        for given in (False, True):
+            with self.subTest(given=given):
+                self.fresh()
+                write(os.path.join(self.repo, "agents", "implementer.md"), FM_BASE)
+                args = ()
+                if given:
+                    cand = os.path.join(self.tmp, "cand.md")
+                    write(cand, FM_BASE)
+                    args = ("--candidate-seat", cand)
+                self.assert_refused_like_the_start(args, how)  # dry run first, then the real start
+                rc, out, err = self.drive("--max-runs", "0", *args)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(how, err)
+
     def test_an_arm_left_without_an_experiment_is_refused(self):
         self.fresh()
         os.makedirs(os.path.join(self.arms, "baseline"))
@@ -1355,6 +1373,66 @@ class FirstStartDryRun(DriverCase):
         self.assertEqual(self.run_lines(out), expected_order())
         self.assertFalse(os.path.exists(self.results))
         self.assertFalse(os.path.exists(self.arms))
+
+
+class ResumeDryRun(DriverCase):
+    """A resume's dry run checks the stored candidate copy as the resume does, and writes nothing."""
+
+    def test_an_altered_stored_copy_is_refused_by_the_dry_run_with_the_resume_s_message(self):
+        self.make_repo()
+        rc, out, err = self.drive("--max-runs", "0")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.drive("--dry-run")  # the copy intact: the owed runs, as before
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.run_lines(out), expected_order())
+        self.assertIn("owed: 24 run(s)", out)
+        copy = os.path.join(self.results, "candidate-seat.md")
+        write(copy, CAND_SEAT + "edited\n")
+        candidate = os.path.join(self.arms, "candidate")
+        shutil.rmtree(candidate)  # a resume would rebuild it; the dry run must not
+        before = sorted(os.listdir(self.results))
+        rc, out, dry_err = self.drive("--dry-run")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the stored candidate seat %s has sha256" % copy, dry_err)
+        self.assertNotIn("Traceback", dry_err)
+        self.assertEqual(self.run_lines(out), [])
+        self.assertNotIn("owed:", out)
+        self.assertEqual(sorted(os.listdir(self.results)), before)
+        self.assertEqual(read(copy), CAND_SEAT + "edited\n")
+        self.assertFalse(os.path.exists(candidate))
+        rc, out, resume_err = self.drive("--max-runs", "1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(dry_err, resume_err)
+        self.assertFalse(os.path.exists(candidate))
+        self.assertEqual(self.runner_calls(), [])
+
+    def recorded(self, edit):
+        """A first start under a seat model, then experiment.json edited by edit(exp)."""
+        self.make_repo(seat=FM_BASE, cand=FM_CAND)
+        rc, out, err = self.drive("--max-runs", "0", "--seat-model", "sonnet")
+        self.assertEqual(rc, 0, err)
+        exp_path = os.path.join(self.results, "experiment.json")
+        exp = json.loads(read(exp_path))
+        edit(exp)
+        write(exp_path, json.dumps(exp))
+
+    def test_without_pins_the_dry_run_does_not_check_the_stored_copy(self):
+        def drop_pins(exp):
+            del exp["seat_sha256"], exp["baseline_tree_sha256"]
+        self.recorded(drop_pins)
+        write(os.path.join(self.results, "candidate-seat.md"), "edited\n")
+        rc, out, err = self.drive("--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(self.run_lines(out), expected_order())
+
+    def test_without_a_stored_copy_the_dry_run_does_not_check_one(self):
+        self.recorded(lambda exp: exp.pop("seat_copy"))
+        os.remove(os.path.join(self.results, "candidate-seat.md"))
+        rc, out, err = self.drive("--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(self.run_lines(out), expected_order())
 
 
 class CleanStart(DriverCase):

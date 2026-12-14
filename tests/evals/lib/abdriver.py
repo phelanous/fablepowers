@@ -403,7 +403,9 @@ def check_candidate(base_text, cand_text, seat_model):
                       "not found in order in the candidate"
                       % (SEAT, missing[0], base_lines[missing[0] - 1].decode("utf-8", "replace")))
     if len(cand_lines) <= len(base_lines):
-        raise Refused("the candidate seat does not differ from the base's %s by any added line" % SEAT)
+        raise Refused("the candidate seat does not differ from the base's %s by any added line; name "
+                      "the candidate with --candidate-seat <file> (the default is this checkout's %s)"
+                      % (SEAT, SEAT))
 
 
 # --- arms (continued) -----------------------------------------------------------------------
@@ -747,6 +749,8 @@ def drive(args):
     if not resuming:  # read-only, so a dry run refuses what the first start would
         seat_text = read_seat(settings["candidate_seat"] or os.path.join(repo, SEAT))
         check_first_start(repo, arms, base, seat_text, seat_model)
+    elif "seat_copy" in exp and all(isinstance(exp.get(k), str) for k in PINS):
+        stored_seat(results, exp)  # read-only, so a dry run refuses a stored copy the resume would
 
     if args.dry_run:
         owed = owed_runs(results, runs)

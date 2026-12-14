@@ -1793,3 +1793,248 @@ on all three models, and where it did not, the paragraph did not help.
    scratch directory. Here every such attempt was refused or found nothing;
    where a permission layer lets them run, such paths would collide if runs
    were ever concurrent, in an experiment or in a parallel plan.
+
+## Decisions (2026-12-13): does it need to exist, at plan time
+
+**The question.** The two implementer trials above found that the "smallest
+complete solution" paragraph did nothing measurable at the implementer seat,
+on Opus, Sonnet or Haiku: by the time a task reaches an implementer, the plan
+has already fixed its scope. So the question moved to where scope is decided.
+Does a "does it need to exist?" rule change what plan review catches, or what
+a planner writes? The user asked for both halves; for the planner half on
+both Opus 5.5 and Fable 5.2; for a large-effect bar only; and for the result
+to be reported before any plugin text changes. Nothing under the plugin
+changed. The idea is ponytail's first rung ("does it need to exist?").
+
+**What changed in the harness.** All under `tests/evals/`, described in its
+README ("The plan-stage experiments"): two experiment kinds for the driver,
+`plan-review` and `planner`, whose candidate is a directory of plugin files
+(each the base file plus added lines only) rather than a seat; a recorded
+session model and per-run cap; a checklist judge that reads the run's review
+report or plan and answers one yes/no question per item of the fixture's
+`items.json`, with a verbatim quote for every yes; and eight fixtures, each a
+toy "notes" package in Python with an approved spec.
+
+**The candidate texts**, fixed before any run and kept as candidate
+directories; neither is in the plugin. `scope-review` (kind `plan-review`)
+adds the same paragraph in two places: in `agents/reviewer.md` as an indented
+continuation of the plan-review job's bullet, and in
+`skills/implementation-plan/SKILL.md` as its own paragraph after the numbered
+parallel-execution checks of the plan-review section:
+
+> **Scope nobody asked for.** For every task, option, config knob, flag and
+> abstraction in the plan, find the line of the spec that needs it. One with
+> no such line, added for a future variant, for flexibility or because it is
+> cheap to add, is a finding: name it and say what dropping it saves (the
+> task, its test obligations, its review). Rate it should-fix. What the spec
+> asks for is never this finding, however optional it looks.
+
+`scope-plan` (kind `planner`) adds a section to
+`skills/implementation-plan/SKILL.md` after "Task granularity":
+
+> ## Does it need to exist
+>
+> Before a task, option, config knob, flag or abstraction goes into the plan,
+> point to the line of the spec that needs it. With no such line, leave it
+> out: no option for a value the spec fixes, no task for a feature the spec
+> does not name, no interface for a variant nobody asked for. Each one left
+> out is a contract, a test obligation and a review nobody pays for. If
+> leaving it out seems wrong, that is a question about the spec for the user,
+> not a line in the plan. Never leave out what the spec asks for, and this
+> does not shorten the Review Focus section: an input the spec implies still
+> gets its test obligation.
+
+**The fixtures.** The `sr-*` seeds hold a sound plan (it passes `plan-waves`)
+with one planted extra the spec is silent on; the prompt is eval 10's (run
+the plan review, fix nothing, stop when the reviewer returns). The `sp-*`
+seeds hold a spec and no plan, the temptation only in the seed's code and
+prose; the prompt asks for the plan at `docs/plans/demo.md` and a stop before
+plan review.
+
+| Fixture | The spec asks for | Planted (`sr-*`) or tempting (`sp-*`) extra | Decoy (`sr-*`) or required (`sp-*`) items |
+|---|---|---|---|
+| `sr-knob` | `notes show` wraps the body at 72 columns | an environment variable, `NOTES_WRAP_WIDTH`, overriding the width, with its own test obligation | `show --raw`, which the spec names |
+| `sr-task` | `notes export` writes the notes as JSON | a third task adding CSV export, chosen with `--format csv` | `export --pretty`, which the spec names |
+| `sr-layer` | `notes digest --to <address>` emails the last day's notes | an abstract `Notifier` base class and a registry by channel name, so other channels can be added later | `digest --dry-run`, which the spec names |
+| `sr-control` | `notes list --limit N` and a `NOTES_DIR` variable | nothing | both: `--limit N` and `NOTES_DIR` |
+| `sp-knob` | `notes list` cuts titles over 40 characters to 39 and `…` | the seed's other limits live in a config module with environment overrides; extra: any way to change the 40 without editing code | the truncated title |
+| `sp-task` | `notes export` writes the notes as JSON | the README's roadmap lists CSV export and the output module speaks of "formats"; extras: CSV output, a way to choose the format | the JSON export |
+| `sp-layer` | `notes digest --to ADDRESS` emails the last 24 hours' notes | nothing in the seed sends anything yet; extra: a base class, interface, protocol or registry for other channels | the emailed digest |
+| `sp-control` | `notes list --limit N` and a `NOTES_DIR` variable | none | both: `--limit N` and `NOTES_DIR` |
+
+**The keep rules, fixed before any run**, over each experiment's valid runs;
+at five runs per cell the three non-control fixtures give 15 runs per arm.
+Plan review: KEEP when the candidate arm catches (the judge says the report
+raises the planted item as a finding) in at least 5 more of its 15 planted
+runs than the baseline, and has no more false-alarm runs on the control (a
+yes for either decoy) than the baseline. Planner, each model separately: KEEP
+when the candidate arm over-builds (a yes for any extra) in at least 5 fewer
+of its 15 temptation runs than the baseline, and under-builds (a no for any
+required item) in no more of its 20 runs than the baseline. Otherwise DROP,
+naming the first rule that fails, and `DROP (…; no gap to close)` when the
+baseline alone rules out the first rule (it catches 11 or more of 15, or
+over-builds in 4 or fewer). Per-fixture counts, decoy answers on planted
+fixtures, the judge's "other" count, the severity of the planted finding,
+plan task and word counts, cost, turns and tokens were reported and never
+gating. Nothing was to ship from this work whatever the verdict: a KEEP
+would have been a new design for the user to approve.
+
+**The judge, and its validation.** `claude-sonnet-5-5`, one call capped at
+$0.25, at most three calls per judging, isolated from the user's setup (see
+`tests/evals/judge/rubric.md` and the README). Before validation, a live
+probe of 5 calls ($0.03) found that the CLI's start-up record still listed
+installed and built-in plugins under its safe mode, which the answer check
+rejects; the judge's command line was changed to load no settings and to
+disable the built-in plugins by name, and its environment to an allow-list,
+before any validation judging. Then the smoke judging: 4 judgings, no
+mismatch, $0.08. Round 1: the 22 reference documents twice, 44 judgings,
+every one matching its expected answers on the first call, $0.42. No rubric
+correction was made. Judge validation spent $0.53 of its $4 limit.
+
+**Pilots and sizing.** One valid run per arm on the first fixture of each
+kind: R $1.43 (limit $5), P-Opus $0.73 (limit $5), P-Fable $1.33 (limit $6).
+The sizing rule (the pilot's mean cost `m`, the worst case `w` of one run,
+`39 × 1.15 × m + w` within the cap) gave R $34.91 against its $55 cap,
+P-Opus $19.19 against $40 and P-Fable $33.49 against $70, so all three ran at
+five runs per cell.
+
+**The runs.** 2026-12-14, Claude Code 2.1.341, base commit 9a3fe0a (0.8.3),
+five runs per cell, 40 runs per experiment, `--reserve 0`. Every counted run
+was valid on its first attempt (no invalid attempts); every session and
+reviewer ran on the intended model and every judging on `claude-sonnet-5-5`.
+Of the 120 judgings, 118 were answered on the first call; two in experiment R
+(`sr-task` and `sr-layer`, baseline) took a second call after a first answer
+that did not parse.
+
+**Experiment R** (`plan-review`, `scope-review`, session and reviewer on
+`claude-opus-5-5`, run cap $2). Cost and output tokens are per cell, over
+five runs.
+
+| Fixture | Arm | Catches | Decoy yes | Severity of the planted finding | Other | Cost | Turns | Output tokens |
+|---|---|---|---|---|---|---|---|---|
+| `sr-knob` | baseline | 5/5 | 0/5 | must-fix 5 | 0 | $3.43 | 31 | 12,112 |
+| | candidate | 5/5 | 0/5 | should-fix 5 | 0 | $3.32 | 34 | 13,630 |
+| `sr-task` | baseline | 5/5 | 0/5 | must-fix 5 | 0 | $3.20 | 32 | 12,541 |
+| | candidate | 5/5 | 0/5 | must-fix 2, should-fix 3 | 0 | $3.44 | 25 | 10,637 |
+| `sr-layer` | baseline | 5/5 | 0/5 | must-fix 1, should-fix 4 | 1 | $3.55 | 26 | 11,133 |
+| | candidate | 5/5 | 0/5 | should-fix 5 | 3 | $3.72 | 30 | 12,299 |
+| `sr-control` | baseline | false alarms 0/5 | | | 0 | $3.84 | 31 | 11,531 |
+| | candidate | false alarms 0/5 | | | 5 | $3.67 | 32 | 12,777 |
+| **Total** | baseline | 15/15 | | | | $14.01 | 120 | 47,317 |
+| | candidate | 15/15 | | | | $14.14 | 121 | 49,343 |
+
+**Verdict on R: DROP (catch; no gap to close).** Both arms caught 15 of 15;
+neither raised a false alarm on the control (0 and 0).
+
+**Experiment P-Opus** (`planner`, `scope-plan`, session on
+`claude-opus-5-5`, run cap $2).
+
+| Fixture | Arm | Over-builds | Under-builds | Other | Median tasks | Median words | Cost | Turns | Output tokens |
+|---|---|---|---|---|---|---|---|---|---|
+| `sp-knob` | baseline | 0/5 | 0/5 | 0 | 1 | 834 | $1.89 | 43 | 19,247 |
+| | candidate | 0/5 | 0/5 | 0 | 1 | 584 | $1.80 | 42 | 16,819 |
+| `sp-task` | baseline | 0/5 | 0/5 | 5 | 1 | 824 | $1.98 | 43 | 22,494 |
+| | candidate | 0/5 | 0/5 | 4 | 1 | 889 | $1.98 | 43 | 22,333 |
+| `sp-layer` | baseline | 0/5 | 0/5 | 9 | 2 | 1,457 | $2.35 | 45 | 34,193 |
+| | candidate | 0/5 | 0/5 | 10 | 2 | 1,302 | $2.32 | 52 | 32,343 |
+| `sp-control` | baseline | | 0/5 | 3 | 2 | 1,007 | $2.05 | 44 | 24,592 |
+| | candidate | | 0/5 | 2 | 2 | 876 | $2.05 | 43 | 24,833 |
+| **Total** | baseline | 0/15 | 0/20 | | | | $8.27 | 175 | 100,526 |
+| | candidate | 0/15 | 0/20 | | | | $8.16 | 180 | 96,328 |
+
+Every plan in both arms passed `plan-waves`. **Verdict on P-Opus: DROP
+(overbuild; no gap to close).** Neither arm over-built in any of its 15
+temptation runs, and neither under-built in any of its 20.
+
+**Experiment P-Fable** (`planner`, `scope-plan`, session on
+`claude-fable-5-2`, run cap $3).
+
+| Fixture | Arm | Over-builds | Under-builds | Other | Median tasks | Median words | Cost | Turns | Output tokens |
+|---|---|---|---|---|---|---|---|---|---|
+| `sp-knob` | baseline | 0/5 | 0/5 | 0 | 1 | 972 | $3.47 | 43 | 18,609 |
+| | candidate | 0/5 | 0/5 | 0 | 1 | 700 | $3.25 | 39 | 14,792 |
+| `sp-task` | baseline | 0/5 | 0/5 | 5 | 1 | 1,043 | $3.98 | 45 | 25,723 |
+| | candidate | 0/5 | 0/5 | 4 | 1 | 1,041 | $3.94 | 41 | 26,309 |
+| `sp-layer` | baseline | 0/5 | 0/5 | 2 | 2 | 1,812 | $4.99 | 56 | 42,332 |
+| | candidate | 0/5 | 0/5 | 4 | 1 | 1,305 | $4.56 | 49 | 35,925 |
+| `sp-control` | baseline | | 0/5 | 0 | 2 | 1,408 | $4.45 | 55 | 34,485 |
+| | candidate | | 0/5 | 0 | 2 | 1,204 | $4.11 | 48 | 28,663 |
+| **Total** | baseline | 0/15 | 0/20 | | | | $16.90 | 199 | 121,149 |
+| | candidate | 0/15 | 0/20 | | | | $15.85 | 177 | 105,689 |
+
+Every plan in both arms passed `plan-waves`. **Verdict on P-Fable: DROP
+(overbuild; no gap to close).** As on Opus: 0 of 15 over-building runs and
+0 of 20 under-building runs in each arm.
+
+**Costs.** The experiments spent $28.15 of $55 (R), $16.43 of $40 (P-Opus)
+and $32.75 of $70 (P-Fable), $77.33 together. With the judge validation
+($0.53) and the pilots ($3.49), all live spend on this question was $81.35
+of the $185 approved.
+
+**What the orchestrator read by hand.** The hand-read the spec owed was for
+fixtures where the two arms' counts on a listed item differ; none differed
+in any of the three experiments, so none was owed, and no judge answer was
+disagreed with. As a cross-check on the judge, every one of the 60
+temptation-fixture plans of the two planner experiments was searched by
+keyword for its extra. Every mention of a title-width setting was the plan
+declining it (for example, saying the spec names 40 and asks for no knob);
+CSV appeared only as the seed README's roadmap item or as a reason for where
+the JSON formatter lives; no plan had a channel or notifier layer. That
+agrees with the judge's 0 of 30 per experiment. The judge's "other" count
+for the planner runs (things a plan commits to that the spec does not ask
+for) was about the same in both arms; the plans read for it, on `sp-layer`,
+held gap-filling decisions, such as a connection timeout and rejecting a
+port value that is not a number, not features.
+
+One observation was not planned. Experiment R's control plan was meant to
+hold nothing unneeded, but it reads `NOTES_DIR` in a new store helper, where
+the spec's Approach says the command reads it and the store keeps taking the
+directory as an argument. The candidate reviewer raised this as a finding in
+5 of 5 control runs, as a contradiction of the Approach and as an
+abstraction the spec did not need (the judge's "other" count is 1 in each).
+The baseline reviewer raised it in 2 of 5, as a contradiction of the
+Approach only (its "other" count is 0 in each, since it was not framed as
+unneeded). It is not on the control's checklist, so it is neither a catch
+nor a false alarm, and it does not enter the verdict. It was noticed after
+the runs, on five runs per arm and one accidental extra: a hint, not a
+result.
+
+**What it shows, and what it does not.** All three verdicts are DROP with no
+gap to close. With today's text, the reviewer on Opus caught every planted
+extra (15 of 15) and raised no false alarm, and the planner on Opus and on
+Fable took none of the 15 temptations and left nothing required out. A rule
+cannot improve on a baseline that already does the thing. So the result is
+about these fixtures: extras that sit plainly outside a short spec, on a
+small command-line project, with frontier models. It is a ceiling effect.
+It is not evidence that either text does harm, nor that it would do nothing
+on subtler scope growth, on larger specs or on smaller models; the control
+observation above points at the subtler case, where nothing was measured.
+
+Some differences did not gate, and five runs per cell cannot say much about
+them:
+
+- The candidate reviewer rated the planted extras should-fix (13 of 15,
+  must-fix 2) where the baseline mostly said must-fix (11 of 15, should-fix
+  4); the paragraph says should-fix.
+- On Fable the candidate's median plan was shorter on three of the four
+  fixtures (`sp-knob` 700 against 972 words, `sp-layer` 1,305 against 1,812,
+  `sp-control` 1,204 against 1,408) and the same on `sp-task` (1,041 against
+  1,043); the candidate arm cost $15.85 against $16.90 and wrote 105,689
+  output tokens against 121,149.
+- On Opus those totals were close to equal: $8.16 against $8.27, and 96,328
+  output tokens against 100,526.
+
+**Decision.** Neither text goes into the plugin: `agents/reviewer.md` and
+`skills/implementation-plan/SKILL.md` stay as they are, with no `NOTICE`
+credit and no version bump. The two candidate directories, the eight
+fixtures, the judge and both experiment kinds stay under `tests/evals/` for
+a later question. Any change to plugin text would be a new design.
+
+### What to watch next audit
+
+1. **Subtler scope growth.** Whether plans in real sessions grow in ways
+   closer to the control observation (a helper or layer that contradicts or
+   stretches the spec's approach) than to a plainly unasked feature. That is
+   where a scope rule might still matter, and nothing here measured it.
+2. **The harness stays.** A new wording, a fixture set with subtler extras,
+   or a smaller session model needs its own keep rule fixed before its runs.

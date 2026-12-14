@@ -771,6 +771,22 @@ through `run-ab.sh` with the real fixtures, candidates, scorer, judge module
 and comparison tool, stand-ins only for the session and the judge, and runs
 every command of this section in its dry-run or stand-in form.
 
+**Result (2026-12-14): DROP on all three (no gap to close).** The judge
+passed validation on its first round (44 judgings of the 22 references, all
+matching, no rubric correction). Then R, P-Opus and P-Fable ran 40 valid
+runs each, five per cell, on Claude Code 2.1.341 against base commit 9a3fe0a
+(0.8.3), with no invalid attempts; $77.33 for the three ($28.15, $16.43,
+$32.75), $81.35 with the judge validation and the pilots. R:
+`DROP (catch; no gap to close)`, both arms catching 15 of 15 with no false
+alarm on the control. P-Opus and P-Fable: `DROP (overbuild; no gap to
+close)`, neither arm over-building in any of its 15 temptation runs or
+under-building in any of its 20 runs. The baseline already did what the
+rules ask on these fixtures, so neither text was put in the plugin; the
+candidates, fixtures, judge and both kinds stay for a later question. The
+tables, the hand-read and what the result does and does not show are in
+`docs/rationale.md` (Decisions 2026-12-13: does it need to exist, at plan
+time).
+
 ## Offline checker tests
 
 ```sh

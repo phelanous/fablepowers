@@ -483,7 +483,7 @@ class LostTranscript(unittest.TestCase):
 class JudgeCannotAnswer(unittest.TestCase):
     """A judge that cannot answer stops the driver at the first run; a judging that fails on a quote does not."""
 
-    def test_a_judge_listing_a_plugin_stops_at_the_first_run_and_the_same_command_resumes(self):
+    def test_a_judge_listing_a_plugin_stops_at_the_first_run_a_changed_pin_is_refused_and_an_unchanged_one_resumes(self):
         s = Stubs(self)
         results = s.results("results")
         s.set_judge("plugin")
@@ -507,7 +507,14 @@ class JudgeCannotAnswer(unittest.TestCase):
         # the stop message, then the usual closing lines; the arms are kept for the resume
         self.assertIn("stopped: the judge could not answer in the run %s" % d, out)
         self.assertIn("judge_errors", out)
-        self.assertIn("once the cause is fixed, the same command resumes the experiment", out)
+        # it says what a resume can and cannot do, never that the same command always resumes
+        self.assertNotIn("once the cause is fixed", out)
+        self.assertIn("the same command resumes only when the cause was outside what the experiment pins", out)
+        self.assertIn("a fix that changes a pin (the judge's argument list, its built-in plugin list included;"
+                      " the rubric; an items file; the CLI version) is refused on resume", out)
+        self.assertIn("its completed runs stay readable with ab-compare.py, and a new experiment needs a new"
+                      " results directory and its own budget", out)
+        self.assertIn("a --dry-run of the same command shows which it is before any money is spent", out)
         stop = out.index("stopped: the judge could not answer")
         self.assertLess(stop, out.index("spent: %s" % abdriver.money(spent)))
         self.assertIn("compare: ", out[stop:])
@@ -517,7 +524,21 @@ class JudgeCannotAnswer(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertIn("judge: the judge could not answer in the run %s" % d, out)
         self.assertLess(out.index("judge: the judge could not answer"), out.index("sr-knob candidate s1-a2"))
+        self.assertIn("this checkout's pins match the recorded ones", out)
         self.assertEqual(len(s.runs()), 1)
+        # a fix that changes a judge pin (here the rubric) is refused, naming the pin, by the dry run
+        # and by the resume, and starts nothing
+        rubric = os.path.join(s.repo, "tests", "evals", "judge", "rubric.md")
+        original = read(rubric)
+        write(rubric, original + "\nOne more rule.\n")
+        for extra in (("--dry-run",), ()):
+            rc, out, err = s.run_ab(results, *extra)
+            self.assertEqual(rc, 1, out + err)
+            self.assertIn("the judge's pins in this checkout differ from the recorded ones (rubric_sha256)",
+                          out + err)
+        self.assertEqual(len(s.runs()), 1)
+        self.assertEqual(len(s.judgings()), 3)
+        write(rubric, original)
         # a working judge: the same command resumes, the stopped slot gets its second attempt
         s.set_judge(None)
         rc, out, err = s.run_ab(results)

@@ -519,6 +519,25 @@ class RealWrapper(Base):
         extra = set(env) - set(abjudge.JUDGE_ENV) - {"PWD"}
         self.assertFalse([k for k in extra if not k.startswith("LC_")], env)
 
+    def test_the_names_listed_in_ab_pass_env_do_not_reach_the_judge(self):
+        # Documented (README, The judge): AB_PASS_ENV's names reach the session, not the judge, so
+        # a login or proxy that needs such a variable cannot serve the judge. Changing this is a
+        # deliberate change of the judge's environment.
+        listed = {"ANTHROPIC_API_KEY": "dummy-not-a-key", "ANTHROPIC_BASE_URL": "http://127.0.0.1:9",
+                  "HTTPS_PROXY": "http://127.0.0.1:9", "CLAUDE_CODE_USE_BEDROCK": "1",
+                  "NODE_EXTRA_CA_CERTS": "/nonexistent/ca.pem", "STUB_SETTING": "x"}
+        caller = dict(listed, AB_PASS_ENV=",".join(sorted(listed)), HOME=self.tmp)
+        write(self.canned, stream(self.reply()))
+        with mock.patch.dict(os.environ, caller):
+            r = abjudge.judge(self.fixture(SR_ITEMS), SPEC, DOC, PLAN)
+            direct = abjudge.judge_env(self.tmp)
+        self.assertTrue(r["ok"], r["errors"])
+        env = self.recorded()["env"]
+        for name in sorted(listed) + ["AB_PASS_ENV"]:
+            self.assertNotIn(name, env)
+            self.assertNotIn(name, direct)
+        self.assertEqual(env.get("HOME"), self.tmp)
+
     def test_judge_env_names_are_the_drivers_run_names(self):
         import abdriver
         driver_own = {"CLAUDE_BIN", "FABLEPOWERS_PYTHON", "FABLEPOWERS_BASH", "AB_JUDGE"}

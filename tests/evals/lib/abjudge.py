@@ -76,7 +76,9 @@ SYSTEM_PROMPT = ("You are a checklist judge. The user message holds a rubric and
 # disabled by name (disabling one that is not active is harmless). A built-in plugin this list
 # does not name, a plugin synced from the account, or another CLI version can still be listed at
 # start-up: every answer is then rejected, validate stops at once and the A/B driver stops at
-# that run (the failure is closed and cheap, never a wrong count).
+# that run (the failure is closed and cheap, never a wrong count). The list is part of JUDGE_ARGV,
+# which an experiment pins: updating it applies to new experiments, and an experiment already
+# started refuses to resume under the changed list.
 BUILTIN_PLUGINS = (
     "cc-plugin-agents-md",
     "cc-plugin-buddy",
@@ -129,8 +131,10 @@ JUDGE_ARGV = [
 # The real call's environment: these names when the caller has them, the LC_* names, and PWD
 # (the fresh directory); nothing else of the caller's (no CLAUDE_CODE_*, AB_*, EVAL_*, no
 # CLAUDE_BIN), so the judge starts alike from validate, from a Claude Code session and from the
-# A/B driver. The same names the driver hands a run (abdriver.ALLOWED_ENV) minus the driver's own
-# pass-throughs; the two are separate programs, and a test checks that they agree.
+# A/B driver. These are the fixed names of the driver's allow-list (abdriver.ALLOWED_ENV) minus
+# the driver's own pass-throughs (a test checks that they agree); the names listed in AB_PASS_ENV
+# reach the session, never the judge, so the judge needs a login the CLI finds from HOME or
+# CLAUDE_CONFIG_DIR alone.
 JUDGE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "TZ",
              "CLAUDE_CONFIG_DIR")
 JUDGE_ENV_PREFIXES = ("LC_",)

@@ -282,7 +282,8 @@ line if you use one. The run is capped at $3, like any `run-eval.sh` run.
   to the runner: a provider, proxy or API-key variable, or a test stub's
   settings. A login kept in the configuration directory needs none. A name
   that is not a valid variable name, or that starts with `EVAL_`, is a usage
-  error.
+  error. These names never reach the plan-stage judge (see **The judge**
+  below).
 - The clean start is not a sandbox: the plugin directory is on the
   session's command line, the other arm sits beside it, your user settings,
   plugins and MCP servers still load, and the file-read tool is unconfined.
@@ -472,11 +473,15 @@ files not loaded, and the rubric and request on standard input; the
 argument list is `abjudge.JUDGE_ARGV`, recorded as `judge.argv`. Its
 environment is built from an allow-list (`abjudge.JUDGE_ENV`: `PATH`,
 `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, the `LC_*` names, `TERM`,
-`TMPDIR`, `TZ` and `CLAUDE_CONFIG_DIR`, the same names the driver hands a
-run, plus `PWD` set to the fresh directory); nothing else of the caller's reaches it
-(no `CLAUDE_CODE_*`, `AB_*` or `EVAL_*` name, not `CLAUDE_BIN`), so the
-judge starts alike from `validate`, from inside a Claude Code session and
-from the driver. Two of its
+`TMPDIR`, `TZ` and `CLAUDE_CONFIG_DIR`, plus `PWD` set to the fresh
+directory); nothing else of the caller's reaches it (no `CLAUDE_CODE_*`,
+`AB_*` or `EVAL_*` name, not `CLAUDE_BIN`), so the judge starts alike from
+`validate`, from inside a Claude Code session and from the driver. The
+names listed in `AB_PASS_ENV` reach the session but not the judge. So the
+plan-stage experiments and `validate` need a Claude Code login the CLI
+finds from `HOME` or `CLAUDE_CONFIG_DIR` alone: with authentication or a
+proxy that needs another environment variable (an API key, a provider
+switch, `HTTPS_PROXY`), the judge cannot run. Two of its
 arguments keep plugins out of the start-up record: `--setting-sources ""`
 loads no user, project or local settings, which is where the installed
 plugins come from, and `--settings` disables by name every built-in plugin
@@ -499,12 +504,21 @@ the cost or the answer as a whole, never the document): the judge could not
 answer, which would fail every later run alike, so the run's metrics say
 `judge_cannot_answer: true` and the driver starts no further run. It prints
 that the judge could not answer, the run's directory, that the rejections are
-in that run's `judge_errors`, and that the same command resumes the
-experiment once the cause is fixed, then its usual closing lines (exit
-status 0). The stopped attempt is that slot's invalid one, so a resume gives
-the slot its second attempt; a `--dry-run` whose latest attempt (the last in
-run order) has the flag says so before its list. A call whose cost cannot be
-read is charged $0.25.
+in that run's `judge_errors`, and what a resume can do, then its usual
+closing lines (exit status 0). The same command resumes only when the cause
+was outside what the experiment pins: the environment, the login, a passing
+fault. A fix that changes a pin (the judge's argument list, which includes
+the built-in plugin list; the rubric; an items file; the CLI version) is
+refused on resume, by design, since a different judge cannot be mixed into
+one count: that experiment then cannot be continued, its completed runs stay
+readable with `ab-compare.py`, and a new experiment needs a new results
+directory and its own budget. A `--dry-run` of the same command shows which
+it is before any money is spent: it is refused, naming the pin, or it says
+that the judge could not answer before its list. The stopped attempt is that
+slot's invalid one, so a resume gives the slot its second attempt; when the
+stopped attempt was already the slot's second, the slot has used both
+attempts and the experiment ends INCOMPLETE for that cell. A call whose cost
+cannot be read is charged $0.25.
 
 The judge is pinned like the candidate: the first start records
 `abjudge.pins` in `experiment.json` (`judge`: the model, the argument list,

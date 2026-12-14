@@ -50,9 +50,11 @@ calls at the judge's cap) fits under --cap minus --reserve; an attempt whose
 metrics cannot be read, or whose cost_usd is null, is charged the worst case.
 After a run whose metrics have judge_cannot_answer true (every judge call
 rejected for a judge-level reason) the driver starts no further run: it says
-so, names the run, and the same command resumes once the cause is fixed (that
-attempt is the slot's invalid one). A dry run whose latest attempt (the last in
-run order) has it true says so before its list.
+so and names the run (that attempt is the slot's invalid one). The same command
+resumes only when the cause was outside the pins (the environment, the login, a
+passing fault); a fix that changes a judge pin or the CLI version is refused on
+resume, so that experiment cannot be continued. A dry run whose latest attempt
+(the last in run order) has it true says so before its list.
 --candidate-seat and --seat-model are not taken by these kinds; the
 implementer kind takes none of --candidate-dir, --session-model, --run-cap.
 
@@ -953,8 +955,16 @@ def say_judge_stop(d, dry_run=False):
     print("%s: the judge could not answer in the run %s (every call rejected for a judge-level reason)"
           % ("judge" if dry_run else "stopped", d))
     print("  the judge's rejections are in that run's judge_errors (%s)" % os.path.join(d, "metrics.json"))
-    print("  once the cause is fixed, the same command resumes the experiment%s"
-          % (" (a resume started now would run the judge as it is)" if dry_run else ""))
+    print("  the same command resumes only when the cause was outside what the experiment pins (the"
+          " environment, the login, a passing fault)")
+    print("  a fix that changes a pin (the judge's argument list, its built-in plugin list included; the"
+          " rubric; an items file; the CLI version) is refused on resume: this experiment cannot then be"
+          " continued, its completed runs stay readable with ab-compare.py, and a new experiment needs a"
+          " new results directory and its own budget")
+    if dry_run:
+        print("  this checkout's pins match the recorded ones, so a resume started now runs the judge as it is")
+    else:
+        print("  a --dry-run of the same command shows which it is before any money is spent")
 
 
 # --- settings -----------------------------------------------------------------------------

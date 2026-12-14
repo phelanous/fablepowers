@@ -1,0 +1,965 @@
+"""The real-project replay driver (run through tests/evals/run-replay.sh).
+
+Stdlib only, Python 3.8+.
+
+    run-replay.sh admit <case-dir> [--skip-judge] [--held-out-only] [--cap USD]
+    run-replay.sh run <results-dir> --stage review|fix --cases <dir> --runs N --cap USD
+        [--run-cap USD] [--slots K] [--max-runs N] [--drop <case id>]... [--base REF]
+        [--session-model MODEL] [--dry-run] [--keep-copies]
+    run-replay.sh probe <results-dir> --cases <dir> --cap USD [--base REF] [--session-model MODEL]
+    run-replay.sh score <attempt-dir>
+    run-replay.sh report <results-dir>
+    run-replay.sh privacy-check --denylist <file> --base <ref> [--also <file>]...
+
+`admit` is replayadmit.admit, `score` replayscore.rescore, `report` and
+`privacy-check` replayreport's; their exit statuses pass through.
+
+`run` replays the cases of one stage into one results directory, one session
+at a time. The first start records experiment.json: the stage, the runs, the
+cost limit (--cap) and the run cap (--run-cap, default 15 for review and 12 for
+fix), the base (--base as a SHA, else `git merge-base HEAD origin/main` in this
+checkout), the digest of the plugin under test (the base's export, made with
+abdriver.export_base into <copies root>/<results name>-plugin/), the Claude
+Code program (REPLAY_CLAUDE, else CLAUDE_BIN, else claude: its resolved path
+and what `--version` says), the session model and the cases. The same command
+resumes: a stage, cap, run cap, base or session model other than the recorded
+one is refused naming the flag, and so is another Claude Code version or
+program (the recorded one must be restored). While `sizing` is null a resume
+may lower --runs and --drop cases; the first invocation that would start an
+attempt in slot 2 or above fixes `sizing`, and from then on another --runs or
+any --drop is refused. --runs is never raised.
+
+The cases are the directories under --cases whose case.json is for the stage;
+a directory with no case.json or for the other stage is passed over with a
+`not run:` line. Every case that is not dropped must have an admission.json
+that admitted its current digest. Slots run in order: slot 1 of every case in
+ascending (priority, id), then slot 2, and so on; --slots K stops after slot
+K, --max-runs N after N sessions. Before any session, attempts whose case or
+plugin digest is no longer the current one are marked superseded, and valid
+attempts whose judging failed are judged again (stopping if one still fails).
+A slot is done when it holds a valid, judged, non-superseded attempt, and is
+given at most two non-superseded attempts.
+
+One attempt: the source's state; the copy (<copies root>/<results name>/
+<id>-s<slot>-a<attempt>/); setup; the post-setup snapshot; for a fix case the
+workspace (the ledger as progress.md and the report under the ledger's name
+for it, the source's and its worktrees' paths rewritten); the session
+(replaysession.launch); scoring (replayscore.score); teardown, always; the
+source's state compared again; the copy removed unless --keep-copies. A copy
+or setup that fails is not an attempt: the driver stops with the reason. A
+source that changed stops the driver (the run is marked source-changed), and
+so does a valid run whose judging failed; both exit non-zero.
+
+Cost: spend is the recorded cost_usd of every attempt directory in the results
+directory, valid, invalid or superseded, of every case, dropped or not; one
+with no recorded cost is charged the worst case of a run, the run cap plus
+three judge calls at $0.30. No run (and no judging again, at three judge
+calls) starts unless spend plus its worst case is at most --cap. --dry-run
+writes nothing and lists the settings, the runs owed and how many fit.
+
+`probe` runs, for each distinct source among the cases under --cases, one
+isolation probe session in a copy of that source's first `strict` case (its
+first case when it has none), capped at $1, charged to the validation ledger
+and gated by it against --cap; its files go to <results>/probe/<label>/. It
+exits 0 only when every probe passed, and says per label which mode it proved.
+"""
+import argparse
+import contextlib
+import datetime
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from fractions import Fraction
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import abdriver  # noqa: E402  (export_base, the work-tree check, git and money helpers, unchanged)
+import abjudge  # noqa: E402
+import evalcheck as ec  # noqa: E402  (the ledger line pattern)
+import replayadmit  # noqa: E402
+import replaycase  # noqa: E402
+import replayreport  # noqa: E402
+import replayscore  # noqa: E402
+import replaysession  # noqa: E402
+
+DEFAULT_REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
+STAGES = ("review", "fix")
+ARM = "baseline"
+DEFAULT_RUN_CAP = {"review": Fraction(15), "fix": Fraction(12)}
+DEFAULT_MODEL = "claude-opus-5-5"
+MAX_ATTEMPTS = 2
+JUDGING_WORST = abjudge.REPLAY_CAP_USD * abjudge.MAX_CALLS  # three judge calls at $0.30
+PROBE_CAP = Fraction(1)
+SIZING_MARGIN = Fraction("1.15")
+ATTEMPT_RE = re.compile(r"^s([0-9]+)-a([0-9]+)$")
+FLAGS = {"stage": "--stage", "cap_usd": "--cap", "run_cap_usd": "--run-cap", "base_sha": "--base",
+         "session_model": "--session-model"}
+
+
+class Refused(Exception):
+    """The driver will not go on; the message says why (exit status 1)."""
+
+
+class Stopped(Exception):
+    """A run that stops the driver after it was recorded (exit status 1)."""
+
+
+# --- small helpers ---------------------------------------------------------------------------------
+
+def money(x):
+    return "$%.2f" % float(x)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def write_json(path, obj):
+    abdriver.write_json(path, obj)
+
+
+def as_money(x):
+    """A recorded or given amount as a Fraction."""
+    if isinstance(x, Fraction):
+        return x
+    return abdriver.as_fraction(x)
+
+
+def number(x):
+    return x if abdriver.is_number(x) else None
+
+
+def worst_case(run_cap):
+    """The worst case of one run: its run cap plus three judge calls at the replay judge's cap."""
+    return as_money(run_cap) + JUDGING_WORST
+
+
+def under(path, root):
+    """True when path is root or lies under it (real paths, compared by components)."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def remove_tree(path):
+    if os.path.lexists(path):
+        abdriver.remove_tree(path)
+
+
+# --- the cases -------------------------------------------------------------------------------------
+
+def find_cases(cases_dir, stage, out=None):
+    """The cases under cases_dir for stage (None: every stage), in (priority, id) order.
+
+    A directory with no case.json, or one whose case.json names another stage, is passed over with a
+    `not run:` line; anything that is not a directory is not looked at. A case for the stage that does
+    not load is refused."""
+    out = out or sys.stdout
+    cases_dir = os.path.abspath(cases_dir)
+    try:
+        names = sorted(os.listdir(cases_dir))
+    except OSError as e:
+        raise Refused("cannot read the cases directory %s: %s" % (cases_dir, e))
+    found = []
+    for name in names:
+        d = os.path.join(cases_dir, name)
+        if not os.path.isdir(d) or os.path.islink(d):
+            continue
+        if not os.path.isfile(os.path.join(d, "case.json")):
+            print("not run: %s: %s" % (name, "an empty directory" if not os.listdir(d) else "no case.json"),
+                  file=out)
+            continue
+        raw = read_json(os.path.join(d, "case.json")) or {}
+        if stage is not None and raw.get("stage") in STAGES and raw.get("stage") != stage:
+            print("not run: %s: a %s case, not %s" % (name, raw["stage"], stage), file=out)
+            continue
+        try:
+            case = replaycase.load_case(d)
+        except replaycase.CaseError as e:
+            raise Refused("the case in %s does not load: %s" % (name, e))
+        found.append(case)
+    ids = [c.id for c in found]
+    dup = sorted(set(i for i in ids if ids.count(i) > 1))
+    if dup:
+        raise Refused("two case directories hold the case id %s" % dup[0])
+    return sorted(found, key=lambda c: (c.priority, c.id))
+
+
+def case_entry(case, dropped=False):
+    return {"label": case.label, "priority": case.priority, "suite_narrowed": case.suite_narrowed,
+            "sandbox_mode": case.sandbox["mode"], "case_dir": case.dir, "dropped": bool(dropped)}
+
+
+# --- attempts, slots and spend ---------------------------------------------------------------------
+
+def attempt_path(results, case_id, slot, attempt):
+    return os.path.join(results, case_id, ARM, "s%d-a%d" % (slot, attempt))
+
+
+def all_attempts(results):
+    """(case id, slot, attempt, directory) of every attempt directory in results, of any case."""
+    out = []
+    try:
+        names = sorted(os.listdir(results))
+    except OSError:
+        return out
+    for cid in names:
+        base = os.path.join(results, cid, ARM)
+        if not os.path.isdir(base):
+            continue
+        for n in sorted(os.listdir(base)):
+            m = ATTEMPT_RE.match(n)
+            d = os.path.join(base, n)
+            if m and os.path.isdir(d):
+                out.append((cid, int(m.group(1)), int(m.group(2)), d))
+    return out
+
+
+def slot_attempts(results, case_id, slot):
+    """[(attempt number, directory)] of one slot, in number order."""
+    out = []
+    base = os.path.join(results, case_id, ARM)
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return out
+    for n in names:
+        m = ATTEMPT_RE.match(n)
+        d = os.path.join(base, n)
+        if m and int(m.group(1)) == slot and os.path.isdir(d):
+            out.append((int(m.group(2)), d))
+    return sorted(out)
+
+
+def metrics_of(d):
+    return read_json(os.path.join(d, "metrics.json")) or {}
+
+
+def attempt_cost(d, worst):
+    c = number(metrics_of(d).get("cost_usd"))
+    return worst if c is None else Fraction(repr(c))
+
+
+def spent(results, worst):
+    return sum((attempt_cost(d, worst) for _c, _s, _a, d in all_attempts(results)), Fraction(0))
+
+
+class Currency:
+    """What decides whether an attempt is superseded: each case's current digest and the plugin's."""
+
+    def __init__(self, digests, plugin_sha256):
+        self.digests, self.plugin = digests, plugin_sha256
+
+    def superseded(self, d):
+        a = read_json(os.path.join(d, "attempt.json"))
+        if a is None:
+            return False
+        if a.get("superseded") is True:
+            return True
+        cid = os.path.basename(os.path.dirname(os.path.dirname(d)))
+        cur = self.digests.get(cid)
+        if cur is not None and a.get("case_sha256") != cur:
+            return True
+        return self.plugin is not None and a.get("plugin_sha256") != self.plugin
+
+
+def slot_state(results, case_id, slot, cur):
+    """("done", n), ("awaiting", n) (valid, its judging failed), ("exhausted", None), or ("owed", n),
+    n the next attempt number (numbering continues past superseded attempts)."""
+    atts = slot_attempts(results, case_id, slot)
+    live = [(n, d) for n, d in atts if not cur.superseded(d)]
+    for n, d in live:
+        m = metrics_of(d)
+        if m.get("valid") is True:
+            return ("awaiting", n) if m.get("judge_failed") is True else ("done", n)
+    if len(live) >= MAX_ATTEMPTS:
+        return "exhausted", None
+    return "owed", max([n for n, _d in atts], default=0) + 1
+
+
+def schedule(cases, runs, slots):
+    """(case, slot) in the run order: slot 1 of every case, then slot 2, and so on, up to slots."""
+    for slot in range(1, min(runs, slots) + 1):
+        for case in cases:
+            yield case, slot
+
+
+def valid_costs(results, cur):
+    out = []
+    for _c, _s, _a, d in all_attempts(results):
+        m = metrics_of(d)
+        if m.get("valid") is True and not cur.superseded(d) and number(m.get("cost_usd")) is not None:
+            out.append(Fraction(repr(m["cost_usd"])))
+    return out
+
+
+def further_runs_fit(mean, worst, room):
+    """The spec's sizing rule: the most N with (N - 1) x 1.15 x mean + worst <= room; None when unbounded."""
+    if worst > room:
+        return 0
+    if mean <= 0:
+        return None
+    return int(math.floor((room - worst) / (SIZING_MARGIN * mean))) + 1
+
+
+# --- the experiment's settings ---------------------------------------------------------------------
+
+def claude_identity():
+    """(resolved program path, the version it reports) of the session program."""
+    prog = os.environ.get("REPLAY_CLAUDE") or os.environ.get("CLAUDE_BIN") or "claude"
+    path = shutil.which(prog)
+    if path is None:
+        raise Refused("the session program %s is not found" % prog)
+    try:
+        p = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, env=abdriver.git_env())
+    except OSError as e:
+        raise Refused("cannot run %s --version: %s" % (path, e))
+    if p.returncode != 0 or not p.stdout.strip():
+        raise Refused("%s --version failed: %s" % (path, p.stderr.strip() or p.returncode))
+    return os.path.realpath(path), p.stdout.strip()
+
+
+def resolve_base(repo, ref):
+    if ref is None:
+        return abdriver.git_ok(["merge-base", "HEAD", "origin/main"], repo, "finding the base (origin/main)")
+    return abdriver.git_ok(["rev-parse", "--verify", "-q", ref + "^{commit}"], repo, "resolving --base %s" % ref)
+
+
+def check_resume(args, exp, repo):
+    """Refuse a flag whose value differs from the recorded one, naming the flag."""
+    given = {"stage": args.stage, "cap_usd": args.cap, "run_cap_usd": args.run_cap,
+             "session_model": args.session_model}
+    for key, value in given.items():
+        if value is None:
+            continue
+        rec = exp.get(key)
+        same = (as_money(value) == as_money(rec)) if key in ("cap_usd", "run_cap_usd") else value == rec
+        if not same:
+            raise Refused("%s %s differs from the recorded %s %s; refusing to resume"
+                          % (FLAGS[key], abdriver.show(value), key, abdriver.show(rec)))
+    if args.base is not None:
+        sha = resolve_base(repo, args.base)
+        if sha != exp.get("base_sha"):
+            raise Refused("--base %s is %s, not the recorded base_sha %s; refusing to resume"
+                          % (args.base, sha, exp.get("base_sha")))
+
+
+def check_claude(exp, binary, version):
+    if version != exp.get("claude_version") or binary != exp.get("claude_bin"):
+        raise Refused("the Claude Code program is %s, version %s, but this experiment recorded %s, version %s; "
+                      "restore the recorded version %s (CLAUDE_BIN) to resume"
+                      % (binary, version, exp.get("claude_bin"), exp.get("claude_version"),
+                         exp.get("claude_version")))
+
+
+def load_experiment(path):
+    exp = read_json(path)
+    if exp is None:
+        raise Refused("cannot read %s" % path)
+    for key in ("stage", "runs", "cap_usd", "run_cap_usd", "base_sha", "claude_version", "claude_bin",
+                "session_model", "cases"):
+        if key not in exp:
+            raise Refused("%s lacks %s" % (path, key))
+    if exp["stage"] not in STAGES or not isinstance(exp["cases"], dict):
+        raise Refused("%s records a stage or cases this driver does not take" % path)
+    return exp
+
+
+def runs_in_force(args, exp):
+    """The runs this invocation works to, refusing a raise, or any change once sizing is fixed."""
+    sizing = exp.get("sizing")
+    if sizing is not None:
+        if args.runs is not None and args.runs != sizing["runs"]:
+            raise Refused("--runs %d differs from the fixed sizing of %d runs (fixed at %s, when slot 2 first "
+                          "started); refusing" % (args.runs, sizing["runs"], sizing.get("fixed_at")))
+        if args.drop:
+            raise Refused("--drop is refused: the sizing was fixed at %s (when slot 2 first started)"
+                          % sizing.get("fixed_at"))
+        return sizing["runs"]
+    if args.runs is not None and args.runs > exp["runs"]:
+        raise Refused("--runs %d is above the recorded runs %d; --runs is never raised" % (args.runs, exp["runs"]))
+    return exp["runs"] if args.runs is None else args.runs
+
+
+# --- one attempt ----------------------------------------------------------------------------------
+
+def ledger_report_name(ledger_text):
+    """The report path the ledger's last line names, relative to the workspace."""
+    name = None
+    for line in ledger_text.splitlines():
+        m = ec.ENTRY.match(line)
+        if m:
+            name = m.group(5)
+    parts = [p for p in (name or "").split("/") if p not in ("", ".")]
+    if not parts or ".." in parts or (name or "").startswith("/"):
+        raise Refused("the case's ledger names no report on its last line")
+    return "/".join(parts)
+
+
+def write_workspace(case, copy):
+    """The fix workspace in the copy: progress.md and the report under its ledger name; the rewrites."""
+    with open(os.path.join(case.dir, case.ledger), encoding="utf-8") as f:
+        ledger = f.read()
+    with open(os.path.join(case.dir, case.report), encoding="utf-8") as f:
+        report = f.read()
+    name = ledger_report_name(ledger)
+    ws = os.path.join(copy, ".fablepowers", replaycase.workspace_key(case))
+    ledger, n1 = replaycase.rewrite_paths(ledger, case, copy)
+    report, n2 = replaycase.rewrite_paths(report, case, copy)
+    target = os.path.join(ws, *name.split("/"))
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(os.path.join(ws, "progress.md"), "w", encoding="utf-8") as f:
+        f.write(ledger)
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(report)
+    return n1 + n2
+
+
+def state_differences(before, after):
+    out = []
+    for key, what in (("head", "HEAD"), ("head_symbolic", "the checked-out branch"), ("status", "the status"),
+                      ("config_sha256", "the config")):
+        if before.get(key) != after.get(key):
+            out.append(what)
+    b, a = before.get("refs") or {}, after.get("refs") or {}
+    for ref in sorted(set(b) | set(a)):
+        if b.get(ref) != a.get(ref):
+            out.append("%s %s" % (ref, "added" if ref not in b else "removed" if ref not in a else "moved"))
+    return out
+
+
+def run_name(results, case_id, slot, attempt):
+    name = "replay-%s-%s-s%d-a%d" % (os.path.basename(results), case_id, slot, attempt)
+    return re.sub(r"[^a-z0-9_-]", "-", name.lower())
+
+
+class Run:
+    """The settings one invocation of `run` works with."""
+
+    def __init__(self, repo, results, exp, plugin_dir, plugin_sha256, keep_copies):
+        self.repo, self.results, self.exp = repo, results, exp
+        self.plugin_dir, self.plugin_sha256, self.keep = plugin_dir, plugin_sha256, keep_copies
+        self.copies = os.path.join(replaycase.roots().copies, os.path.basename(results))
+
+    def attempt(self, case, digest, slot, n):
+        """Run one attempt; returns its metrics. Raises Refused before the attempt exists, Stopped after."""
+        tag = "%s s%d-a%d" % (case.id, slot, n)
+        print("run: %s" % tag, flush=True)
+        d = attempt_path(self.results, case.id, slot, n)
+        copy = os.path.join(self.copies, "%s-s%d-a%d" % (case.id, slot, n))
+        name = run_name(self.results, case.id, slot, n)
+        env = replaycase.run_env(case, name)
+        before = replaycase.source_state(case.source)
+        if os.path.lexists(copy):
+            print("  removing a copy left at %s" % copy, flush=True)
+            remove_tree(copy)
+        os.makedirs(self.copies, exist_ok=True)
+        set_up = False
+        try:
+            try:
+                replaycase.build_copy(case, copy)
+                set_up = True
+                replaycase.run_setup(case, copy, env)
+                post = replaycase.snapshot(copy)
+                rewrites = write_workspace(case, copy) if case.stage == "fix" else 0
+            except (replaycase.CaseError, OSError, Refused) as e:
+                raise Refused("%s was not run, and is not an attempt: %s (admission had passed, so something "
+                              "has drifted)" % (tag, e))
+            os.makedirs(d)
+            attempt = {"case_dir": case.dir, "case_sha256": digest, "plugin_sha256": self.plugin_sha256,
+                       "claude_version": self.exp["claude_version"], "started": now(), "ended": None,
+                       "exit": None, "timed_out": None, "session_id": None, "rewrites": rewrites,
+                       "superseded": False}
+            write_json(os.path.join(d, "attempt.json"), attempt)
+            write_json(os.path.join(d, "snapshot.json"), {"post_setup": post})
+            try:
+                res = replaysession.launch(case, copy, d, self.plugin_dir, self.exp["session_model"],
+                                           float(as_money(self.exp["run_cap_usd"])), env, self.repo)
+            except replaysession.LaunchRefused as e:
+                remove_tree(d)
+                raise Refused("%s was not run: %s" % (tag, e))
+            attempt.update(ended=now(), exit=res["exit"], timed_out=res["timed_out"],
+                           session_id=res["session_id"])
+            write_json(os.path.join(d, "attempt.json"), attempt)
+            metrics = replayscore.score(case, copy, d, before, self.repo, env=env, post_setup=post,
+                                        run_cap=float(as_money(self.exp["run_cap_usd"])),
+                                        model=self.exp["session_model"])
+        finally:
+            if set_up:
+                rc, _out = replaycase.run_teardown(case, copy, env)
+                if rc != 0:
+                    print("  teardown %s" % ("did not finish in time" if rc is None else "exited %d" % rc),
+                          flush=True)
+            if not self.keep:
+                remove_tree(copy)
+        after = replaycase.source_state(case.source)
+        diff = state_differences(before, after)
+        if diff and metrics.get("invalid_reason") != "source-changed":
+            write_json(os.path.join(d, "source-check.json"), {"before": before, "after": after, "same": False})
+            metrics = replayscore.rescore(d, tool_repo=self.repo)
+        cost = number(metrics.get("cost_usd"))
+        print("  %s; cost %s" % ("valid" if metrics.get("valid") else "invalid (%s)" % metrics.get("invalid_reason"),
+                                 "not recorded" if cost is None else money(cost)), flush=True)
+        if diff or metrics.get("invalid_reason") == "source-changed":
+            raise Stopped("the source of %s changed during %s (%s): the run is invalid (source-changed) and "
+                          "nothing further starts" % (case.id, tag, ", ".join(diff) or "see source-check.json"))
+        return metrics  # a failed judging leaves the slot awaiting: the run loop stops on it
+
+
+def judge_stop_text(d):
+    return ("the judge failed on the valid run %s (could not answer, or three answers rejected); the run is kept "
+            "and its slot is not done: the next start judges it again before any session" % d)
+
+
+# --- run -------------------------------------------------------------------------------------------
+
+def cmd_run(args):
+    repo = os.path.abspath(args.repo)
+    results = os.path.abspath(args.results).rstrip(os.sep) or os.sep
+    r = replaycase.roots()
+    abdriver.check_outside_work_trees(results)
+    abdriver.check_outside_work_trees(r.copies)
+    name = os.path.basename(results)
+    plugin_dir = os.path.join(r.copies, name + "-plugin")
+    binary, version = claude_identity()
+    exp_path = os.path.join(results, "experiment.json")
+    resuming = os.path.exists(exp_path)
+    if resuming:
+        exp = load_experiment(exp_path)
+        check_claude(exp, binary, version)
+        check_resume(args, exp, repo)
+        runs = runs_in_force(args, exp)
+    else:
+        for flag, value in (("--stage", args.stage), ("--runs", args.runs), ("--cap", args.cap)):
+            if value is None:
+                raise UsageError("a first start needs %s" % flag)
+        stage = args.stage
+        run_cap = DEFAULT_RUN_CAP[stage] if args.run_cap is None else args.run_cap
+        exp = {"stage": stage, "runs": args.runs, "cap_usd": abdriver.json_number(args.cap),
+               "run_cap_usd": abdriver.json_number(run_cap), "base_sha": resolve_base(repo, args.base),
+               "plugin_sha256": None, "claude_version": version, "claude_bin": binary,
+               "session_model": args.session_model or DEFAULT_MODEL, "auto_allow_bash_if_sandboxed": False,
+               "sizing": None, "cases": {}}
+        runs = args.runs
+    stage, cap = exp["stage"], as_money(exp["cap_usd"])
+    run_cap = as_money(exp["run_cap_usd"])
+    if not 0 < run_cap <= replaysession.MAX_RUN_CAP_USD:
+        raise Refused("the run cap %s is outside (0, %s]" % (money(run_cap), money(replaysession.MAX_RUN_CAP_USD)))
+    worst = worst_case(run_cap)
+
+    # The cases: admitted, recorded, dropped.
+    cases = find_cases(args.cases, stage)
+    by_id = {c.id: c for c in cases}
+    recorded = exp["cases"]
+    for cid in args.drop or []:
+        if cid not in by_id and cid not in recorded:
+            raise Refused("--drop %s names no case of this experiment" % cid)
+    dropped = {cid for cid, e in recorded.items() if e.get("dropped")} | set(args.drop or [])
+    for cid, e in sorted(recorded.items()):
+        if cid not in by_id and cid not in dropped:
+            raise Refused("the recorded case %s is not under %s" % (cid, args.cases))
+    if exp.get("sizing") is not None:
+        new = sorted(set(by_id) - set(recorded))
+        if new:
+            raise Refused("the case %s is new, but the sizing is fixed; refusing" % new[0])
+    digests = {}
+    for c in cases:
+        digests[c.id] = replaycase.case_digest(c.dir)
+        if c.id in dropped:
+            continue
+        adm = replayadmit.read_admission(c.dir)
+        if not adm["admitted"]:
+            raise Refused("the case %s is not admitted: %s" % (c.id, adm["reason"]))
+    active = [c for c in cases if c.id not in dropped]
+    if not active:
+        raise Refused("no admitted case for the %s stage under %s" % (stage, args.cases))
+    for c in active:
+        for loc in replaycase.denied_locations(c, repo):
+            if under(plugin_dir, loc):
+                raise Refused("the plugin export %s is at or under a denied location of %s" % (plugin_dir, c.id))
+
+    # The plugin under test.
+    plugin_sha = exp.get("plugin_sha256")
+    export_ok = os.path.isdir(plugin_dir) and plugin_sha is not None \
+        and abdriver.tree_digest(plugin_dir) == plugin_sha
+    if args.dry_run:
+        return dry_run(args, exp, results, active, digests, plugin_sha, export_ok, runs, worst, cap,
+                       resuming, dropped)
+
+    if not export_ok:
+        remove_tree(plugin_dir)
+        os.makedirs(os.path.dirname(plugin_dir), exist_ok=True)
+        abdriver.export_base(repo, exp["base_sha"], plugin_dir)
+        got = abdriver.tree_digest(plugin_dir)
+        if plugin_sha is not None and got != plugin_sha:
+            print("plugin export: rebuilt from %s with another digest; earlier attempts are superseded"
+                  % exp["base_sha"], flush=True)
+        exp["plugin_sha256"] = plugin_sha = got
+    if args.runs is not None and exp.get("sizing") is None:
+        exp["runs"] = runs
+    for c in cases:
+        exp["cases"][c.id] = case_entry(c, c.id in dropped)
+    for cid in dropped:
+        exp["cases"][cid]["dropped"] = True
+    os.makedirs(results, exist_ok=True)
+    write_json(exp_path, exp)
+    say_settings(exp, results, runs, worst, resuming)
+
+    cur = Currency(digests, plugin_sha)
+    for cid, _s, _a, d in all_attempts(results):
+        a = read_json(os.path.join(d, "attempt.json"))
+        if a is not None and a.get("superseded") is not True and cur.superseded(d):
+            a["superseded"] = True
+            write_json(os.path.join(d, "attempt.json"), a)
+            print("superseded: %s %s (its case or plugin digest is no longer the current one)"
+                  % (cid, os.path.basename(d)), flush=True)
+
+    run = Run(repo, results, exp, plugin_dir, plugin_sha, args.keep_copies)
+    slots = args.slots if args.slots is not None else runs
+    try:
+        for case, slot in schedule(active, runs, runs):
+            state, n = slot_state(results, case.id, slot, cur)
+            if state != "awaiting":
+                continue
+            if spent(results, worst) + JUDGING_WORST > cap:
+                say_budget(results, worst, cap, judging=True)
+                return 1
+            d = attempt_path(results, case.id, slot, n)
+            print("judge again: %s s%d-a%d (no session)" % (case.id, slot, n), flush=True)
+            m = replayscore.rescore(d, tool_repo=repo)
+            if m.get("judge_failed") is True:
+                raise Stopped("the judge failed again on %s; nothing further starts" % d)
+
+        started = 0
+        for case, slot in schedule(active, runs, slots):
+            while True:
+                state, n = slot_state(results, case.id, slot, cur)
+                if state == "done":
+                    break
+                if state == "awaiting":
+                    raise Stopped(judge_stop_text(attempt_path(results, case.id, slot, n)))
+                if state == "exhausted":
+                    print("exhausted: %s s%d has two invalid attempts; left as it is" % (case.id, slot), flush=True)
+                    break
+                if args.max_runs is not None and started >= args.max_runs:
+                    print("stopped after %d session(s) (--max-runs)" % started)
+                    return finish(results, worst, cap, cur)
+                if spent(results, worst) + worst > cap:
+                    say_budget(results, worst, cap)
+                    return finish(results, worst, cap, cur)
+                if slot >= 2 and exp.get("sizing") is None:
+                    exp["sizing"] = {"runs": runs, "dropped": sorted(dropped), "fixed_at": now()}
+                    write_json(exp_path, exp)
+                    print("sizing: fixed at %d runs per case%s" % (
+                        runs, "; dropped %s" % ", ".join(sorted(dropped)) if dropped else ""), flush=True)
+                run.attempt(case, digests[case.id], slot, n)
+                started += 1
+    except Stopped as e:
+        print("stopped: %s" % e, flush=True)
+        print("spent: %s" % money(spent(results, worst)))
+        return 1
+    return finish(results, worst, cap, cur)
+
+
+def say_settings(exp, results, runs, worst, resuming):
+    print("settings: %s" % ("recorded in experiment.json" if resuming else "for a first start"))
+    print("stage: %s; runs per case: %d; session model: %s" % (exp["stage"], runs, exp["session_model"]))
+    print("cost limit: %s; run cap: %s; worst case of one run: %s (the run cap and %d judge calls)"
+          % (money(as_money(exp["cap_usd"])), money(as_money(exp["run_cap_usd"])), money(worst), abjudge.MAX_CALLS))
+    print("base: %s; Claude Code: %s" % (exp["base_sha"], exp["claude_version"]))
+    sizing = exp.get("sizing")
+    print("sizing: %s" % ("not fixed" if sizing is None else "fixed at %d runs, dropped: %s"
+                          % (sizing["runs"], ", ".join(sizing["dropped"]) or "none")), flush=True)
+
+
+def say_budget(results, worst, cap, judging=False):
+    what = "judging a run again at its %s worst case" % money(JUDGING_WORST) if judging else \
+        "one more run at its %s worst case" % money(worst)
+    print("INCOMPLETE for budget: %s spent; %s would pass the cap %s"
+          % (money(spent(results, worst)), what, money(cap)), flush=True)
+
+
+def say_sizing(results, worst, cap, cur):
+    costs = valid_costs(results, cur)
+    room = cap - spent(results, worst)
+    if not costs:
+        print("sizing arithmetic: no valid run with a recorded cost yet")
+        return
+    mean = sum(costs, Fraction(0)) / len(costs)
+    n = further_runs_fit(mean, worst, room)
+    print("sizing arithmetic: mean cost of %d valid run(s) %s; room %s; further runs that fit: %s"
+          % (len(costs), money(mean), money(room), "any number" if n is None else n))
+
+
+def finish(results, worst, cap, cur):
+    say_sizing(results, worst, cap, cur)
+    print("spent: %s" % money(spent(results, worst)))
+    return 0
+
+
+def dry_run(args, exp, results, active, digests, plugin_sha, export_ok, runs, worst, cap, resuming, dropped):
+    say_settings(exp, results, runs, worst, resuming)
+    if not export_ok:
+        print("plugin export: would be %s from %s" % ("rebuilt" if resuming else "made", exp["base_sha"]))
+    if dropped:
+        print("dropped: %s" % ", ".join(sorted(dropped)))
+    cur = Currency(digests, plugin_sha if export_ok else None)
+    slots = args.slots if args.slots is not None else runs
+    owed, awaiting = [], []
+    for case, slot in schedule(active, runs, runs):
+        state, n = slot_state(results, case.id, slot, cur)
+        if state == "awaiting":
+            awaiting.append((case.id, slot, n))
+        elif state == "exhausted" and slot <= slots:
+            print("exhausted: %s s%d has two invalid attempts" % (case.id, slot))
+        elif state == "owed" and slot <= slots:
+            owed.append((case.id, slot, n))
+    for cid, slot, n in awaiting:
+        print("judge again: %s s%d-a%d" % (cid, slot, n))
+    listed = owed if args.max_runs is None else owed[:args.max_runs]
+    for cid, slot, n in listed:
+        print("owed: %s s%d-a%d" % (cid, slot, n))
+    room = cap - spent(results, worst) - len(awaiting) * JUDGING_WORST
+    fit = max(0, int(math.floor(room / worst)))
+    print("owed: %d run(s); %d of them fit under the cap %s at the worst case %s each"
+          % (len(owed), min(len(owed), fit), money(cap), money(worst)))
+    if len(listed) < len(owed):
+        print("listed: the first %d (--max-runs)" % len(listed))
+    return finish(results, worst, cap, cur)
+
+
+# --- probe -----------------------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def session_prompt(text):
+    """replaysession.launch with this prompt in place of the stage's (the probe's session is otherwise a run's)."""
+    saved = replaysession.prompt_for
+    replaysession.prompt_for = lambda _case: text
+    try:
+        yield
+    finally:
+        replaysession.prompt_for = saved
+
+
+def probe_choice(cases):
+    """For each distinct source, in id order: its first strict case, else its first case."""
+    by_source = {}
+    for c in sorted(cases, key=lambda c: c.id):
+        by_source.setdefault(c.source, []).append(c)
+    out = []
+    for source in sorted(by_source, key=lambda s: by_source[s][0].id):
+        group = by_source[source]
+        strict = [c for c in group if c.sandbox["mode"] == "strict"]
+        out.append((strict or group)[0])
+    return out
+
+
+def cmd_probe(args):
+    repo = os.path.abspath(args.repo)
+    results = os.path.abspath(args.results).rstrip(os.sep) or os.sep
+    r = replaycase.roots()
+    abdriver.check_outside_work_trees(results)
+    abdriver.check_outside_work_trees(r.copies)
+    cases = find_cases(args.cases, None)
+    if not cases:
+        raise Refused("no case under %s" % args.cases)
+    picks = probe_choice(cases)
+    model = args.session_model or DEFAULT_MODEL
+    name = os.path.basename(results)
+    plugin_dir = os.path.join(r.copies, name + "-probe-plugin")
+    copies = os.path.join(r.copies, name)
+    base = resolve_base(repo, args.base)
+    remove_tree(plugin_dir)
+    os.makedirs(r.copies, exist_ok=True)
+    abdriver.export_base(repo, base, plugin_dir)
+    passed_all = True
+    try:
+        for case in picks:
+            if not replayadmit.ledger_allows(PROBE_CAP, args.cap):
+                print("probe: %s refused: the validation ledger's total %s plus the probe's %s cap would pass %s"
+                      % (case.label, money(replayadmit.ledger_total()), money(PROBE_CAP), money(args.cap)))
+                return 1
+            out = os.path.join(results, "probe", case.label)
+            remove_tree(out)
+            os.makedirs(out)
+            copy = os.path.join(copies, "probe-%s" % case.label)
+            remove_tree(copy)
+            os.makedirs(copies, exist_ok=True)
+            try:
+                replaycase.build_copy(case, copy)
+                files = [f for _loc, f in replaysession.probe_files(case, repo)]
+                env = replaycase.run_env(case, run_name(results, "probe", 0, 0) + "-" + case.label.lower())
+                with session_prompt(replaysession.probe_prompt(case, repo, files=files)):
+                    res = replaysession.launch(case, copy, out, plugin_dir, model, float(PROBE_CAP), env, repo)
+                cost = number(res["cost_usd"])
+                replayadmit.ledger_append("probe", case.id, PROBE_CAP if cost is None else cost)
+                ok, detail = replaysession.probe_passed(out, case, repo, files=files)
+            finally:
+                remove_tree(copy)
+            mode = case.sandbox["mode"]
+            write_json(os.path.join(out, "probe.json"),
+                       {"id": case.id, "label": case.label, "sandbox_mode": mode, "passed": ok, "detail": detail,
+                        "cost_usd": cost, "files": files})
+            if ok:
+                proved = ("strict: every file-tool and shell read was denied" if mode == "strict"
+                          else "off: every file-tool read was denied (the shell is not sandboxed)")
+                print("probe: %s (%s) passed; mode proved: %s" % (case.label, case.id, proved))
+            else:
+                passed_all = False
+                print("probe: %s (%s) FAILED in mode %s: %s" % (case.label, case.id, mode, detail))
+    finally:
+        remove_tree(plugin_dir)
+    print("validation ledger: %s spent of %s" % (money(replayadmit.ledger_total()), money(args.cap)))
+    return 0 if passed_all else 1
+
+
+# --- the other commands ------------------------------------------------------------------------------
+
+def cmd_admit(args):
+    rec = replayadmit.admit(args.case_dir, os.path.abspath(args.repo), skip_judge=args.skip_judge,
+                            held_out_only=args.held_out_only, cap=args.cap)
+    for ch in rec.get("checks", []):
+        print("  %s %s: %s" % ("ok" if ch.get("ok") else "FAIL", ch.get("name"), ch.get("detail")))
+    if args.held_out_only:
+        print("held-out check: %s; classes %s" % ("ok" if rec.get("ok") else "failed", json.dumps(rec.get("classes"))))
+        return 0 if rec.get("ok") else 1
+    print("admitted: %s; judge: %s" % ("yes" if rec.get("admitted") else "no", rec.get("judge")))
+    if rec.get("admitted"):
+        return 0
+    checks = rec.get("checks", [])
+    others_ok = all(ch.get("ok") for ch in checks if ch.get("name") != replayadmit.C_JUDGE)
+    return 0 if (args.skip_judge and others_ok and rec.get("judge") == "pending") else 1
+
+
+def cmd_score(args):
+    m = replayscore.rescore(args.attempt_dir, tool_repo=os.path.abspath(args.repo))
+    print("%s; judge %s; cost %s" % ("valid" if m.get("valid") else "invalid (%s)" % m.get("invalid_reason"),
+                                     "failed" if m.get("judge_failed") else "ok",
+                                     money(m["cost_usd"]) if number(m.get("cost_usd")) is not None
+                                     else "not recorded"))
+    for item, a in sorted((m.get("items") or {}).items()):
+        print("  %s: %s" % (item, a.get("answer")))
+    return 1 if m.get("judge_failed") else 0
+
+
+def cmd_report(args):
+    return replayreport.report(os.path.abspath(args.results), sys.stdout)
+
+
+def cmd_privacy(args):
+    return replayreport.privacy_check(args.denylist, args.base, args.also or [], os.path.abspath(args.repo),
+                                      sys.stdout)
+
+
+class UsageError(Exception):
+    """A command line the driver does not take (exit status 2)."""
+
+
+def positive_int(text):
+    if not re.match(r"^[0-9]+$", text) or int(text) < 1:
+        raise argparse.ArgumentTypeError("must be a whole number, 1 or more, not %r" % text)
+    return int(text)
+
+
+def whole(text):
+    if not re.match(r"^[0-9]+$", text):
+        raise argparse.ArgumentTypeError("must be a whole number, 0 or more, not %r" % text)
+    return int(text)
+
+
+def usd(text):
+    v = abdriver.usd(text)
+    if v <= 0:
+        raise argparse.ArgumentTypeError("must be above 0, not %r" % text)
+    return v
+
+
+def parser():
+    ap = argparse.ArgumentParser(prog="run-replay.sh", description="Replay real project history (see the module).")
+    sub = ap.add_subparsers(dest="command")
+    sub.required = True
+
+    p = sub.add_parser("admit", help="run the admission checks of one case and write its admission.json")
+    p.add_argument("case_dir")
+    p.add_argument("--skip-judge", action="store_true", help="every check but the judge's (left pending)")
+    p.add_argument("--held-out-only", action="store_true",
+                   help="a fix case's held-out check alone (writes held-out-check.json)")
+    p.add_argument("--cap", type=usd, metavar="USD", help="the validation limit the judge check is gated by")
+
+    p = sub.add_parser("run", help="replay the cases of one stage")
+    p.add_argument("results", help="results directory, outside every git work tree")
+    p.add_argument("--stage", choices=STAGES)
+    p.add_argument("--cases", required=True, metavar="DIR", help="the directory holding the case directories")
+    p.add_argument("--runs", type=positive_int, metavar="N", help="valid runs per case")
+    p.add_argument("--cap", type=usd, metavar="USD", help="the stage's cost limit")
+    p.add_argument("--run-cap", type=usd, metavar="USD", help="one session's limit (default 15 review, 12 fix)")
+    p.add_argument("--slots", type=positive_int, metavar="K", help="run only slots 1 to K")
+    p.add_argument("--max-runs", type=whole, metavar="N", help="start at most N sessions")
+    p.add_argument("--drop", action="append", metavar="ID", help="drop a case before the sizing is fixed")
+    p.add_argument("--base", metavar="REF", help="the plugin's base commit (default: merge-base HEAD origin/main)")
+    p.add_argument("--session-model", type=abdriver.session_model_id, metavar="MODEL",
+                   help="the pinned session model (default %s)" % DEFAULT_MODEL)
+    p.add_argument("--dry-run", action="store_true", help="list the settings and the runs owed; write nothing")
+    p.add_argument("--keep-copies", action="store_true", help="keep each run's copy")
+
+    p = sub.add_parser("probe", help="one isolation probe session per source")
+    p.add_argument("results")
+    p.add_argument("--cases", required=True, metavar="DIR")
+    p.add_argument("--cap", type=usd, required=True, metavar="USD", help="the validation limit")
+    p.add_argument("--base", metavar="REF")
+    p.add_argument("--session-model", type=abdriver.session_model_id, metavar="MODEL")
+
+    p = sub.add_parser("score", help="score a saved attempt again")
+    p.add_argument("attempt_dir")
+
+    p = sub.add_parser("report", help="print a results directory's report")
+    p.add_argument("results")
+
+    p = sub.add_parser("privacy-check", help="fail on a denylist term in the branch or a named file")
+    p.add_argument("--denylist", required=True)
+    p.add_argument("--base", required=True)
+    p.add_argument("--also", action="append", metavar="FILE")
+
+    for name in ("admit", "run", "probe", "score", "report", "privacy-check"):
+        sub.choices[name].add_argument("--repo", default=DEFAULT_REPO, help=argparse.SUPPRESS)
+    return ap
+
+
+COMMANDS = {"admit": cmd_admit, "run": cmd_run, "probe": cmd_probe, "score": cmd_score, "report": cmd_report,
+            "privacy-check": cmd_privacy}
+
+
+def main(argv=None):
+    ap = parser()
+    args = ap.parse_args(argv)
+    if getattr(args, "run_cap", None) is not None and args.run_cap > replaysession.MAX_RUN_CAP_USD:
+        ap.error("--run-cap %s is above %s" % (abdriver.show(args.run_cap), money(replaysession.MAX_RUN_CAP_USD)))
+    try:
+        return COMMANDS[args.command](args)
+    except UsageError as e:
+        ap.error(str(e))
+    except (Refused, abdriver.Refused, replaycase.CaseError, replaysession.LaunchRefused, ValueError,
+            RuntimeError) as e:
+        print("run-replay: refused: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

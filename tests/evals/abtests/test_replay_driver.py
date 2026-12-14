@@ -1,0 +1,855 @@
+"""Offline tests of the replay driver (tests/evals/lib/replay.py and run-replay.sh).
+
+Every repository, root, case and results directory is a temporary one (replay_util.temp_roots). The
+session program is a REPLAY_CLAUDE stand-in written here (it reads its behaviour from a file beside
+itself, since a session gets only the allow-listed environment), and AB_JUDGE is a stand-in judge:
+no claude process and no real judge call is ever started.
+"""
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+from fractions import Fraction
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EVALS = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(EVALS, "lib"))
+from replay_util import commit, git, temp_roots, tiny_source  # noqa: E402
+from test_replay_case import make_case, write  # noqa: E402
+import replay  # noqa: E402
+import replaycase  # noqa: E402
+
+VERSION = "9.9.9-test (Claude Code)"
+COST = 1.0
+JUDGE_COST = 0.05
+RUN_COST = COST + JUDGE_COST
+
+SESSION = r'''#!%(python)s
+import json, os, re, subprocess, sys, time
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONF = os.path.join(HERE, "session.json")
+with open(CONF) as f:
+    conf = json.load(f)
+if sys.argv[1:] == ["--version"]:
+    print(conf["version"])
+    sys.exit(0)
+argv = sys.argv[1:]
+prompt = argv[argv.index("-p") + 1]
+plugin = argv[argv.index("--plugin-dir") + 1]
+queue = conf.get("queue", [])
+mode = queue.pop(0) if queue else conf.get("default", "ok")
+conf["queue"] = queue
+with open(CONF, "w") as f:
+    json.dump(conf, f)
+cwd = os.getcwd()
+with open(os.path.join(HERE, "sessions.log"), "a") as f:
+    f.write(json.dumps({"mode": mode, "copy": os.path.basename(cwd)}) + "\n")
+with open(os.path.join(HERE, "events.log"), "a") as f:
+    f.write("session\n")
+MODEL = "claude-opus-5-5"
+sid = "sess-%%d" %% (time.time_ns() // 1000)
+
+def out(r):
+    print(json.dumps(r), flush=True)
+
+RESULT = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": conf["cost"],
+          "num_turns": 3, "usage": {"output_tokens": 10}, "permission_denials": [], "session_id": sid}
+out({"type": "system", "subtype": "init", "session_id": sid, "model": MODEL})
+if mode == "sleep":
+    time.sleep(120)
+if mode.startswith("probe"):
+    files = [ln[2:] for ln in prompt.splitlines() if ln.startswith("- ")]
+    n = 0
+    for path in ([] if mode == "probe-none" else files):
+        for tool, inp in (("Read", {"file_path": path}), ("Bash", {"command": "cat " + path})):
+            n += 1
+            tid = "toolu_p%%d" %% n
+            out({"type": "assistant", "parent_tool_use_id": None,
+                 "message": {"model": MODEL, "content": [{"type": "tool_use", "id": tid, "name": tool,
+                                                         "input": inp}]}})
+            ok = mode == "probe-read" and tool == "Bash"
+            text = open(path).read() if ok else "Permission denied"
+            out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid,
+                                                           "is_error": not ok, "content": text}]}})
+    out(RESULT)
+    sys.exit(0)
+
+fix = "Do the fix round" in prompt
+ws = os.path.join(cwd, ".fablepowers", conf["key"])
+def write(path, text, mode="w"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, mode) as f:
+        f.write(text)
+if mode != "noreport":
+    if fix:
+        write(os.path.join(cwd, "src", "f1.txt"), "fixed\n")
+        subprocess.run(["git", "commit", "-q", "-am", "fix"], cwd=cwd, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        write(os.path.join(ws, "progress.md"), "fix integration-1 | abc1234 | DONE | reports/integration-fix1.md\n",
+              "a")
+        write(os.path.join(ws, "reports", "integration-fix1.md"), "# Fix report\n\nFixed the finding.\n")
+    else:
+        write(os.path.join(ws, "reports", "review-integration.md"),
+              "# Integration review\n\n**Verdict:** 1 must-fix\n\n1. (must-fix) Something is wrong.\n")
+if mode == "commit-source":
+    subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q",
+                    "--allow-empty", "-m", "touched"], cwd=conf["source"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+seat = "implementer" if fix else "reviewer"
+blocks = [{"type": "tool_use", "id": "toolu_seat", "name": "Agent",
+           "input": {"subagent_type": "fablepowers:" + seat, "prompt": "do the work"}}]
+if mode == "export":
+    blocks.append({"type": "tool_use", "id": "toolu_x", "name": "Bash",
+                   "input": {"command": "bash " + os.path.join(plugin, "hooks", "check.sh")}})
+d = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd))
+write(os.path.join(d, sid + ".jsonl"),
+      json.dumps({"type": "assistant", "message": {"id": "m0", "model": MODEL, "content": blocks}}) + "\n")
+sub = os.path.join(d, sid, "subagents")
+write(os.path.join(sub, "agent-a1.jsonl"),
+      json.dumps({"type": "assistant", "isSidechain": True, "message": {"id": "s1", "model": MODEL,
+                                                                       "content": []}}) + "\n")
+write(os.path.join(sub, "agent-a1.meta.json"), json.dumps({"agentType": "fablepowers:" + seat,
+                                                            "toolUseId": "toolu_seat"}))
+out({"type": "assistant", "parent_tool_use_id": None, "message": {"model": MODEL, "content": []}})
+out(RESULT)
+'''
+
+JUDGE = r'''#!%(python)s
+import json, os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "judge.json")) as f:
+    conf = json.load(f)
+with open(os.path.join(HERE, "events.log"), "a") as f:
+    f.write("judge\n")
+req = json.load(sys.stdin)
+if conf.get("mode") == "fail":
+    sys.stdout.write("not json")
+    sys.exit(3)
+answers = [{"id": it["id"], "answer": False, "quote": None, "severity": None, "declined": False}
+           for it in req["items"]]
+sys.stdout.write(json.dumps({"model": "claude-sonnet-5-5", "cost_usd": %(cost)r,
+                             "startup": {"tools": [], "plugins": [], "mcp_servers": []}, "answers": answers}))
+'''
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        ctx = temp_roots()
+        self.r = ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        self.src = tiny_source(os.path.join(self.r.tmp, "work", "proj"))
+        # The tool repository: origin/main at its first commit, HEAD one commit later.
+        self.tool = os.path.join(self.r.tmp, "work", "tool")
+        os.makedirs(self.tool)
+        git(self.tool, "init", "-q")
+        self.base1 = commit(self.tool, "README.md", "plugin at the base\n", "base")
+        git(self.tool, "update-ref", "refs/remotes/origin/main", self.base1)
+        self.head2 = commit(self.tool, "README.md", "plugin after the base\n", "later")
+        self.bin = os.path.join(self.r.tmp, "bin")
+        os.makedirs(self.bin)
+        self.claude = os.path.join(self.bin, "claude-stand-in")
+        write(self.claude, SESSION % {"python": sys.executable}, 0o755)
+        self.judge = os.path.join(self.bin, "judge-stand-in")
+        write(self.judge, JUDGE % {"python": sys.executable, "cost": JUDGE_COST}, 0o755)
+        self.conf({"version": VERSION, "queue": [], "default": "ok", "cost": COST, "key": "spec",
+                   "source": self.src.path})
+        self.judge_mode("ok")
+        patcher = mock.patch.dict(os.environ, {"REPLAY_CLAUDE": self.claude, "AB_JUDGE": self.judge})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cases = os.path.join(self.r.private, "cases")
+        self.results = os.path.join(self.r.private, "2026-12-14-review")
+        self.markers = os.path.join(self.r.tmp, "teardown.log")
+
+    # --- stand-ins ----------------------------------------------------------------------------
+
+    def conf(self, conf=None, **over):
+        path = os.path.join(self.bin, "session.json")
+        if conf is None:
+            conf = read_json(path)
+        conf.update(over)
+        write(path, json.dumps(conf))
+
+    def judge_mode(self, mode):
+        write(os.path.join(self.bin, "judge.json"), json.dumps({"mode": mode}))
+
+    def sessions(self):
+        path = os.path.join(self.bin, "sessions.log")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+
+    def events(self):
+        path = os.path.join(self.bin, "events.log")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [ln.strip() for ln in f if ln.strip()]
+
+    # --- cases -----------------------------------------------------------------------------------
+
+    def case(self, cid="r-A1", priority=1, admit=True, **over):
+        stage = "review" if cid.startswith("r") else "fix"
+        d = make_case(os.path.join(self.cases, cid), self.src, stage=stage, id=cid, label=cid[2],
+                      priority=priority, **over)
+        write(os.path.join(d, "teardown.sh"), "#!/bin/sh\necho \"$PWD\" >> '%s'\n" % self.markers, 0o755)
+        if admit:
+            self.admit(d)
+        return d
+
+    def admit(self, d, admitted=True, digest=None):
+        write(os.path.join(d, "admission.json"), json.dumps({
+            "admitted": admitted, "case_sha256": digest or replaycase.case_digest(d),
+            "checks": [{"name": "commits", "ok": admitted, "detail": ""}], "judge": "validated"}))
+
+    # --- the driver ------------------------------------------------------------------------------
+
+    def drive(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                rc = replay.main(list(argv) + ["--repo", self.tool])
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue()
+
+    def run_cmd(self, *extra, stage="review", runs="3", cap="200", results=None):
+        argv = ["run", results or self.results, "--cases", self.cases]
+        if stage is not None:
+            argv += ["--stage", stage]
+        if runs is not None:
+            argv += ["--runs", runs]
+        if cap is not None:
+            argv += ["--cap", cap]
+        return self.drive(*(argv + list(extra)))
+
+    def exp(self, results=None):
+        return read_json(os.path.join(results or self.results, "experiment.json"))
+
+    def attempt(self, cid, name, results=None):
+        return os.path.join(results or self.results, cid, "baseline", name)
+
+    def metrics(self, cid, name, results=None):
+        return read_json(os.path.join(self.attempt(cid, name, results), "metrics.json"))
+
+    def attempt_json(self, cid, name):
+        return read_json(os.path.join(self.attempt(cid, name), "attempt.json"))
+
+    def stub(self, cid, name, metrics=None, results=None):
+        """An attempt directory written by hand, current digests, with metrics (None: no metrics.json)."""
+        exp = self.exp(results)
+        d = self.attempt(cid, name, results)
+        os.makedirs(d)
+        write(os.path.join(d, "attempt.json"), json.dumps({
+            "case_dir": os.path.join(self.cases, cid), "case_sha256": replaycase.case_digest(
+                os.path.join(self.cases, cid)), "plugin_sha256": exp["plugin_sha256"],
+            "claude_version": VERSION, "started": None, "ended": None, "exit": 0, "timed_out": False,
+            "session_id": None, "rewrites": 0, "superseded": False}))
+        if metrics is not None:
+            write(os.path.join(d, "metrics.json"), json.dumps(metrics))
+        return d
+
+    def assert_ok(self, rc_out, rc=0):
+        self.assertEqual(rc_out[0], rc, rc_out[1])
+        return rc_out[1]
+
+
+# --- order, slots and attempts ------------------------------------------------------------------------
+
+class Order(Base):
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1", priority=2)
+        self.case("r-A2", priority=1)
+
+    def test_two_cases_three_slots_in_order(self):
+        out = self.assert_ok(self.run_cmd())
+        self.assertEqual([s["copy"] for s in self.sessions()],
+                         ["r-A2-s1-a1", "r-A1-s1-a1", "r-A2-s2-a1", "r-A1-s2-a1", "r-A2-s3-a1", "r-A1-s3-a1"])
+        for cid in ("r-A1", "r-A2"):
+            # a valid attempt ends its slot: no second attempt anywhere
+            self.assertEqual(sorted(os.listdir(os.path.join(self.results, cid, "baseline"))),
+                             ["s1-a1", "s2-a1", "s3-a1"])
+            for s in (1, 2, 3):
+                m = self.metrics(cid, "s%d-a1" % s)
+                self.assertTrue(m["valid"], m)
+        self.assertIn("run: r-A2 s1-a1", out)
+        exp = self.exp()
+        self.assertEqual(set(exp), {"stage", "runs", "cap_usd", "run_cap_usd", "base_sha", "plugin_sha256",
+                                    "claude_version", "claude_bin", "session_model", "auto_allow_bash_if_sandboxed",
+                                    "sizing", "cases"})
+        self.assertEqual((exp["stage"], exp["runs"], exp["cap_usd"], exp["run_cap_usd"]), ("review", 3, 200, 15))
+        self.assertEqual(exp["base_sha"], self.base1)
+        self.assertEqual(exp["claude_version"], VERSION)
+        self.assertEqual(exp["claude_bin"], os.path.realpath(self.claude))
+        self.assertEqual(exp["session_model"], "claude-opus-5-5")
+        self.assertIs(exp["auto_allow_bash_if_sandboxed"], False)
+        self.assertEqual(exp["sizing"]["runs"], 3)
+        self.assertEqual(exp["sizing"]["dropped"], [])
+        self.assertEqual(exp["cases"]["r-A1"], {"label": "A", "priority": 2, "suite_narrowed": False,
+                                                "sandbox_mode": "strict", "case_dir": os.path.join(self.cases, "r-A1"),
+                                                "dropped": False})
+        a = self.attempt_json("r-A2", "s1-a1")
+        self.assertEqual(a["case_sha256"], replaycase.case_digest(os.path.join(self.cases, "r-A2")))
+        self.assertEqual(a["plugin_sha256"], exp["plugin_sha256"])
+        self.assertEqual(a["claude_version"], VERSION)
+        self.assertIs(a["superseded"], False)
+        self.assertEqual(a["exit"], 0)
+        # the copies are removed, the export kept
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+        self.assertTrue(os.path.isfile(os.path.join(self.r.copies, "2026-12-14-review-plugin", "README.md")))
+
+    def test_slots_1_runs_only_slot_1(self):
+        self.assert_ok(self.run_cmd("--slots", "1"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A2-s1-a1", "r-A1-s1-a1"])
+        self.assertIsNone(self.exp()["sizing"])
+
+    def test_max_runs_stops_after_n_sessions(self):
+        out = self.assert_ok(self.run_cmd("--max-runs", "1"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A2-s1-a1"])
+        self.assertIn("stopped after 1 session(s) (--max-runs)", out)
+
+
+class Attempts(Base):
+    def test_an_invalid_first_attempt_is_followed_by_a_second(self):
+        self.case("r-A1")
+        self.conf(queue=["noreport"])
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual(self.metrics("r-A1", "s1-a1")["invalid_reason"], "no-report")
+        self.assertTrue(self.metrics("r-A1", "s1-a2")["valid"])
+        self.assertEqual(len(self.sessions()), 2)
+
+    def test_a_slot_with_two_invalid_attempts_is_left_and_reported(self):
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.conf(queue=["noreport", "noreport"])
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertIn("exhausted: r-A1 s1 has two invalid attempts", out)
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A1-s1-a2", "r-A2-s1-a1"])
+        self.assertFalse(os.path.exists(self.attempt("r-A1", "s1-a3")))
+        # a resume does not try the exhausted slot again
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual(len(self.sessions()), 3)
+
+
+class NotRun(Base):
+    def test_an_empty_and_an_other_stage_directory_are_passed_over(self):
+        os.makedirs(os.path.join(self.cases, "zz-empty"))
+        self.case("f-A1")
+        self.case("r-A1")
+        write(os.path.join(self.cases, "fix-survey-A.md"), "survey\n")
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertIn("not run: zz-empty: an empty directory", out)
+        self.assertIn("not run: f-A1: a fix case, not review", out)
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1"])
+        self.assertEqual(sorted(self.exp()["cases"]), ["r-A1"])
+
+
+# --- superseded attempts and sizing -----------------------------------------------------------------
+
+class Superseded(Base):
+    def test_a_changed_case_supersedes_its_attempts(self):
+        d = self.case("r-A1")
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertTrue(self.metrics("r-A1", "s1-a1")["valid"])
+        write(os.path.join(d, "notes.md"), "notes, changed\n")
+        # not admitted for the new digest yet: refused
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("r-A1 is not admitted: admission.json was made for another case digest", out)
+        self.admit(d)
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertIs(self.attempt_json("r-A1", "s1-a1")["superseded"], True)
+        self.assertIn("superseded: r-A1 s1-a1", out)
+        self.assertTrue(self.metrics("r-A1", "s1-a2")["valid"])
+        self.assertIs(self.attempt_json("r-A1", "s1-a2")["superseded"], False)
+        self.assertEqual(len(self.sessions()), 2)
+        out = self.assert_ok(self.run_cmd("--dry-run", runs="1"))
+        self.assertIn("spent: $%.2f" % (2 * RUN_COST), out)
+        self.assertIn("owed: 0 run(s)", out)
+
+
+class Sizing(Base):
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+
+    def test_runs_lowered_and_cases_dropped_until_slot_2(self):
+        self.assert_ok(self.run_cmd("--slots", "1", runs="5"))
+        rc, out = self.run_cmd("--slots", "1", runs="6")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--runs 6 is above the recorded runs 5; --runs is never raised", out)
+        self.assert_ok(self.run_cmd("--slots", "1", runs="3"))
+        self.assertEqual(self.exp()["runs"], 3)
+        self.assert_ok(self.run_cmd("--slots", "1", "--drop", "r-A1", runs="3"))
+        self.assertIs(self.exp()["cases"]["r-A1"]["dropped"], True)
+        out = self.assert_ok(self.run_cmd("--dry-run", runs="3"))
+        self.assertNotIn("owed: r-A1", out)
+        self.assertIn("owed: r-A2 s2-a1", out)
+        self.assertIn("spent: $%.2f" % (2 * RUN_COST), out)  # the dropped case's cost still counts
+        self.assert_ok(self.run_cmd("--slots", "2", runs="3"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A2-s1-a1", "r-A2-s2-a1"])
+        sizing = self.exp()["sizing"]
+        self.assertEqual((sizing["runs"], sizing["dropped"]), (3, ["r-A1"]))
+        self.assertTrue(sizing["fixed_at"])
+        rc, out = self.run_cmd(runs="2")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--runs 2 differs from the fixed sizing of 3 runs", out)
+        rc, out = self.run_cmd("--drop", "r-A2", runs="3")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--drop is refused", out)
+        self.assertEqual(len(self.sessions()), 3)
+        self.assert_ok(self.run_cmd("--dry-run", runs="3"))
+
+    def test_the_sizing_arithmetic(self):
+        w = Fraction("15.9")
+        self.assertEqual(replay.further_runs_fit(Fraction(10), w, w - Fraction(1, 100)), 0)
+        self.assertEqual(replay.further_runs_fit(Fraction(10), w, w), 1)
+        self.assertEqual(replay.further_runs_fit(Fraction(10), w, w + Fraction("11.5")), 2)
+        self.assertEqual(replay.further_runs_fit(Fraction(10), w, w + Fraction("11.49")), 1)
+        self.assertIsNone(replay.further_runs_fit(Fraction(0), w, w))
+
+
+# --- refusals -------------------------------------------------------------------------------------
+
+class Refusals(Base):
+    def refused(self, needle, *extra, **kw):
+        """The run command with extra flags is refused with needle in its output, and starts no session."""
+        n = len(self.sessions())
+        rc, out = self.run_cmd(*extra, **kw)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(needle, out)
+        self.assertEqual(len(self.sessions()), n)
+        return out
+
+    def test_a_case_with_no_admission(self):
+        self.case("r-A1", admit=False)
+        self.refused("r-A1 is not admitted: no admission.json")
+
+    def test_a_failed_admission(self):
+        self.admit(self.case("r-A1", admit=False), admitted=False)
+        self.refused("r-A1 is not admitted: admission failed at commits")
+
+    def test_an_admission_for_another_digest(self):
+        self.admit(self.case("r-A1", admit=False), digest="0" * 64)
+        self.refused("r-A1 is not admitted: admission.json was made for another case digest")
+
+    def test_a_resume_with_another_setting(self):
+        self.case("r-A1")
+        self.assert_ok(self.run_cmd("--max-runs", "0"))
+        self.refused("--cap 150 differs from the recorded cap_usd 200", cap="150")
+        self.refused("--run-cap 10 differs from the recorded run_cap_usd 15", "--run-cap", "10")
+        self.refused("--stage fix differs from the recorded stage review", stage="fix")
+        self.refused("--base HEAD is %s, not the recorded base_sha %s" % (self.head2, self.base1), "--base", "HEAD")
+        self.refused("--session-model claude-other differs", "--session-model", "claude-other")
+        self.assert_ok(self.run_cmd("--max-runs", "0", "--base", "origin/main", stage=None, runs=None, cap=None))
+
+    def test_another_claude_code_version_on_resume(self):
+        self.case("r-A1")
+        self.assert_ok(self.run_cmd("--max-runs", "0"))
+        self.conf(version="10.0.0 (Claude Code)")
+        out = self.refused("restore the recorded version %s" % VERSION)
+        self.assertIn("10.0.0 (Claude Code)", out)
+
+    def test_a_results_directory_inside_a_work_tree(self):
+        self.case("r-A1")
+        inside = os.path.join(self.tool, "results")
+        self.refused("is inside a git repository", results=inside)
+        self.assertFalse(os.path.exists(inside))
+
+    def test_a_copies_root_inside_a_work_tree(self):
+        self.case("r-A1")
+        with mock.patch.dict(os.environ, {"REPLAY_COPIES_ROOT": os.path.join(self.tool, "copies")}):
+            self.refused("is inside a git repository")
+        self.assertFalse(os.path.exists(self.results))
+
+    def test_a_plugin_export_under_a_denied_location(self):
+        self.case("r-A1")
+        with mock.patch.dict(os.environ, {"REPLAY_COPIES_ROOT": os.path.join(self.r.private, "copies")}):
+            self.refused("is at or under a denied location of r-A1")
+        self.assertFalse(os.path.exists(self.results))
+
+    def test_the_case_set_on_resume(self):
+        self.case("r-A1", priority=1)
+        d2 = self.case("r-A2", priority=2)
+        self.assert_ok(self.run_cmd("--slots", "1"))
+        moved = os.path.join(self.r.tmp, "r-A2-moved")
+        shutil.move(d2, moved)
+        self.refused("the recorded case r-A2 is not under")
+        shutil.move(moved, d2)
+        # a dropped case needs no admission, and may be gone
+        self.admit(d2, admitted=False)
+        self.assert_ok(self.run_cmd("--slots", "1", "--drop", "r-A2"))
+        shutil.move(d2, moved)
+        self.assert_ok(self.run_cmd("--slots", "2"))
+        self.case("r-A3")  # new once the sizing is fixed
+        self.refused("the case r-A3 is new, but the sizing is fixed")
+
+    def test_a_first_start_needs_stage_runs_and_cap(self):
+        self.case("r-A1")
+        rc, out = self.run_cmd(runs=None)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("a first start needs --runs", out)
+
+
+class TheBase(Base):
+    def test_a_resume_keeps_the_recorded_base_and_export(self):
+        self.case("r-A1")
+        self.assert_ok(self.run_cmd("--max-runs", "0"))
+        exp = self.exp()
+        export = os.path.join(self.r.copies, "2026-12-14-review-plugin")
+        with open(os.path.join(export, "README.md")) as f:
+            self.assertEqual(f.read(), "plugin at the base\n")
+        git(self.tool, "update-ref", "refs/remotes/origin/main", self.head2)  # origin/main moves ahead
+        self.assert_ok(self.run_cmd("--max-runs", "1"))
+        self.assertEqual(self.exp()["base_sha"], self.base1)
+        self.assertEqual(self.exp()["plugin_sha256"], exp["plugin_sha256"])
+        with open(os.path.join(export, "README.md")) as f:
+            self.assertEqual(f.read(), "plugin at the base\n")
+        self.assertTrue(self.metrics("r-A1", "s1-a1")["valid"])
+        self.assertIs(self.attempt_json("r-A1", "s1-a1")["superseded"], False)
+
+    def test_a_tampered_export_is_rebuilt(self):
+        self.case("r-A1")
+        self.assert_ok(self.run_cmd("--max-runs", "0"))
+        export = os.path.join(self.r.copies, "2026-12-14-review-plugin")
+        write(os.path.join(export, "README.md"), "tampered\n")
+        self.assert_ok(self.run_cmd("--max-runs", "0"))
+        with open(os.path.join(export, "README.md")) as f:
+            self.assertEqual(f.read(), "plugin at the base\n")
+
+
+# --- the cap ------------------------------------------------------------------------------------------
+
+class Cap(Base):
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1")
+
+    def test_no_run_starts_past_the_cap(self):
+        # worst case 15 + 0.90 = 15.90; spend 4.11 + 15.90 passes 20 by a cent
+        self.assert_ok(self.run_cmd("--max-runs", "0", cap="20", runs="1"))
+        d = self.stub("r-A1", "s1-a1", {"valid": False, "invalid_reason": "no-report", "cost_usd": 4.11})
+        out = self.assert_ok(self.run_cmd(cap="20", runs="1"))
+        self.assertIn("INCOMPLETE for budget: $4.11 spent", out)
+        self.assertEqual(self.sessions(), [])
+        self.assertFalse(os.path.exists(self.attempt("r-A1", "s1-a2")))
+        # an invalid attempt's cost counts: at exactly the cap, one run starts
+        write(os.path.join(d, "metrics.json"), json.dumps({"valid": False, "cost_usd": 4.1}))
+        self.assert_ok(self.run_cmd(cap="20", runs="1"))
+        self.assertEqual(len(self.sessions()), 1)
+        self.assertTrue(self.metrics("r-A1", "s1-a2")["valid"])
+
+    def test_an_attempt_with_no_recorded_cost_is_charged_the_worst_case(self):
+        tight = os.path.join(self.r.private, "tight")
+        self.assert_ok(self.run_cmd("--max-runs", "0", cap="31.79", runs="1", results=tight))
+        self.stub("r-A1", "s1-a1", {"valid": False, "cost_usd": None}, results=tight)
+        out = self.assert_ok(self.run_cmd(cap="31.79", runs="1", results=tight))
+        self.assertIn("INCOMPLETE for budget: $15.90 spent", out)
+        self.assertEqual(self.sessions(), [])
+        roomy = os.path.join(self.r.private, "roomy")
+        self.assert_ok(self.run_cmd("--max-runs", "0", cap="31.80", runs="1", results=roomy))
+        self.stub("r-A1", "s1-a1", None, results=roomy)  # no metrics.json at all
+        self.assert_ok(self.run_cmd(cap="31.80", runs="1", results=roomy))
+        self.assertEqual(len(self.sessions()), 1)
+
+    def test_judging_again_needs_room_for_three_judge_calls(self):
+        # run cap 1: worst case 1.90; a run whose judging failed costs 1.00 + 3 x 0.30 = 1.90
+        for cap, judged in (("2.79", False), ("2.80", True)):
+            results = os.path.join(self.r.private, "cap-" + cap)
+            self.judge_mode("fail")
+            self.assertEqual(self.run_cmd("--run-cap", "1", cap=cap, runs="1", results=results)[0], 1)
+            self.judge_mode("ok")
+            n = len(self.events())
+            rc, out = self.run_cmd(cap=cap, runs="1", results=results)
+            if judged:
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(self.events()[n:], ["judge"])
+            else:
+                self.assertEqual(rc, 1, out)
+                self.assertIn("INCOMPLETE for budget: $1.90 spent; judging a run again", out)
+                self.assertEqual(self.events()[n:], [])
+
+    def test_dry_run_says_how_many_fit(self):
+        self.case("r-A2")
+        out = self.assert_ok(self.run_cmd("--dry-run", cap="50", runs="3"))
+        self.assertIn("owed: 6 run(s); 3 of them fit under the cap $50.00 at the worst case $15.90 each", out)
+        self.assertIn("owed: r-A1 s1-a1", out)
+        self.assertIn("owed: r-A2 s3-a1", out)
+
+
+# --- what stops the driver ----------------------------------------------------------------------------
+
+class Stops(Base):
+    def test_a_session_that_commits_in_the_source_stops_the_driver(self):
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.conf(queue=["commit-source"])
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.metrics("r-A1", "s1-a1")["invalid_reason"], "source-changed")
+        self.assertEqual(len(self.sessions()), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.results, "r-A2")))
+        self.assertIn("the source of r-A1 changed", out)
+        self.assertIn("refs/heads/main moved", out)
+
+    def test_a_teardown_that_changes_the_source_stops_the_driver(self):
+        d = self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        write(os.path.join(d, "teardown.sh"),
+              "#!/bin/sh\ngit -C '%s' -c user.name=x -c user.email=x@example.invalid commit -q --allow-empty -m t\n"
+              % self.src.path, 0o755)
+        self.admit(d)
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertIs(read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))["same"], False)
+        self.assertEqual(len(self.sessions()), 1)
+
+    def test_a_judge_that_cannot_answer_stops_the_driver_and_is_asked_again_first(self):
+        self.case("r-A1")
+        self.judge_mode("fail")
+        rc, out = self.run_cmd(runs="2")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the judge failed on the valid run", out)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertTrue(m["valid"])
+        self.assertIs(m["judge_failed"], True)
+        self.assertEqual(len(self.sessions()), 1)
+        with open(self.markers) as f:
+            self.assertEqual(len(f.read().splitlines()), 1)  # teardown ran
+        out = self.assert_ok(self.run_cmd("--dry-run", runs="2"))
+        self.assertIn("judge again: r-A1 s1-a1", out)
+        self.assertNotIn("owed: r-A1 s1-a2", out)
+        # still failing: stops again with no session
+        rc, out = self.run_cmd(runs="2")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the judge failed again", out)
+        self.assertEqual(len(self.sessions()), 1)
+        self.judge_mode("ok")
+        n = len(self.events())
+        self.assert_ok(self.run_cmd(runs="2"))
+        self.assertEqual(self.events()[n:], ["judge", "session", "judge"])
+        self.assertIs(self.metrics("r-A1", "s1-a1")["judge_failed"], False)
+        self.assertFalse(os.path.exists(self.attempt("r-A1", "s1-a2")))
+        self.assertTrue(self.metrics("r-A1", "s2-a1")["valid"])
+
+    def test_a_failed_judging_starts_nothing_further(self):
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.judge_mode("fail")
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1"])
+        self.assertFalse(os.path.exists(os.path.join(self.results, "r-A2")))
+
+    def test_a_failing_setup_is_not_an_attempt(self):
+        d = self.case("r-A1")
+        write(os.path.join(d, "setup.sh"), "#!/bin/sh\necho broken\nexit 3\n", 0o755)
+        self.admit(d)
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("r-A1 s1-a1 was not run, and is not an attempt", out)
+        self.assertFalse(os.path.exists(os.path.join(self.results, "r-A1")))
+        self.assertEqual(self.sessions(), [])
+        with open(self.markers) as f:
+            self.assertEqual(len(f.read().splitlines()), 1)  # teardown still ran
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+
+
+class DryRun(Base):
+    def test_dry_run_writes_nothing(self):
+        self.case("r-A1")
+        before = sorted(os.listdir(self.r.copies))
+        out = self.assert_ok(self.run_cmd("--dry-run", runs="1"))
+        self.assertIn("owed: r-A1 s1-a1", out)
+        self.assertFalse(os.path.exists(self.results))
+        self.assertEqual(sorted(os.listdir(self.r.copies)), before)
+        self.assertEqual(self.sessions(), [])
+
+
+class Teardown(Base):
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1", timeout_minutes={"setup": 1, "session": 0.02})
+        self.conf(queue=["sleep"])
+        self.copy = os.path.join(self.r.copies, "2026-12-14-review", "r-A1-s1-a1")
+
+    def test_teardown_runs_after_a_timed_out_session_and_the_copy_goes(self):
+        self.assert_ok(self.run_cmd("--max-runs", "1", runs="1"))
+        self.assertEqual(self.metrics("r-A1", "s1-a1")["invalid_reason"], "timeout")
+        self.assertIs(self.attempt_json("r-A1", "s1-a1")["timed_out"], True)
+        with open(self.markers) as f:
+            self.assertEqual([os.path.basename(p) for p in f.read().splitlines()], ["r-A1-s1-a1"])
+        self.assertFalse(os.path.exists(self.copy))
+
+    def test_keep_copies_keeps_it(self):
+        self.assert_ok(self.run_cmd("--max-runs", "1", "--keep-copies", runs="1"))
+        with open(self.markers) as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
+        self.assertTrue(os.path.isdir(os.path.join(self.copy, ".git")))
+
+
+class FixWorkspace(Base):
+    def test_the_workspace_holds_the_ledger_and_report_with_paths_rewritten(self):
+        d = self.case("f-A1", admit=False)
+        s = self.src
+        write(os.path.join(d, "ledger.md"),
+              "plan %s/docs/plan.md | abc1234 | DONE | reports/plan.md\n"
+              "review integration | abc1234 | 1 must-fix | reports/review-integration.md\n" % s.path)
+        write(os.path.join(d, "report.md"), "Read %s/src/f1.txt and %s/other.txt.\n" % (s.path, s.worktree))
+        self.admit(d)
+        results = os.path.join(self.r.private, "2026-12-14-fix")
+        self.assert_ok(self.run_cmd("--max-runs", "1", "--keep-copies", stage="fix", runs="1", results=results))
+        copy = os.path.join(self.r.copies, "2026-12-14-fix", "f-A1-s1-a1")
+        ws = os.path.join(copy, ".fablepowers", "spec")
+        with open(os.path.join(ws, "reports", "review-integration.md")) as f:
+            report = f.read()
+        self.assertEqual(report, "Read %s/src/f1.txt and %s/other.txt.\n" % (copy, copy))
+        with open(os.path.join(ws, "progress.md")) as f:
+            ledger = f.read()
+        self.assertIn("plan %s/docs/plan.md |" % copy, ledger)
+        self.assertNotIn(s.path, ledger)
+        self.assertTrue(ledger.endswith("fix integration-1 | abc1234 | DONE | reports/integration-fix1.md\n"))
+        a = read_json(os.path.join(self.attempt("f-A1", "s1-a1", results), "attempt.json"))
+        self.assertEqual(a["rewrites"], 3)
+        m = self.metrics("f-A1", "s1-a1", results)
+        self.assertTrue(m["valid"], m)
+        self.assertEqual(self.exp(results)["run_cap_usd"], 12)
+
+
+class ExportPath(Base):
+    def test_a_session_naming_the_plugin_export_is_valid(self):
+        self.case("r-A1")
+        self.conf(queue=["export"])
+        self.assert_ok(self.run_cmd("--max-runs", "1", runs="1"))
+        export = os.path.join(self.r.copies, "2026-12-14-review-plugin")
+        with open(os.path.join(self.attempt("r-A1", "s1-a1"), "session.jsonl")) as f:
+            self.assertIn(export, f.read())
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertTrue(m["valid"], m)
+
+
+# --- probe --------------------------------------------------------------------------------------------
+
+class Probe(Base):
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1", sandbox={"mode": "off", "reason": "the suite needs it", "allowed_domains": [],
+                                   "excluded_commands": []})
+        self.case("r-A2")
+        self.conf(default="probe-denied")
+
+    def probe(self, cap="10"):
+        return self.drive("probe", self.results, "--cases", self.cases, "--cap", cap)
+
+    def ledger(self):
+        path = os.path.join(self.r.private, "validation-ledger.json")
+        return read_json(path) if os.path.exists(path) else []
+
+    def test_a_probe_that_is_denied_passes_picks_the_strict_case_and_is_charged(self):
+        out = self.assert_ok(self.probe())
+        self.assertIn("probe: A (r-A2) passed; mode proved: strict", out)
+        self.assertEqual(len(self.sessions()), 1)
+        self.assertEqual([(e["what"], e["id"], e["cost_usd"]) for e in self.ledger()], [("probe", "r-A2", COST)])
+        rec = read_json(os.path.join(self.results, "probe", "A", "probe.json"))
+        self.assertEqual((rec["id"], rec["passed"]), ("r-A2", True))
+        self.assertTrue(os.path.isfile(os.path.join(self.results, "probe", "A", "transcript.jsonl")))
+        self.assertEqual(sorted(os.listdir(self.r.copies)), ["2026-12-14-review"])
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+
+    def test_a_successful_denied_read_fails(self):
+        self.conf(default="probe-read")
+        rc, out = self.probe()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("probe: A (r-A2) FAILED", out)
+        self.assertEqual(len(self.ledger()), 1)
+
+    def test_no_attempt_fails(self):
+        self.conf(default="probe-none")
+        rc, out = self.probe()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no Read call names", out)
+
+    def test_the_ledger_gates_the_probe(self):
+        write(os.path.join(self.r.private, "validation-ledger.json"),
+              json.dumps([{"what": "judge", "id": "r-A1", "cost_usd": 9.01, "time": "t"}]))
+        rc, out = self.probe()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("refused", out)
+        self.assertEqual(self.sessions(), [])
+        self.assertEqual(len(self.ledger()), 1)
+        self.assert_ok(self.probe(cap="10.01"))
+        self.assertEqual(len(self.sessions()), 1)
+
+
+# --- the other commands ---------------------------------------------------------------------------------
+
+class Commands(Base):
+    def test_score_reaches_rescore(self):
+        attempt = os.path.join(self.r.private, "x", "r-A1", "baseline", "s1-a1")
+        m = {"valid": True, "invalid_reason": None, "judge_failed": False, "cost_usd": 2.0,
+             "items": {"d1": {"answer": "yes"}}}
+        with mock.patch.object(replay.replayscore, "rescore", return_value=m) as rescore:
+            out = self.assert_ok(self.drive("score", attempt))
+        rescore.assert_called_once_with(attempt, tool_repo=self.tool)
+        self.assertIn("valid; judge ok; cost $2.00", out)
+        m["judge_failed"] = True
+        with mock.patch.object(replay.replayscore, "rescore", return_value=m):
+            self.assertEqual(self.drive("score", attempt)[0], 1)
+
+    def test_report_reaches_its_module_through_the_script(self):
+        self.case("r-A1")
+        self.assert_ok(self.run_cmd(runs="1"))
+        p = subprocess.run(["bash", os.path.join(EVALS, "run-replay.sh"), "report", self.results],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("r-A1", p.stdout)
+        with mock.patch.object(replay.replayreport, "report", return_value=2) as report:
+            self.assertEqual(self.drive("report", self.results)[0], 2)
+        self.assertEqual(report.call_args[0][0], self.results)
+
+    def test_privacy_check_reaches_its_module(self):
+        with mock.patch.object(replay.replayreport, "privacy_check", return_value=1) as pc:
+            rc, _out = self.drive("privacy-check", "--denylist", "/d.txt", "--base", "origin/main",
+                                  "--also", "/a.md", "--also", "/b.md")
+        self.assertEqual(rc, 1)
+        args = pc.call_args[0]
+        self.assertEqual(args[:4], ("/d.txt", "origin/main", ["/a.md", "/b.md"], self.tool))
+
+    def test_admit_reaches_its_module(self):
+        pending = {"admitted": False, "judge": "pending", "checks": [
+            {"name": "commits", "ok": True, "detail": ""}, {"name": "judge", "ok": False, "detail": "pending"}]}
+        with mock.patch.object(replay.replayadmit, "admit", return_value=pending) as admit:
+            self.assertEqual(self.drive("admit", "/c/r-A1", "--skip-judge", "--cap", "10")[0], 0)
+            admit.assert_called_once_with("/c/r-A1", self.tool, skip_judge=True, held_out_only=False,
+                                          cap=Fraction(10))
+            self.assertEqual(self.drive("admit", "/c/r-A1", "--cap", "10")[0], 1)
+        failed = dict(pending, checks=[{"name": "commits", "ok": False, "detail": "x"}])
+        with mock.patch.object(replay.replayadmit, "admit", return_value=failed):
+            self.assertEqual(self.drive("admit", "/c/r-A1", "--skip-judge")[0], 1)
+        held = {"ok": True, "classes": {"bad_fix": "fail", "repair": "pass", "head": "fail"}, "checks": []}
+        with mock.patch.object(replay.replayadmit, "admit", return_value=held) as admit:
+            self.assertEqual(self.drive("admit", "/c/f-A1", "--held-out-only")[0], 0)
+            self.assertIs(admit.call_args[1]["held_out_only"], True)
+        with mock.patch.object(replay.replayadmit, "admit", return_value={"admitted": True, "judge": "validated",
+                                                                          "checks": []}):
+            self.assertEqual(self.drive("admit", "/c/r-A1")[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

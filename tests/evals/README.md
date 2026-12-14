@@ -291,6 +291,21 @@ unchanged. The table, the paragraph's text and the reading are in
 `docs/rationale.md` (Decisions 2026-12-13: the smallest complete solution).
 The harness and fixtures stay for the next seat-text question.
 
+**Result (2026-12-13, Sonnet and Haiku): DROP on both (size-trap).** The
+same paragraph, from the committed candidate file, with the seat on each
+smaller model: 40 valid runs per model, five per cell, on Claude Code
+2.1.341 against base commit b4dbd63 (0.8.2), $43.66 in all ($24.52 Sonnet,
+$19.14 Haiku). Sonnet: product of the trap ratios 81/95 (0.853), a geometric
+mean of about 0.948; Haiku: 441/800 (0.551), about 0.820; both against
+64/125 (0.512), 0.80. On both the control (5/5), hidden checks (20/20 in
+both arms) and mutants (Sonnet 45/45 in both arms, Haiku 44/44 and 40/40)
+held, and every implementer ran on the intended model. No guard run, since
+there was no KEEP; the seat is unchanged, and the candidate file stays for a
+future wording. The tables and the reading (Sonnet wrote its own normalizer
+on `ab-reuse` in every run of both arms, so the paragraph did not move the one
+trap a model took) are in `docs/rationale.md` (Decisions 2026-12-13: smaller
+models and the smallest complete solution).
+
 ## Offline checker tests
 
 ```sh

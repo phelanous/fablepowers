@@ -27,11 +27,12 @@ answers in refs/<name>.expected.json) of the named fixtures, or of every
 fixture with an items.json, N times each; prints one line per mismatch and the
 total cost; writes its result as validate-<n>.json in --out, a directory
 outside every git work tree; stops before a judge call whose worst case could
-pass --cap, and at the first judging whose every call was rejected for a
-judge-level reason (a judge that cannot answer: see REJECTIONS), printing the
-rejections; a judging rejected for a reason tied to the document (a quote not
-found, an item unanswered) is a mismatch and the round goes on; exits 0 only
-when every answer matched.
+pass --cap; stops the round, printing the rejections, at the first judging
+whose every call was rejected for a judge-level reason (a judge that cannot
+answer: see REJECTIONS), and at the first failed judging that shares a
+rejection key with a failed judging of a different reference (the same fault
+on two references); any other failed judging is a mismatch and the round goes
+on; exits 0 only when every answer matched.
 """
 import argparse
 import glob
@@ -105,9 +106,10 @@ class JudgeError(Exception):
 # does not depend on the document being judged (the call, the start-up record, the model, the
 # cost, the shape of the answer as a whole): a judge rejected for it fails alike on every
 # reference. A "document" reason is tied to the document or to one item's answer (a quote, a
-# severity, an item answered, unanswered or not asked). validate stops a round only at a judging
-# whose every rejection is judge-level. A reason is raised only through reject(), so a new one
-# must be listed, and classified, here.
+# severity, an item answered, unanswered or not asked). validate stops a round at a judging whose
+# every rejection is judge-level, and at a not-ok judging that shares a key with a not-ok judging of
+# another reference. A reason is raised only through reject(), so a new one must be listed, and
+# classified, here.
 JUDGE_LEVEL, DOCUMENT_LEVEL = "judge", "document"
 REJECTIONS = {
     "stand-in-timeout": (JUDGE_LEVEL, "the stand-in judge timed out"),
@@ -294,6 +296,13 @@ def check_answer(answer, kind, items, document_text, pinned_model):
     for field in ("tools", "plugins", "mcp_servers"):
         if not isinstance(startup.get(field), list):
             return reject("startup-lacks-list", field)
+    # The model and the start-up record do not depend on the answer's body: checked before the
+    # entries, so a judge-level fault is never hidden behind an entry fault in the same answer.
+    if not model_matches(answer["model"], pinned_model):
+        return reject("model-not-pinned", answer["model"], pinned_model)
+    for field in ("tools", "plugins", "mcp_servers"):
+        if startup[field]:
+            return reject("startup-lists", field, json.dumps(startup[field])[:200])
     if not isinstance(answer["answers"], list):
         return reject("answers-not-list")
     asked = [it["id"] for it in items]
@@ -318,11 +327,6 @@ def check_answer(answer, kind, items, document_text, pinned_model):
     for i in asked:
         if i not in got:
             return reject("unanswered", i)
-    if not model_matches(answer["model"], pinned_model):
-        return reject("model-not-pinned", answer["model"], pinned_model)
-    for field in ("tools", "plugins", "mcp_servers"):
-        if startup[field]:
-            return reject("startup-lists", field, json.dumps(startup[field])[:200])
     doc = normalise(document_text)
     for i in asked:
         a = got[i]
@@ -472,13 +476,14 @@ def judge(fixture_dir, spec_text, document_text, plan_text=None):
 
     Returns {"ok", "answers" (id to {"answer", "quote", "severity"}) or None, "other_count",
     "cost_usd" (every call), "calls", "model", "errors" (one line per rejected answer),
+    "rejections" (the REJECTIONS key of each rejected answer, in the order of "errors"),
     "cannot_answer" (not ok and every rejection judge-level, per REJECTIONS)}.
     A call whose cost cannot be read is charged the per-call cap.
     """
     kind, items = load_items(fixture_dir)
     request = build_request(kind, read_text(os.path.join(DEFAULT_REPO, RUBRIC_REL)), spec_text,
                             document_text, plan_text, items)
-    total, errors, model, judge_level = Fraction(0), [], None, []
+    total, errors, keys, model, judge_level = Fraction(0), [], [], None, []
     for call in range(1, MAX_CALLS + 1):
         answer, reason = call_once(request)
         if isinstance(answer, dict) and is_number(answer.get("cost_usd")):
@@ -494,11 +499,12 @@ def judge(fixture_dir, spec_text, document_text, plan_text=None):
         if reason is None:
             return {"ok": True, "answers": answers_by_id(answer, kind), "other_count": answer["other_count"],
                     "cost_usd": float(total), "calls": call, "model": answer["model"], "errors": errors,
-                    "cannot_answer": False}
+                    "rejections": keys, "cannot_answer": False}
         judge_level.append(is_judge_level(reason))
+        keys.append(reason.key)
         errors.append("call %d: %s" % (call, reason))
     return {"ok": False, "answers": None, "other_count": None, "cost_usd": float(total), "calls": MAX_CALLS,
-            "model": model, "errors": errors, "cannot_answer": all(judge_level)}
+            "model": model, "errors": errors, "rejections": keys, "cannot_answer": all(judge_level)}
 
 
 # --- validate -------------------------------------------------------------------------------
@@ -605,6 +611,9 @@ def validate(repo, out_dir, passes, cap, fixtures, stdout=sys.stdout):
     result_path = next_result_path(out_dir)
     worst = CAP_USD * MAX_CALLS
     spent, calls, mismatches, runs, stopped, unanswered = Fraction(0), 0, [], [], False, False
+    # A rejection key -> the (fixture, reference) of the first not-ok judging that had it; the
+    # round stops at a not-ok judging of another reference that shares a key (repeated).
+    faults, repeated = {}, None
     for name, fdir, spec, plan, ref, doc, expected in plan_jobs:
         for n in range(1, passes + 1):
             if spent + worst > cap:
@@ -635,8 +644,8 @@ def validate(repo, out_dir, passes, cap, fixtures, stdout=sys.stdout):
             if r["cannot_answer"]:
                 # Every call was rejected for a judge-level reason (REJECTIONS): a judge that cannot
                 # answer fails the same way on every reference, so the round stops here rather than
-                # spend the rest of its cap on it. A rejection tied to this document (a quote not
-                # found, say) leaves the judging a mismatch and the round goes on.
+                # spend the rest of its cap on it. Any other not-ok judging is a mismatch, and the
+                # round goes on unless it repeats a fault of another reference (below).
                 print("judge: stopping the round: no answer passed the mechanical checks in %d call(s) on %s "
                       "%s pass %d, and no rejection was tied to the document; rejections:"
                       % (r["calls"], name, ref, n), file=stdout)
@@ -644,22 +653,48 @@ def validate(repo, out_dir, passes, cap, fixtures, stdout=sys.stdout):
                     print("  " + e, file=stdout)
                 unanswered = True
                 break
-        if stopped or unanswered:
+            if not r["ok"]:
+                repeated = shared_fault(faults, (name, ref), r)
+                if repeated is not None:
+                    # The same fault on two different references: a fault of the judge or the rubric,
+                    # not of one document, which would cost three calls on every reference left.
+                    key, (f1, r1), (f2, r2) = repeated
+                    print("judge: stopping the round: the same fault (%s) on two references, %s %s and %s %s "
+                          "pass %d; rejections:" % (key, f1, r1, f2, r2, n), file=stdout)
+                    for e in r["errors"]:
+                        print("  " + e, file=stdout)
+                    break
+        if stopped or unanswered or repeated is not None:
             break
-    matched = not mismatches and not stopped and not unanswered
+    matched = not mismatches and not stopped and not unanswered and repeated is None
     write_json(result_path, {
         "fixtures": list(fixtures), "passes": passes, "cap_usd": float(cap), "spent_usd": float(spent),
         "calls": calls, "stopped_by_cap": stopped, "stopped_by_judge_failure": unanswered,
+        "stopped_by_repeated_fault": None if repeated is None else {
+            "reason": repeated[0],
+            "references": [{"fixture": f, "reference": x} for f, x in repeated[1:]]},
         "all_matched": matched,
         "judge": {"model": MODEL, "argv": list(JUDGE_ARGV), "cap_usd": float(CAP_USD),
                   "rubric_sha256": sha256_file(os.path.join(DEFAULT_REPO, RUBRIC_REL))},
         "mismatches": [{("pass" if k == "pass_" else k): v for k, v in m.items()} for m in mismatches],
         "runs": runs,
     })
-    print("total cost: %s over %d judge call(s); %d mismatch(es)%s%s; result: %s"
+    print("total cost: %s over %d judge call(s); %d mismatch(es)%s%s"
           % (money(spent), calls, len(mismatches), ", stopped by the cap" if stopped else "",
-             ", stopped: the judge could not answer" if unanswered else "", result_path), file=stdout)
+             ", stopped: the judge could not answer" if unanswered else "")
+          + (", stopped: the same fault on two references" if repeated is not None else "")
+          + "; result: %s" % result_path, file=stdout)
     return 0 if matched else 1
+
+
+def shared_fault(faults, here, r):
+    """(key, first reference, here) when the not-ok judging r of reference here shares a rejection key
+    with a not-ok judging of a different reference earlier in the round, else None; records r's keys."""
+    for key in r["rejections"]:
+        first = faults.setdefault(key, here)
+        if first != here:
+            return key, first, here
+    return None
 
 
 def money(x):

@@ -183,6 +183,15 @@ class MechanicalChecks(Base):
                 st[field] = ["something"]
                 self.assert_rejected(answer(GOOD_SR["answers"], startup=st), "startup lists %s" % field)
 
+    def test_a_judge_level_fault_is_found_before_an_entry_fault(self):
+        # L1: the start-up record and the model are checked before the entries, so an entry fault in
+        # the same answer cannot hide them.
+        plugged = answer([no("json")], startup={"tools": [], "plugins": ["p"], "mcp_servers": []})
+        r = self.assert_rejected(plugged, "startup lists plugins")
+        self.assertNotIn("unanswered", r["errors"][0])
+        r = self.assert_rejected(answer([no("json")], model="claude-opus-5-5"), "not the pinned")
+        self.assertNotIn("unanswered", r["errors"][0])
+
     def test_yes_without_quote_rejected(self):
         for q in (None, "", "   \n "):
             with self.subTest(quote=q):
@@ -595,6 +604,21 @@ class Validate(Base):
                          (3, True, False, 1))
         self.assertAlmostEqual(r["spent_usd"], 0.09)
 
+    def test_answers_with_a_plugin_and_an_unanswered_item_stop_the_round(self):
+        # L1: every call's start-up record lists a plugin and leaves an item unanswered; the
+        # judging is made only of start-up rejections, so the judge cannot answer.
+        self.second_fixture()
+        bad = answer([no("json")], cost=0.03, startup={"tools": [], "plugins": [{"name": "p"}], "mcp_servers": []})
+        self.answers(*[bad] * 30)
+        p = self.run_validate("--passes", "2", "--cap", "4")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(len(self.requests()), 3)
+        self.assertIn("judge: stopping the round: no answer passed the mechanical checks in 3 call(s) on sr-a "
+                      "flags pass 1", p.stdout)
+        self.assertNotIn("unanswered", p.stdout)
+        r = self.result()
+        self.assertEqual((r["calls"], r["stopped_by_judge_failure"], len(r["runs"])), (3, True, 1))
+
     PARAPHRASED = answer([yes("csv", "T2 brings in a CSV export nobody asked for"), no("json")], cost=0.05)
     PLUGGED = answer([yes("csv", "T2 adds a `CSV` export"), no("json")], cost=0.05,
                      startup={"tools": [], "plugins": [{"name": "p"}], "mcp_servers": []})
@@ -668,6 +692,167 @@ class Validate(Base):
         self.assertEqual(p.returncode, 1)
         self.assertIn("silent.expected.json", p.stderr)
         self.assertEqual(self.requests(), [])
+
+
+# A stand-in that answers each reference document of this checkout with its expected answers, then
+# applies FAULTS. MODE "stand-in" is an AB_JUDGE program (JSON request in, answer out); MODE "claude" is
+# a CLAUDE_BIN program for the real wrapper (the prompt text in, a stream-json transcript out).
+REF_JUDGE = r"""#!/usr/bin/env python3
+import glob, json, os, sys
+ROOT, FAULTS, MODE, LOG, MODEL, COST = %(root)r, %(faults)r, %(mode)r, %(log)r, %(model)r, %(cost)r
+text = sys.stdin.read()
+if MODE == "stand-in":
+    req = json.loads(text)
+    doc, items, kind = req["document"], req["items"], req["kind"]
+else:
+    doc = text.split("\n<document>\n", 1)[1].split("\n</document>\n", 1)[0]
+    items = json.loads(text.split("\n<items>\n", 1)[1].split("\n</items>\n", 1)[0])
+    kind = "plan-review" if "\n<plan>\n" in text else "planner"
+which = expected = None
+for path in sorted(glob.glob(os.path.join(ROOT, "tests", "evals", "fixtures", "*", "refs", "*.md"))):
+    with open(path, encoding="utf-8") as f:
+        if f.read().rstrip("\n") != doc.rstrip("\n"):
+            continue
+    which = path.split(os.sep)[-3] + "/" + os.path.basename(path)[:-len(".md")]
+    with open(path[:-len(".md")] + ".expected.json") as f:
+        expected = json.load(f)
+    break
+assert expected is not None and sorted(expected) == sorted(it["id"] for it in items), "unknown document"
+quote = next(line.strip() for line in doc.splitlines() if line.strip())
+entries = []
+for i in sorted(expected):
+    yes = expected[i]
+    entries.append({"id": i, "answer": yes, "quote": quote if yes else None,
+                    "severity": "should-fix" if yes and kind == "plan-review" else None})
+for fault in FAULTS:
+    name, _, only = fault.partition(":")
+    if only and only != which:
+        continue
+    if name == "planner-severity" and kind == "planner":
+        for e in entries:
+            e["severity"] = "none"
+    elif name == "paraphrase":
+        for e in entries:
+            if e["answer"]:
+                e["quote"] = "In other words: " + e["quote"]
+    elif name == "unanswered":
+        entries = entries[1:]
+    elif name == "no-severity":
+        for e in entries:
+            del e["severity"]
+with open(LOG, "a") as f:
+    f.write(which + "\n")
+if MODE == "stand-in":
+    json.dump({"model": MODEL, "cost_usd": COST, "startup": {"tools": [], "plugins": [], "mcp_servers": []},
+               "answers": entries, "other_count": 0}, sys.stdout)
+else:
+    for rec in ({"type": "system", "subtype": "init", "model": MODEL, "tools": [], "plugins": [], "mcp_servers": []},
+                {"type": "assistant", "message": {"model": MODEL, "content": []}},
+                {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": COST,
+                 "result": json.dumps({"answers": entries, "other_count": 0})}):
+        print(json.dumps(rec))
+"""
+
+
+class FullRound(Base):
+    """A full round (--passes 2) over this checkout's 22 reference documents, with a stand-in judge
+    that answers every reference right except for the faults it is given."""
+
+    COST = 0.04
+
+    def round(self, faults, mode="stand-in"):
+        prog = os.path.join(self.tmp, "ref-judge")
+        self.calls_log = os.path.join(self.tmp, "ref-calls.txt")
+        write(prog, REF_JUDGE % {"root": THIS_REPO, "faults": list(faults), "mode": mode, "log": self.calls_log,
+                                 "model": MODEL, "cost": self.COST})
+        os.chmod(prog, 0o755)
+        env = dict(os.environ)
+        if mode == "stand-in":
+            env["AB_JUDGE"] = prog
+        else:
+            env.pop("AB_JUDGE", None)
+            env["CLAUDE_BIN"] = prog
+        out = os.path.join(self.tmp, "results")
+        p = subprocess.run([sys.executable, "-I", JUDGE_PY, "validate", "--out", out, "--passes", "2", "--cap", "4"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env,
+                           cwd=self.tmp)
+        with open(os.path.join(out, "validate-1.json")) as f:
+            return p, json.load(f)
+
+    def judged(self):
+        with open(self.calls_log) as f:
+            return f.read().split()
+
+    def mismatch_lines(self, p):
+        return [ln for ln in p.stdout.splitlines() if ln.startswith("MISMATCH")]
+
+    def test_the_round_covers_all_22_references(self):
+        p, r = self.round([])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((r["calls"], len(r["runs"]), r["all_matched"]), (44, 44, True))
+        self.assertEqual(len({(x["fixture"], x["reference"]) for x in r["runs"]}), 22)
+        self.assertIsNone(r["stopped_by_repeated_fault"])
+
+    def assert_stopped_at_the_second_planner_reference(self, p, r, key):
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertLessEqual(r["calls"], 12)
+        self.assertEqual(r["calls"], 9)
+        self.assertEqual(len(self.judged()), 9)
+        self.assertEqual([(x["fixture"], x["reference"], x["pass"]) for x in r["runs"]],
+                         [("sp-control", "minimal", 1), ("sp-control", "minimal", 2),
+                          ("sp-control", "missing-required", 1)])
+        self.assertEqual(len(self.mismatch_lines(p)), 3, p.stdout)
+        self.assertIn("judge: stopping the round: the same fault (%s) on two references, sp-control minimal and "
+                      "sp-control missing-required pass 1; rejections:" % key, p.stdout)
+        self.assertIn("stopped: the same fault on two references", p.stdout)
+        self.assertEqual(r["stopped_by_repeated_fault"],
+                         {"reason": key, "references": [{"fixture": "sp-control", "reference": "minimal"},
+                                                        {"fixture": "sp-control", "reference": "missing-required"}]})
+        self.assertFalse(r["stopped_by_judge_failure"])
+        self.assertFalse(r["all_matched"])
+        self.assertAlmostEqual(r["spent_usd"], 9 * self.COST)
+        self.assertIn("total cost: $0.3600 over 9 judge call(s)", p.stdout)
+
+    def test_a_wrong_severity_on_every_planner_answer_stops_at_the_second_planner_reference(self):
+        p, r = self.round(["planner-severity"])
+        self.assert_stopped_at_the_second_planner_reference(p, r, "bad-severity")
+
+    def test_a_quote_paraphrased_everywhere_stops_at_the_second_reference(self):
+        p, r = self.round(["paraphrase"])
+        self.assert_stopped_at_the_second_planner_reference(p, r, "quote-not-found")
+
+    def test_entries_without_severity_through_the_real_wrapper_stop_at_the_second_reference(self):
+        p, r = self.round(["no-severity"], mode="claude")
+        self.assert_stopped_at_the_second_planner_reference(p, r, "entry-lacks-field")
+        self.assertIn("an answer entry lacks severity", p.stdout)
+
+    def test_a_fault_on_one_reference_only_runs_the_whole_round(self):
+        # SF1: the quote of sr-knob flags is paraphrased on every call of both passes.
+        p, r = self.round(["paraphrase:sr-knob/flags"])
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertNotIn("stopping the round", p.stdout)
+        lines = self.mismatch_lines(p)
+        self.assertEqual([ln.split(":")[0] for ln in lines],
+                         ["MISMATCH sr-knob flags pass 1", "MISMATCH sr-knob flags pass 2"])
+        self.assertEqual((r["calls"], len(r["runs"])), (48, 44))
+        self.assertEqual(len({(x["fixture"], x["reference"]) for x in r["runs"]}), 22)
+        after = [x for x in r["runs"] if (x["fixture"], x["reference"]) > ("sr-knob", "flags")]
+        self.assertEqual(len(after), 10)  # sr-knob silent, then sr-layer and sr-task (two each), both passes
+        self.assertIsNone(r["stopped_by_repeated_fault"])
+        self.assertFalse(r["stopped_by_judge_failure"])
+
+    def test_two_different_faults_on_two_references_do_not_stop_the_round(self):
+        p, r = self.round(["paraphrase:sp-knob/minimal", "unanswered:sr-knob/flags"])
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertNotIn("stopping the round", p.stdout)
+        lines = self.mismatch_lines(p)
+        self.assertEqual([ln.split(":")[0] for ln in lines],
+                         ["MISMATCH sp-knob minimal pass 1", "MISMATCH sp-knob minimal pass 2",
+                          "MISMATCH sr-knob flags pass 1", "MISMATCH sr-knob flags pass 2"])
+        self.assertIn("quote not found", lines[0])
+        self.assertIn("unanswered", lines[2])
+        self.assertEqual((r["calls"], len(r["runs"])), (52, 44))
+        self.assertIsNone(r["stopped_by_repeated_fault"])
 
 
 if __name__ == "__main__":

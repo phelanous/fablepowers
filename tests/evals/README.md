@@ -496,26 +496,49 @@ plan, for every `sp-*` fixture one missing a required item, and for
 `sp-control` a minimal one. `validate` judges every reference `--passes`
 times, prints one `MISMATCH` line per wrong answer and the total cost,
 writes `validate-<n>.json` into `--out` (outside every git work tree), stops
-before a judging that could pass `--cap` (it can make three calls at $0.25),
-stops at the first judging whose three calls were all rejected for reasons
-that do not depend on the document (a judge that cannot answer at all: the
-start-up record lists something, the model is not the pinned one, there is no
-result or no cost, or the answer does not parse), printing the rejections,
-and exits 0 only when every answer matched. A judging rejected for any reason
-tied to its document (a quote not found, a yes without a quote or severity,
-an item unanswered, answered twice or not asked) is a mismatch, printed with
-its rejections, and the round goes on to the next reference. All
-rounds together, and the smoke judging before them, are capped at $4.
+before a judging that could pass `--cap` (it can make three calls at $0.25,
+so a judging is not started when the spent total plus $0.75 would pass the
+cap), and exits 0 only when every answer matched.
 
-First a smoke judging: each reference of one fixture once, which shows
-whether the judge answers at all before a round is paid for. A judge that
-cannot answer stops it after one judging, at most $0.75; fix that before any
-round (a fix round, reviewed as the workflow requires). Its mismatches, if
-any, are read like a round's. A rubric change made after it counts as one of
-the two corrections the rounds allow (below).
+A judging whose three calls were all rejected is a failed judging: a
+mismatch, printed with its rejections. Each rejection has a reason, and
+`REJECTIONS` in `lib/abjudge.py` classes every reason in one of two classes.
+A judge-level reason does not depend on the document: the call itself (it
+timed out, did not start, wrote no result or failed), a reply that does not
+parse or records no cost, an answer malformed as a whole (a top-level field
+missing or of the wrong type), a model that is not the pinned one, or a
+start-up record that lists something. A document-level reason concerns one
+item's entry: its shape (not an object, a field missing, an answer that is
+not true or false, a quote that is not text), its id (not asked, answered
+twice), its severity (outside the set), an item left unanswered, or a yes
+without a quote, without a severity, or with a quote not found in the
+document. A round stops early, printing the rejections, in exactly two
+cases:
+
+1. a failed judging whose every rejection is judge-level: the judge cannot
+   answer at all;
+2. the same fault on two references: a failed judging that shares a reason
+   with a failed judging of a different reference document earlier in the
+   round (the two passes over one reference never count as two). The stop
+   line names the shared reason and the two references.
+
+Any other failed judging is a mismatch and the round goes on. On a stop the
+result file still records what was spent, and the command exits non-zero.
+All rounds together, and the smoke judging before them, are capped at $4.
+
+First a smoke judging: each reference of one fixture of each kind (`sr-knob`
+and `sp-control`, four references) once, which shows whether the judge
+answers both kinds at all before a round is paid for. A judge that cannot
+answer stops it after one judging, at most $0.75, and the same fault on two
+references after two; fix that before any round (a fix round, reviewed as
+the workflow requires). Its cap, $1.5, lets the fourth judging start while
+the first three spent at most $0.75, which they always do when each is
+answered on its first call (at most $0.25 a call). Its mismatches, if any,
+are read like a round's. A rubric change made after it counts as one of the
+two corrections the rounds allow (below).
 
 ```sh
-python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 1 --cap 1.5 sr-knob
+python3 -I tests/evals/lib/abjudge.py validate --out "$HOME/ab-results/judge" --passes 1 --cap 1.5 sr-knob sp-control
 ```
 
 Then each round, the first included, judges the whole reference set twice

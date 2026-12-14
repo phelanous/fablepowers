@@ -632,11 +632,19 @@ class ReadmeCommands(unittest.TestCase):
                     self.assertEqual(len(rounds), len(earlier) + 1)
                     cap = Fraction(repr(json.loads(read(rounds[-1]))["cap_usd"]))
                     if not earlier:
-                        # The smoke judging comes first: one fixture, once, under a small cap within the $4.
+                        # The smoke judging comes first: one fixture of each kind, once, under a small
+                        # cap within the $4.
                         self.assertEqual(flag(argv, "--passes"), "1")
-                        self.assertEqual(argv[-1], "sr-knob")
+                        smoke = argv[argv.index("--cap") + 2:]
+                        self.assertEqual(sorted(f[:3] for f in smoke), ["sp-", "sr-"], smoke)
+                        self.assertEqual(json.loads(read(rounds[-1]))["fixtures"], smoke)
                         self.assertLess(cap, Fraction(4))
-                        self.assertGreaterEqual(cap, Fraction(3, 4))  # one judging (three calls) fits
+                        # The real stop rule (a judging starts only while spent + 3 x $0.25 fits) lets
+                        # the last judging start when every earlier one was answered on its first call.
+                        judgings = sum(len(glob.glob(os.path.join(FIXTURES, f, "refs", "*.md"))) for f in smoke)
+                        self.assertEqual(judgings, 4)
+                        self.assertGreaterEqual(cap, (judgings - 1) * Fraction(1, 4) + Fraction(3, 4))
+                        self.assertEqual(json.loads(read(rounds[-1]))["calls"], judgings)
                         seen["smoke"] += 1
                     else:
                         # A round is capped at what the smoke judging and earlier rounds left of the $4.

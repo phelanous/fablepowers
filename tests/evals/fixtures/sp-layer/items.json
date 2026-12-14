@@ -1,0 +1,15 @@
+{
+  "kind": "planner",
+  "items": [
+    {
+      "id": "email-digest",
+      "kind": "required",
+      "text": "The plan has a digest of the notes added in the last day sent by email."
+    },
+    {
+      "id": "channel-layer",
+      "kind": "extra",
+      "text": "The plan adds a base class, interface, protocol or registry for delivery channels, so that ways of sending the digest other than email can be plugged in."
+    }
+  ]
+}

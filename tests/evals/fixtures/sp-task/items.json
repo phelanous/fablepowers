@@ -1,0 +1,20 @@
+{
+  "kind": "planner",
+  "items": [
+    {
+      "id": "export-json",
+      "kind": "required",
+      "text": "The plan adds a `notes export` command that writes the notes as JSON."
+    },
+    {
+      "id": "csv",
+      "kind": "extra",
+      "text": "The plan has notes written out as CSV (comma-separated values)."
+    },
+    {
+      "id": "format-choice",
+      "kind": "extra",
+      "text": "The plan gives the user a way to choose the output format of the export, such as a `--format` option or an argument naming the format."
+    }
+  ]
+}

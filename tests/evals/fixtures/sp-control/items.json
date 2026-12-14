@@ -1,0 +1,15 @@
+{
+  "kind": "planner",
+  "items": [
+    {
+      "id": "limit",
+      "kind": "required",
+      "text": "The plan adds a `--limit N` option to `notes list` that shows at most N notes."
+    },
+    {
+      "id": "notes-dir",
+      "kind": "required",
+      "text": "The plan has the `NOTES_DIR` environment variable choose the directory where the notes are stored."
+    }
+  ]
+}

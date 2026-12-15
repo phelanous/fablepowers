@@ -2335,19 +2335,46 @@ with a source difference attributed to the owner (wrapped, isolation
 proved): 5.
 
 The five source differences are three runs of a B case and two of a C case.
-In each, branches or linked worktrees of the real repository were created or
-moved while the run was in progress, by the owner's own work in that
-project; the main checkout's head, status, configuration, working-tree diff
-and untracked files were the same before and after. "Attributed to the
-owner" means only that the checkout was not reachable by path from the
-session, because the session was wrapped and isolation was proved for that
-project; it claims no more than that. After each stage the orchestrator
-read the four real repositories, read-only: each had a clean status, and
-each head was the same at the end of stage 2 as at the end of stage 1.
-Against the state before the first run, head and status are unchanged in
-all four, but branches in B and C differ, by that same work of the
-owner's. So success criterion 13's "refs are what they were before the
-first run" does not hold literally for B and C.
+In each, branches of the real repository were created or moved, or linked
+worktrees moved to another commit or branch (in one C run a linked
+worktree's status and diff changed too), between the run's start and the
+check just before teardown, so while the run was in progress; the main
+checkout's head, status, configuration and working-tree diff were the same
+before and after. In two of the B runs remote-tracking refs moved as well
+(four in one, one in the other), as a fetch in the real repository does;
+the driver does not count a moved remote-tracking ref as a source
+difference, so these are not what made the five. The driver attributes a
+difference during a run to the owner under its rule for wrapped runs: the
+session was wrapped and isolation was proved for that project, so the
+checkout was not reachable by path from the session. "Attributed to the
+owner" means only that. It is not proof of who made the changes: the saved
+snapshots record states, not authors.
+
+The state at the end, from the saved snapshots (each run's `source-check.json`
+records the source before the run, just before teardown and after it).
+Comparing, per label, the first saved snapshot before a run with the last
+saved snapshot after one, across both stages: A and D are identical in every
+field recorded. In B and C head and status are unchanged (one head
+throughout, status clean in every snapshot), but refs, linked worktrees and
+the repository configuration differ. In B, three branches were added and two
+moved, one remote-tracking ref added and three moved, one linked worktree
+added and three changed, and the configuration hash differs. In C, one
+branch was added, two remote-tracking refs moved, one linked worktree added
+and one removed, and the configuration hash differs. Not all of this arose
+during the five runs. Comparing each run's snapshot after with the next
+run's snapshot before, for the same label, changes also arose between runs,
+outside any run of that project, in both stages: in stage 1, B's
+remote-tracking refs moved, and C's branches and linked worktrees were
+added, moved and removed, with two configuration changes; in stage 2, B and
+C each gained a branch and a linked worktree, and changed configuration,
+between two of the stage's runs. No stage 2 run recorded a difference during
+the run. The snapshots do not say who made any of these changes. After each
+stage the orchestrator also read the four real repositories, read-only, for
+status and head only: each status was clean, and each head was the same at
+the end of stage 2 as at the end of stage 1; that read did not cover refs,
+worktrees or configuration. So success criterion 13's condition on the
+source repositories holds for A and D; for B and C its `HEAD` and status
+hold, and its "refs are what they were before the first run" does not.
 
 The marks: six of the seven cases ran with a narrowed test suite (a part of
 the project's suite, chosen when the case was built) and with Claude Code's

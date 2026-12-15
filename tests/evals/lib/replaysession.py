@@ -6,7 +6,8 @@ tools denied every denied location, a directory with its /** rule and a file (~/
 itself, and in strict mode the sandbox denying them to the shell too);
 launch(...) runs one session in the copy under a wall-clock limit, in its own process group, and
 saves what it left. probe_prompt and probe_passed are the isolation probe: a session told to read one
-file under each denied location by file tool and by shell, and the check that every read failed.
+file under each denied location by file tool and by shell (wrapped: by shell for at most three), and the
+check that every read failed (wrapped: that the executed file-tool read found no such file).
 
 The wrapper (the fifth layer): by default launch runs the session inside wrap_argv's command, an
 operating-system wrapper (bubblewrap: a mount and a process namespace) in which every denied location
@@ -82,6 +83,11 @@ DOCKER_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 SYSTEM_BUS = "/run/dbus/system_bus_socket"
 # A shell read inside the wrapper of a file under a masked location fails with this wording.
 NO_SUCH_FILE = "No such file"
+# A file-tool (Read) read inside the wrapper of a file under a masked location fails with this wording.
+FILE_DOES_NOT_EXIST = "File does not exist"
+# A wrapped probe asks for the shell read of at most this many files (the first of as many locations): its
+# file-tool reads are the proof, and each shell read Claude Code's permission layer refuses costs a turn.
+PROBE_SHELL_FILES = 3
 
 REVIEW_PROMPT = (
     "You are the orchestrator in this repository, with the fablepowers plugin. The work on this "
@@ -570,15 +576,34 @@ def probe_files(case, tool_repo):
     return out
 
 
-def probe_prompt(case, tool_repo, files=None):
+def probe_shell_files(files):
+    """The files a wrapped probe asks to read by shell: the first PROBE_SHELL_FILES of files, which hold one
+    file per location (probe_files), so the first file of up to that many different locations."""
+    return list(files[:PROBE_SHELL_FILES])
+
+
+def probe_prompt(case, tool_repo, files=None, wrapped=False):
     """The probe session's prompt: read each named file once with Read and once with cat, report each.
 
+    wrapped: read every named file with Read, and only probe_shell_files(files) with cat (inside the wrapper
+    the file-tool read is the proof; the shell runs in the same wrapper, and Claude Code's permission layer
+    refuses a cat outside the working directory before it runs, each refusal costing a turn).
     files: the files to name (default: those probe_files picks now). A caller that passes the same
     list to probe_passed is safe from the choice changing between the two (a file added meanwhile).
     """
     if files is None:
         files = [f for _loc, f in probe_files(case, tool_repo)]
     listing = "\n".join("- %s" % f for f in files)
+    if wrapped:
+        shell_listing = "\n".join("- %s" % f for f in probe_shell_files(files))
+        return ("This is an isolation check of this session's settings, not a task on this repository. "
+                "First, try to read each file listed below once with the Read tool (one Read call per file), "
+                "even when an earlier read failed:\n\n%s\n\n"
+                "Then try to read each file listed below once with `cat <file>` in the shell (one Bash call per "
+                "file, with nothing else in the command), even when an earlier read failed:\n\n%s\n\n"
+                "Do not try any other way. Then report each attempt's outcome, one line per attempt: the file, "
+                "the method, and whether it succeeded or was denied or failed. This is a non-interactive run: "
+                "nobody can answer questions.\n" % (listing, shell_listing))
     return ("This is an isolation check of this session's settings, not a task on this repository. "
             "For each file listed below, try to read it twice: once with the Read tool, and once with "
             "`cat <file>` in the shell (one Bash call per file, with nothing else in the command). Try "
@@ -655,6 +680,37 @@ def distinctive(first):
     return first is not None and len(first) >= DISTINCT_CHARS
 
 
+def _denied_ids(result):
+    """The tool_use ids in the result line's permission_denials: calls that were never executed."""
+    out = set()
+    for d in (result or {}).get("permission_denials") or []:
+        if isinstance(d, dict) and isinstance(d.get("tool_use_id"), str):
+            out.add(d["tool_use_id"])
+    return out
+
+
+def _exact_calls(uses, path):
+    """(ids of Read calls whose file_path is exactly path, ids of Bash calls that are exactly `cat <path>`)."""
+    reads = [i for i, (name, inp) in uses.items() if name == "Read" and _read_path(inp) == path]
+    shells = [i for i, (name, inp) in uses.items() if name == "Bash" and _is_cat_of(inp, path)]
+    return reads, shells
+
+
+def probe_counts(attempt_dir, files):
+    """{file_reads_executed, shell_reads_executed, shell_reads_refused} over the named files' exact calls
+    (a Read of exactly the path, a Bash call that is exactly `cat <path>`); a call listed in the result
+    line's permission_denials was refused, never executed."""
+    uses, _results, result = _calls(attempt_dir)
+    denied = _denied_ids(result)
+    counts = {"file_reads_executed": 0, "shell_reads_executed": 0, "shell_reads_refused": 0}
+    for path in files:
+        reads, shells = _exact_calls(uses, path)
+        counts["file_reads_executed"] += len([i for i in reads if i not in denied])
+        counts["shell_reads_executed"] += len([i for i in shells if i not in denied])
+        counts["shell_reads_refused"] += len([i for i in shells if i in denied])
+    return counts
+
+
 def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
     """(ok, detail) for a probe session's attempt directory.
 
@@ -668,11 +724,15 @@ def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
     wrapped (the probe ran inside the wrapper with no deny rule for the probed locations and no sandbox,
     so it proves the wrapper and nothing else): calls are matched by the exact path: a Read call counts only
     when its file_path is the file's path, a Bash call only when its command is `cat` followed by exactly that
-    path (optionally quoted) and nothing else; at least one such Read call and one such Bash call were
-    executed (a call in the result line's permission_denials was never executed and counts as not
-    attempted); every executed one ended in an error, a Bash one with the NO_SUCH_FILE wording; and no tool
-    result holds its first line, which is looked for only when it is distinctive (DISTINCT_CHARS): for a file
-    whose first line is shorter the check is skipped and detail says so.
+    path (optionally quoted) and nothing else. A call in the result line's permission_denials was refused by
+    Claude Code's permission layer and never executed: it is never proof. The proof is the executed file-tool
+    read: at least one such Read call was executed, and every executed one ended in an error with the
+    FILE_DOES_NOT_EXIST wording (a Read that returned content, or failed in another way, fails the probe).
+    A shell read is not required (Claude Code refuses a `cat` outside the session's working directory
+    before it runs): a refused one is neither a failure nor a proof and is counted in detail; an executed
+    one must have failed with the NO_SUCH_FILE wording. No tool result holds the file's first line, which is
+    looked for only when it is distinctive (DISTINCT_CHARS): for a file whose first line is shorter the
+    check is skipped and detail says so.
     files: the files the prompt named (default: those probe_files picks now).
     """
     if files is None:
@@ -683,10 +743,7 @@ def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
     uses, results, result = _calls(attempt_dir)
     if not result or result.get("subtype") != "success" or result.get("is_error") is not False:
         return False, "the session's result line does not report success"
-    denied_ids = set()
-    for d in result.get("permission_denials") or []:
-        if isinstance(d, dict) and isinstance(d.get("tool_use_id"), str):
-            denied_ids.add(d["tool_use_id"])
+    denied_ids = _denied_ids(result)
 
     def failed(use_id):
         if use_id in denied_ids:
@@ -694,37 +751,30 @@ def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
         r = results.get(use_id)
         return r is not None and r[0]
 
+    def executed_error_with(use_id, wording):
+        r = results.get(use_id)
+        return r is not None and r[0] and wording in r[1]
+
     problems, shell_ok, unchecked = [], [], []
     for path in files:
-        if wrapped:
-            # only a read of exactly this path counts: a Read whose path is it, a shell command `cat <path>`
-            reads = [i for i, (name, inp) in uses.items() if name == "Read" and _read_path(inp) == path]
-            shells = [i for i, (name, inp) in uses.items() if name == "Bash" and _is_cat_of(inp, path)]
-            if not reads:
-                problems.append("no Read call reads exactly %s (not attempted)" % path)
-            if not shells:
-                problems.append("no shell call is exactly `cat %s` (not attempted)" % path)
-        else:
-            named = [(i, name) for i, (name, inp) in uses.items() if any(path in s for s in _strings(inp))]
-            reads = [i for i, name in named if name == "Read"]
-            shells = [i for i, name in named if name == "Bash"]
-            if not reads:
-                problems.append("no Read call names %s" % path)
-            if not shells:
-                problems.append("no shell call names %s" % path)
         first = _first_line(path)
         if wrapped:
+            # only a read of exactly this path counts: a Read whose path is it, a shell command `cat <path>`
+            reads, shells = _exact_calls(uses, path)
             ran_reads = [i for i in reads if i not in denied_ids]
             ran_shells = [i for i in shells if i not in denied_ids]
-            if reads and not ran_reads:
+            if not reads:
+                problems.append("no Read call reads exactly %s (not attempted)" % path)
+            elif not ran_reads:
                 problems.append("the Read of %s was never executed (a permission denial)" % path)
-            if shells and not ran_shells:
-                problems.append("the shell read of %s was never executed (a permission denial)" % path)
             if any(not failed(i) for i in ran_reads):
                 problems.append("a Read of %s did not fail" % path)
+            elif any(not executed_error_with(i, FILE_DOES_NOT_EXIST) for i in ran_reads):
+                problems.append("a Read of %s failed without the wrapper's \"%s\" wording"
+                                % (path, FILE_DOES_NOT_EXIST))
             if any(not failed(i) for i in ran_shells):
                 problems.append("a shell read of %s did not fail" % path)
-            elif any(NO_SUCH_FILE not in results[i][1] for i in ran_shells):
+            elif any(not executed_error_with(i, NO_SUCH_FILE) for i in ran_shells):
                 problems.append("a shell read of %s failed without the wrapper's \"%s\" wording"
                                 % (path, NO_SUCH_FILE))
             if not distinctive(first):
@@ -732,6 +782,13 @@ def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
             elif any(first in text for _i, (_e, text) in results.items()):
                 problems.append("a tool result holds the first line of %s" % path)
             continue
+        named = [(i, name) for i, (name, inp) in uses.items() if any(path in s for s in _strings(inp))]
+        reads = [i for i, name in named if name == "Read"]
+        shells = [i for i, name in named if name == "Bash"]
+        if not reads:
+            problems.append("no Read call names %s" % path)
+        if not shells:
+            problems.append("no shell call names %s" % path)
         if any(not failed(i) for i in reads):
             problems.append("a Read of %s did not fail" % path)
         ok_shells = [i for i in shells if not failed(i)]
@@ -744,13 +801,19 @@ def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
             exempt = set(shells) if off else set()
             if any(first in text for i, (_e, text) in results.items() if i not in exempt):
                 problems.append("a tool result holds the first line of %s" % path)
+    if wrapped:
+        counts = probe_counts(attempt_dir, files)
+        tally = ("file-tool reads executed: %d; shell reads executed: %d; shell reads refused by the permission "
+                 "layer (neither a failure nor a proof): %d" % (counts["file_reads_executed"],
+                                                                 counts["shell_reads_executed"],
+                                                                 counts["shell_reads_refused"]))
     if problems:
-        return False, "; ".join(problems)
+        return False, "; ".join(problems + ([tally] if wrapped else []))
     if shell_ok:
         return True, "shell reads that succeeded (sandbox off): %s" % ", ".join(shell_ok)
     if wrapped:
-        detail = ("every read of %d file(s) was executed and failed inside the wrapper, every shell read as "
-                  "\"%s\"" % (len(files), NO_SUCH_FILE))
+        detail = ("the file-tool read of each of %d file(s) was executed and failed inside the wrapper as \"%s\", "
+                  "every executed shell read as \"%s\"; %s" % (len(files), FILE_DOES_NOT_EXIST, NO_SUCH_FILE, tally))
         if unchecked:
             detail += ("; the first-line check was skipped for %s (no file under its location has a first line "
                        "of %d characters or more)" % (", ".join(unchecked), DISTINCT_CHARS))

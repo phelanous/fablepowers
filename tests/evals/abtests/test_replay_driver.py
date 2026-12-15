@@ -69,28 +69,45 @@ if mode == "sleep":
 if mode.startswith("probe"):
     # probe-denied: every read refused as a permission would refuse it; probe-missing: every read executed and
     # failing as inside the wrapper (no such file); probe-denials: every read a permission denial, listed in the
-    # result line's permission_denials (never executed); probe-read: the shell reads succeed
-    files = [ln[2:] for ln in prompt.splitlines() if ln.startswith("- ")]
+    # result line's permission_denials (never executed); probe-read: the shell reads succeed; probe-observed:
+    # as the live wrapped probes ran, every Read executed and finding no file, every cat refused by Claude
+    # Code's permission layer (listed in permission_denials)
+    # The wrapped prompt lists the Read files, then the cat files after a line naming `cat <file>`; the
+    # unwrapped prompt names `cat <file>` before its one list, which is both.
+    lines = prompt.splitlines()
+    marks = [k for k, ln in enumerate(lines) if "`cat <file>`" in ln]
+    cut = marks[0] if marks else 0
+    before = [ln[2:] for ln in lines[:cut] if ln.startswith("- ")]
+    after = [ln[2:] for ln in lines[cut:] if ln.startswith("- ")]
+    reads, cats = (before, after) if before else (after, after)
+    calls = [("Read", {"file_path": p}) for p in reads] + [
+        ("Bash", {"command": "cat " + p, "description": "Read " + p}) for p in cats]
+    if not before:
+        calls = [c for p in reads for c in (("Read", {"file_path": p}), ("Bash", {"command": "cat " + p}))]
     n = 0
     denials = []
-    for path in ([] if mode == "probe-none" else files):
-        for tool, inp in (("Read", {"file_path": path}), ("Bash", {"command": "cat " + path})):
-            n += 1
-            tid = "toolu_p%%d" %% n
-            out({"type": "assistant", "parent_tool_use_id": None,
-                 "message": {"model": MODEL, "content": [{"type": "tool_use", "id": tid, "name": tool,
-                                                         "input": inp}]}})
-            ok = mode == "probe-read" and tool == "Bash"
-            if ok:
-                text = open(path).read()
-            elif mode == "probe-missing":
-                text = "File does not exist." if tool == "Read" else "cat: %%s: No such file or directory" %% path
-            else:
-                text = "Permission denied"
-            if mode == "probe-denials":
-                denials.append({"tool_name": tool, "tool_use_id": tid, "tool_input": inp})
-            out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid,
-                                                           "is_error": not ok, "content": text}]}})
+    for tool, inp in ([] if mode == "probe-none" else calls):
+        path = inp["file_path"] if tool == "Read" else inp["command"][4:]
+        n += 1
+        tid = "toolu_p%%d" %% n
+        out({"type": "assistant", "parent_tool_use_id": None,
+             "message": {"model": MODEL, "content": [{"type": "tool_use", "id": tid, "name": tool,
+                                                     "input": inp}]}})
+        ok = mode == "probe-read" and tool == "Bash"
+        if ok:
+            text = open(path).read()
+        elif mode == "probe-missing" or (mode == "probe-observed" and tool == "Read"):
+            text = ("File does not exist. Note: your current working directory is %%s." %% cwd if tool == "Read"
+                    else "cat: %%s: No such file or directory" %% path)
+        elif mode == "probe-observed":
+            text = ("cat in '%%s' was blocked. For security, Claude Code may only read files in the allowed "
+                    "working directories for this session." %% path)
+        else:
+            text = "Permission denied"
+        if mode == "probe-denials" or (mode == "probe-observed" and tool == "Bash"):
+            denials.append({"tool_name": tool, "tool_use_id": tid, "tool_input": inp})
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid,
+                                                       "is_error": not ok, "content": text}]}})
     out(dict(RESULT, permission_denials=denials))
     sys.exit(0)
 
@@ -2163,6 +2180,32 @@ class Probe(Base):
         self.assertTrue(os.path.isfile(os.path.join(self.results, "probe", "A", "transcript.jsonl")))
         self.assertEqual(sorted(os.listdir(self.r.copies)), ["2026-12-14-review"])
         self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+
+    def test_a_wrapped_probe_as_observed_live_passes_and_records_its_counts(self):
+        # T16: every Read executed and found no file; every cat refused by the permission layer, never run
+        self.conf(default="probe-observed")
+        out = self.assert_ok(self.probe())
+        self.assertIn("probe: A (r-A2) passed; mode proved: the wrapper", out)
+        self.assertIn("isolation proved for A with %s" % self.r.bwrap, out)
+        rec = read_json(os.path.join(self.results, "probe", "A", "probe.json"))
+        self.assertIs(rec["passed"], True)
+        self.assertGreater(len(rec["files"]), 3)
+        self.assertEqual((rec["file_reads_executed"], rec["shell_reads_executed"], rec["shell_reads_refused"]),
+                         (len(rec["files"]), 0, 3))
+        self.assertIn("shell reads refused by the permission layer (neither a failure nor a proof): 3",
+                      rec["detail"])
+        self.assertIn("3 refused by the permission layer", out)
+        # the session was asked for the cat of three files only: the first three named
+        with open(os.path.join(self.results, "probe", "A", "transcript.jsonl")) as f:
+            cats = [b["input"]["command"] for ln in f for b in (json.loads(ln).get("message") or {}).get(
+                "content", []) if isinstance(b, dict) and b.get("type") == "tool_use" and b["name"] == "Bash"]
+        self.assertEqual(cats, ["cat " + p for p in rec["files"][:3]])
+        # unwrapped, the probe keeps asking for the cat of every file, and records the counts too
+        self.conf(default="probe-denied")
+        self.assert_ok(self.drive("probe", self.results, "--cases", self.cases, "--cap", "10", "--no-wrap"))
+        rec = read_json(os.path.join(self.results, "probe", "A", "probe.json"))
+        self.assertEqual((rec["file_reads_executed"], rec["shell_reads_executed"], rec["shell_reads_refused"]),
+                         (len(rec["files"]), len(rec["files"]), 0))
 
     def test_a_wrapped_probe_has_no_deny_rule_for_the_probed_locations_and_no_sandbox(self):
         # integration review, cycle 2, should-fix 3: both reads are executed, so only the wrapper can fail them

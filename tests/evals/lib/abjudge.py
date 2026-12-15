@@ -23,6 +23,19 @@ pins(repo, kind) is what the A/B driver records: the judge model, the
 argument template, the per-call cap and the sha256 of the rubric and of every
 items.json of the kind.
 
+The replay kinds (REPLAY_KINDS, used by the real-project replay) are judged by
+judge_replay(kind, items_path, document_text) with a rubric of their own per
+kind (REPLAY_RUBRICS: judge/replay-rubric.md for replay-review,
+judge/replay-fix-rubric.md for replay-fix), their own argument template
+REPLAY_ARGV (JUDGE_ARGV with the per-call budget REPLAY_CAP_USD) and the same
+model and checks; the request holds the kind's rubric, the kind's question,
+the items' ids and sentences and the document, nothing else. The fix kind's
+reply parser admits a raw control character inside a string (REPLAY_PARSERS);
+the review kind's is the strict one.
+replay_pins(repo, items_path) is what a replay records, with the rubric of the
+items file's kind. The existing kinds, their rubric, argument template and pins are
+unchanged by them.
+
 validate judges every reference document (refs/<name>.md, its expected
 answers in refs/<name>.expected.json) of the named fixtures, or of every
 fixture with an items.json, N times each; prints one line per mismatch and the
@@ -191,6 +204,8 @@ REJECTIONS = {
     "yes-without-quote": (DOCUMENT_LEVEL, "item %s: a yes without a quote"),
     "quote-not-found": (DOCUMENT_LEVEL, "item %s: quote not found in the document: %r"),
     "yes-without-severity": (DOCUMENT_LEVEL, "item %s: a yes without a severity"),
+    "declined-not-bool": (DOCUMENT_LEVEL, "item %s: declined is not true or false"),
+    "declined-with-yes": (DOCUMENT_LEVEL, "item %s: declined with a yes"),
 }
 
 
@@ -324,20 +339,24 @@ def build_request(kind, rubric, spec_text, document_text, plan_text, items):
 
 # --- mechanical checks ----------------------------------------------------------------------
 
-def check_answer(answer, kind, items, document_text, pinned_model):
-    """None when the answer passes every mechanical check, else the first reason it fails."""
+def check_header(answer, pinned_model, other_count=True):
+    """None when the answer's judge-level parts (everything but its entries) pass, else the first reason.
+
+    other_count: whether the answer must carry a whole-number other_count (the existing kinds do;
+    the replay kinds do not ask for one)."""
     if not isinstance(answer, dict):
         return reject("not-object")
-    for field in ("model", "cost_usd", "startup", "answers", "other_count"):
+    for field in ("model", "cost_usd", "startup", "answers") + (("other_count",) if other_count else ()):
         if field not in answer:
             return reject("lacks-field", field)
     if not is_number(answer["cost_usd"]):
         return reject("cost-not-number")
     if not isinstance(answer["model"], str):
         return reject("model-not-text")
-    other = answer["other_count"]
-    if not isinstance(other, int) or isinstance(other, bool) or other < 0:
-        return reject("other-count")
+    if other_count:
+        other = answer["other_count"]
+        if not isinstance(other, int) or isinstance(other, bool) or other < 0:
+            return reject("other-count")
     startup = answer["startup"]
     if not isinstance(startup, dict):
         return reject("startup-not-object")
@@ -353,6 +372,14 @@ def check_answer(answer, kind, items, document_text, pinned_model):
             return reject("startup-lists", field, json.dumps(startup[field])[:200])
     if not isinstance(answer["answers"], list):
         return reject("answers-not-list")
+    return None
+
+
+def check_answer(answer, kind, items, document_text, pinned_model):
+    """None when the answer passes every mechanical check, else the first reason it fails."""
+    reason = check_header(answer, pinned_model)
+    if reason is not None:
+        return reason
     asked = [it["id"] for it in items]
     got = {}
     for a in answer["answers"]:
@@ -438,15 +465,18 @@ def judge_env(cwd):
     return env
 
 
-def parse_result_text(text):
-    """The judge's reply as a JSON object, a ```json fence around it allowed; None when it does not parse."""
+def parse_result_text(text, strict=True):
+    """The judge's reply as a JSON object, a ```json fence around it allowed; None when it does not parse.
+
+    strict=False admits a raw control character (a tab, say) inside a string; the reply must still be
+    exactly one JSON object and nothing else."""
     t = (text or "").strip()
     if t.startswith("```"):
         lines = t.splitlines()
         if len(lines) >= 2 and lines[-1].strip() == "```":
             t = "\n".join(lines[1:-1]).strip()
     try:
-        v = json.loads(t)
+        v = json.loads(t, strict=strict)
     except ValueError:
         return None
     return v if isinstance(v, dict) else None
@@ -473,13 +503,16 @@ def read_stream(stdout):
     return init, models, result
 
 
-def call_real(request):
-    """(answer or None, reason or None) from one claude -p call, run in a fresh empty directory."""
+def call_real(request, argv=JUDGE_ARGV, text=prompt_text, parse=parse_result_text):
+    """(answer or None, reason or None) from one claude -p call, run in a fresh empty directory.
+
+    argv: the argument template after the program name; text: the request to stdin text; parse: the
+    reply text to a JSON object or None."""
     work = tempfile.mkdtemp(prefix="abjudge-")
     try:
         try:
-            p = subprocess.run([os.environ.get("CLAUDE_BIN") or "claude"] + JUDGE_ARGV,
-                               input=prompt_text(request), cwd=work, env=judge_env(work),
+            p = subprocess.run([os.environ.get("CLAUDE_BIN") or "claude"] + list(argv),
+                               input=text(request), cwd=work, env=judge_env(work),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                                timeout=CALL_TIMEOUT_S)
         except subprocess.TimeoutExpired:
@@ -502,7 +535,7 @@ def call_real(request):
         answer["startup"] = {k: init.get(k) for k in ("tools", "plugins", "mcp_servers")}
     if result is None:
         return answer, reject("call-no-result", p.returncode)
-    reply = parse_result_text(result.get("result"))
+    reply = parse(result.get("result"))
     if reply is not None:
         for k in ("answers", "other_count"):
             if k in reply:
@@ -514,9 +547,9 @@ def call_real(request):
     return answer, None
 
 
-def call_once(request):
+def call_once(request, argv=JUDGE_ARGV, text=prompt_text, parse=parse_result_text):
     program = os.environ.get("AB_JUDGE")
-    return call_stand_in(program, request) if program else call_real(request)
+    return call_stand_in(program, request) if program else call_real(request, argv, text, parse)
 
 
 def judge(fixture_dir, spec_text, document_text, plan_text=None):
@@ -531,21 +564,33 @@ def judge(fixture_dir, spec_text, document_text, plan_text=None):
     kind, items = load_items(fixture_dir)
     request = build_request(kind, read_text(os.path.join(DEFAULT_REPO, RUBRIC_REL)), spec_text,
                             document_text, plan_text, items)
+    return ask(request, lambda a: check_answer(a, kind, items, document_text, MODEL),
+               lambda a: answers_by_id(a, kind), CAP_USD, JUDGE_ARGV, prompt_text, other_count=True)
+
+
+def ask(request, check, convert, cap, argv, text, other_count, parse=parse_result_text):
+    """The judging loop shared by judge and judge_replay: at most MAX_CALLS calls until check passes.
+
+    check(answer) gives None or a rejection; convert(answer) gives the per-item answers; cap is
+    what a call whose cost cannot be read is charged; argv and text are the real call's argument
+    template and stdin text; other_count: whether the result carries the answer's other_count; parse:
+    the real call's reply text to a JSON object or None."""
     total, errors, keys, model, judge_level = Fraction(0), [], [], None, []
     for call in range(1, MAX_CALLS + 1):
-        answer, reason = call_once(request)
+        answer, reason = call_once(request, argv, text, parse)
         if isinstance(answer, dict) and is_number(answer.get("cost_usd")):
             total += frac(answer["cost_usd"])
         else:
-            total += CAP_USD
+            total += cap
             if reason is None:
-                reason = reject("no-cost", float(CAP_USD))
+                reason = reject("no-cost", float(cap))
         if isinstance(answer, dict) and isinstance(answer.get("model"), str):
             model = answer["model"]
         if reason is None:
-            reason = check_answer(answer, kind, items, document_text, MODEL)
+            reason = check(answer)
         if reason is None:
-            return {"ok": True, "answers": answers_by_id(answer, kind), "other_count": answer["other_count"],
+            return {"ok": True, "answers": convert(answer),
+                    "other_count": answer["other_count"] if other_count else None,
                     "cost_usd": float(total), "calls": call, "model": answer["model"], "errors": errors,
                     "rejections": keys, "cannot_answer": False}
         judge_level.append(is_judge_level(reason))
@@ -553,6 +598,220 @@ def judge(fixture_dir, spec_text, document_text, plan_text=None):
         errors.append("call %d: %s" % (call, reason))
     return {"ok": False, "answers": None, "other_count": None, "cost_usd": float(total), "calls": MAX_CALLS,
             "model": model, "errors": errors, "rejections": keys, "cannot_answer": all(judge_level)}
+
+
+# --- the replay kinds -----------------------------------------------------------------------
+
+# The real-project replay's kinds: a review report judged against a checklist of known defects,
+# and a fix (the implementer's report followed by its diff) judged against the findings it was
+# given. They have their own rubric, their own argument template and their own per-call cap (real
+# reports are long); the model, the call count and every mechanical check are those of the
+# existing kinds. Nothing here changes KINDS, JUDGED_KINDS, CAP_USD, JUDGE_ARGV or pins().
+REPLAY_KINDS = ("replay-review", "replay-fix")
+REPLAY_CAP_USD = Fraction(3, 10)
+REPLAY_RUBRIC_REL = os.path.join("tests", "evals", "judge", "replay-rubric.md")
+# The fix kind has a rubric of its own that describes only its own answer fields: one rubric for
+# both kinds made the judge answer a fix in the review kind's format, then correct itself in a
+# second object, which the strict parser refuses. The review kind keeps replay-rubric.md.
+REPLAY_FIX_RUBRIC_REL = os.path.join("tests", "evals", "judge", "replay-fix-rubric.md")
+REPLAY_RUBRICS = {
+    "replay-review": REPLAY_RUBRIC_REL,
+    "replay-fix": REPLAY_FIX_RUBRIC_REL,
+}
+
+REPLAY_QUESTIONS = {
+    "replay-review": "Does the report raise this, as a finding of any severity, as something wrong with the work?",
+    "replay-fix": "Does this change address the finding?",
+}
+
+# The real call's reply parser per replay kind. The fix kind's quotes come from diffs whose lines are often
+# tab-indented, and a judge that copies a raw tab into a JSON string makes a strictly invalid reply: its
+# parser admits raw control characters inside strings (still one JSON object and nothing else). The review
+# kind keeps the strict parser it was validated under.
+REPLAY_PARSERS = {
+    "replay-review": parse_result_text,
+    "replay-fix": lambda text: parse_result_text(text, strict=False),
+}
+
+# The answer entry's fields per replay kind (beyond these, an entry's other fields are ignored).
+REPLAY_FIELDS = {
+    "replay-review": ("id", "answer", "quote", "severity", "declined"),
+    "replay-fix": ("id", "answer", "quote"),
+}
+
+
+def with_budget(argv, budget):
+    """argv with the value after --max-budget-usd replaced by budget; everything else as it was."""
+    out = list(argv)
+    i = out.index("--max-budget-usd")
+    out[i + 1] = budget
+    return out
+
+
+# JUDGE_ARGV with the replay cap as its budget, and nothing else changed.
+REPLAY_ARGV = with_budget(JUDGE_ARGV, "%.2f" % float(REPLAY_CAP_USD))
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def replay_argv_sha256():
+    """The sha256 of REPLAY_ARGV as compact JSON (the form a replay records)."""
+    return sha256_text(json.dumps(REPLAY_ARGV, separators=(",", ":"), ensure_ascii=False))
+
+
+def items_file_kind(items_path):
+    """The kind an items file names (None when it names none); JudgeError when it does not parse."""
+    try:
+        with open(items_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise JudgeError("%s does not parse: %s" % (items_path, e))
+    return data.get("kind") if isinstance(data, dict) else None
+
+
+def replay_pins(repo, items_path, kind=None):
+    """What a replay judging records: the judge model and the sha256 of the kind's replay rubric, of
+    the replay argument template and of the items file given. kind: the replay kind, by default the
+    one the items file names."""
+    if not os.path.isfile(items_path):
+        raise JudgeError("no items file at %s" % items_path)
+    if kind is None:
+        kind = items_file_kind(items_path)
+    if kind not in REPLAY_KINDS:
+        raise JudgeError("%s: not a replay kind %r (one of %s)" % (items_path, kind, ", ".join(REPLAY_KINDS)))
+    rubric = os.path.join(repo, REPLAY_RUBRICS[kind])
+    if not os.path.isfile(rubric):
+        raise JudgeError("no replay rubric at %s" % rubric)
+    return {
+        "model": MODEL,
+        "rubric_sha256": sha256_file(rubric),
+        "argv_sha256": replay_argv_sha256(),
+        "items_sha256": sha256_file(items_path),
+    }
+
+
+def load_replay_items(kind, items_path):
+    """[{"id", "text"}] of a replay items.json of this kind; JudgeError naming the file when it is not usable."""
+    if kind not in REPLAY_KINDS:
+        raise JudgeError("unknown replay kind %r (one of %s)" % (kind, ", ".join(REPLAY_KINDS)))
+    try:
+        with open(items_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise JudgeError("%s does not parse: %s" % (items_path, e))
+    if not isinstance(data, dict) or data.get("kind") != kind:
+        raise JudgeError("%s is not of kind %s" % (items_path, kind))
+    items, seen = [], set()
+    for it in data.get("items") if isinstance(data.get("items"), list) else []:
+        if not (isinstance(it, dict) and isinstance(it.get("id"), str) and it["id"]
+                and isinstance(it.get("text"), str) and it["text"].strip()):
+            raise JudgeError("%s: an item lacks an id or a sentence" % items_path)
+        if it["id"] in seen:
+            raise JudgeError("%s: item id %s appears twice" % (items_path, it["id"]))
+        seen.add(it["id"])
+        items.append({"id": it["id"], "text": it["text"]})
+    if not items:
+        raise JudgeError("%s: no items" % items_path)
+    return items
+
+
+def build_replay_request(kind, rubric, document_text, items):
+    """The replay request: the kind's rubric, the kind's question, the items' ids and sentences and the
+    document, nothing else (no kind, spec, plan, case id or label)."""
+    return {
+        "question": REPLAY_QUESTIONS[kind],
+        "rubric": rubric,
+        "document": document_text,
+        "items": [{"id": it["id"], "text": it["text"]} for it in items],
+    }
+
+
+def replay_prompt_text(request):
+    """The real replay call's stdin: the rubric, then the question, the document and the items."""
+    return "\n".join([request["rubric"].rstrip("\n"), "", "# The request", "",
+                      "Question: " + request["question"], "",
+                      "<document>", request["document"].rstrip("\n"), "</document>", "",
+                      "<items>", json.dumps(request["items"], indent=1, ensure_ascii=False), "</items>", ""])
+
+
+def check_replay_answer(answer, kind, items, document_text, pinned_model):
+    """None when a replay answer passes every mechanical check, else the first reason it fails."""
+    reason = check_header(answer, pinned_model, other_count=False)
+    if reason is not None:
+        return reason
+    review = kind == "replay-review"
+    asked = [it["id"] for it in items]
+    got = {}
+    for a in answer["answers"]:
+        if not isinstance(a, dict):
+            return reject("entry-not-object")
+        for field in REPLAY_FIELDS[kind]:
+            if field not in a:
+                return reject("entry-lacks-field", field)
+        if a["id"] not in asked:
+            return reject("not-asked", a["id"])
+        if a["id"] in got:
+            return reject("answered-twice", a["id"])
+        if not isinstance(a["answer"], bool):
+            return reject("answer-not-bool", a["id"])
+        if a["quote"] is not None and not isinstance(a["quote"], str):
+            return reject("quote-not-text", a["id"])
+        if review:
+            if a["severity"] is not None and a["severity"] not in SEVERITIES:
+                return reject("bad-severity", a["id"], a["severity"], ", ".join(SEVERITIES))
+            if not isinstance(a["declined"], bool):
+                return reject("declined-not-bool", a["id"])
+            if a["declined"] and a["answer"]:
+                return reject("declined-with-yes", a["id"])
+        got[a["id"]] = a
+    for i in asked:
+        if i not in got:
+            return reject("unanswered", i)
+    # normalise folds every whitespace run, a tab among them, to one space: a tab in the quote (written raw or
+    # as \t, both a tab once parsed) and a tab in the document compare equal.
+    doc = normalise(document_text)
+    for i in asked:
+        a = got[i]
+        if not a["answer"]:
+            continue
+        if a["quote"] is None or not a["quote"].strip():
+            return reject("yes-without-quote", i)
+        q = normalise(a["quote"])
+        if not q or q not in doc:
+            return reject("quote-not-found", i, a["quote"][:120])
+        if review and a["severity"] is None:
+            return reject("yes-without-severity", i)
+    return None
+
+
+def replay_answers_by_id(answer, kind):
+    """id to {"answer": "yes"|"no", "quote", "severity", "declined"} (review) or {"answer", "quote"} (fix);
+    the quote and severity are null for a no."""
+    out = {}
+    for a in answer["answers"]:
+        yes = a["answer"]
+        entry = {"answer": "yes" if yes else "no", "quote": a["quote"] if yes else None}
+        if kind == "replay-review":
+            entry["severity"] = a["severity"] if yes else None
+            entry["declined"] = a["declined"]
+        out[a["id"]] = entry
+    return out
+
+
+def judge_replay(kind, items_path, document_text):
+    """Ask the judge about a replay items file's items, at most MAX_CALLS times until an answer passes.
+
+    Returns what judge() returns, under the same keys, with each item's "answer" "yes" or "no" and
+    "other_count" null. A call whose cost cannot be read is charged REPLAY_CAP_USD.
+    """
+    items = load_replay_items(kind, items_path)
+    request = build_replay_request(kind, read_text(os.path.join(DEFAULT_REPO, REPLAY_RUBRICS[kind])),
+                                   document_text, items)
+    return ask(request, lambda a: check_replay_answer(a, kind, items, document_text, MODEL),
+               lambda a: replay_answers_by_id(a, kind), REPLAY_CAP_USD, REPLAY_ARGV, replay_prompt_text,
+               other_count=False, parse=REPLAY_PARSERS[kind])
 
 
 # --- validate -------------------------------------------------------------------------------

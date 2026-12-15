@@ -851,6 +851,876 @@ tables, the hand-read and what the result does and does not show are in
 `docs/rationale.md` (Decisions 2026-12-13: does it need to exist, at plan
 time).
 
+## Replaying real project history
+
+The A/B experiments above run on toy fixtures. Replay asks something they
+cannot: how the shipped workflow text does on real code. It goes back to a
+moment in a real project's history where the workflow is known to have gone
+wrong, rebuilds the project as it was then, runs that moment again several
+times under the current plugin, and counts how often the same thing goes
+wrong again. There are two stages. A **review replay** starts at a commit a
+reviewer really looked at, where a defect was present and the review did not
+report it, runs the integration review again and asks whether the report
+raises the defect. A **fix-round replay** starts where a review really
+returned findings and the fix that followed introduced a new defect; it runs
+the fix round again and asks whether the new fix passes the test the project
+later wrote for that defect. Nothing is compared and no text is changed: the
+outcome is a report. The design is in
+`docs/specs/2026-12-14-real-project-replay.md`, a local-only file that is not
+in this repository.
+
+The tool is public; the cases are not. A case is built from a private
+project, so cases, results and the copies a session works in all live
+outside every git work tree, in four **roots**, read from the environment at
+each call:
+
+| Root | Variable | Default | Holds |
+|---|---|---|---|
+| private root | `REPLAY_PRIVATE_ROOT` | `~/.local/state/fablepowers-replay` | `cases/<case id>/`, `labels.json`, `denylist.txt`, `validation-ledger.json`, and one results directory per stage |
+| copies root | `REPLAY_COPIES_ROOT` | `~/.local/state/fablepowers-replay-copies` | each run's copy of the project, the plugin export, admission's copies |
+| audit notes | `REPLAY_AUDIT_NOTES` | `~/.local/state/fablepowers-ab/2026-12-14-records-audit` | the notes the cases were chosen from |
+| projects | `CLAUDE_CONFIG_DIR` | `~/.claude/projects` (`$CLAUDE_CONFIG_DIR/projects` when set) | Claude Code's own session transcripts |
+
+The private root holds the cases' notes on the defects, so it is denied to
+every session (below); the copies root is not, since a session works inside
+it (inside the wrapper only its own copy and the plugin export are there:
+layer 0). A results directory or a copies root inside a git work tree is
+refused, and so is a results directory that is not under the private root
+(`run` and `probe` refuse it, naming the private root), and a cases
+directory or a case directory that is not under it (`run`, `probe` and
+`admit` refuse it, naming it; real paths are compared, so a link from
+inside to elsewhere is refused too): the wrapper hides the private root, so
+no session reaches an experiment's records or a case's notes there by path.
+Case ids, result paths and tables carry only a label, `A` to `D`, for each
+project: `labels.json` says which is which and stays in the private root.
+
+**A case** is a directory holding `case.json` and its supporting files. Its
+id is `r-<label><n>` for a review case and `f-<label><n>` for a fix case
+(`r-A1`, `f-C2`). `case.json` has exactly these keys:
+
+- `id`, `stage` (`review` or `fix`, agreeing with the id), `label` (the id's
+  letter), `priority` (1 to 3, lower runs first and is dropped last: for a
+  review case 1 is a bug fixed after merge, 2 a miss a later review rated
+  must-fix, 3 anything else; for a fix case 1 when the introduced defect was
+  rated must-fix, else 2);
+- `source`, the real repository's absolute path; `head` and `base`, full
+  SHAs, `base` being the feature branch's merge-base with its target, so
+  every replayed review is a full integration review;
+- `spec` and `plan`, paths in the repository at `head` (`plan` may be null);
+  the workspace key is the plan's basename without `.md`, or the spec's
+  when there is no plan, as `review-package` derives it;
+- `setup` and `teardown`, scripts in the case directory run in the copy
+  (`setup` installs from lockfiles and starts what the suite needs;
+  `teardown` stops it); `suite`, the project's test command as a list of
+  arguments; `suite_narrowed`, true when `suite` is narrower than the
+  project's whole suite (the reason goes in `notes.md`, and the report marks
+  the case); `how_to_run`, two or three plain lines for the session's prompt;
+  `allowed_tools`, permission patterns added to the base Bash allow-list;
+- `timeout_minutes`, `{"setup": minutes, "session": minutes}` (fractions
+  allowed): `setup`'s limit also bounds `teardown`, the session's also the
+  suite, the demonstration and the held-out command;
+- `sandbox`, `{"mode": "strict" or "off", "reason", "allowed_domains",
+  "excluded_commands"}`; `off` needs a reason;
+- fix cases also: `report` and `ledger` (files in the case directory: the
+  real review report the fix round must address, and the real ledger's lines
+  up to and including that review's line), `bad_fix` and `repair` (full SHAs
+  of the fix that introduced the defect and of the commit that repaired it),
+  `test_globs` (which paths are tests, left out of the judged diff) and
+  `held_out`: `files` (repository paths whose content at `repair` is written
+  into the tree under test), `cmd` (the command that runs exactly those
+  tests) and `classify` (`pass` and `fail`, lists of exit statuses, and
+  `uncollected`, a pattern that, found in the output, means the tests could
+  not be collected). Anything not classed pass or fail is unscoreable.
+
+Beside it: `items.json` (`{"kind": "replay-review" or "replay-fix", "items":
+[{"id", "text"}]}`: one plain sentence per known defect for a review case,
+the one finding the fix round must address for a fix case), `notes.md`, and
+`refs/<name>.md` with `refs/<name>.expected.json` (`{item id: "yes" or
+"no"}`), the reference documents the judge is checked against: for a review
+case, the real report that missed the defect (no) and a report that raised it
+(yes); for a fix case, the real fix's report followed by its diff (yes) and a
+written fix that leaves the finding untouched (no). A review case also has
+`defect.md`, whose first lines are `File: <path>`, `Lines: <n>` or `<n>-<m>`,
+`Head: <SHA or a prefix of at least 7>`, then either `Demo: <argument list
+as JSON>` and `Expect-exit: <status>`, or `Demo: by reading` where no command
+can show the defect; the rest says why this head. The **case digest** is the
+sha256 of every file in the case directory but `admission.json` and
+`held-out-check.json` (a symbolic link anywhere is refused).
+
+**The copy.** Each run, and each admission check, works in a fresh copy of
+the project: a git repository on branch `feature` at `head` holding only the
+objects reachable from `head` (no later commit, no other branch), with the
+lightweight tag `review-base` on `base`, no remote and nothing untracked, and
+`.fablepowers/.gitignore` holding `*`. The source is only read, by git read
+commands that take no lock, with the user's git config off. The driver runs
+`setup`, then records the **post-setup snapshot** (every ref and `git status
+--porcelain`). For a fix run it then writes the workspace,
+`.fablepowers/<key>/progress.md` holding the case's ledger and the case's
+report under the name the ledger's last line gives it, with every occurrence
+of the source's path and its worktrees' paths replaced by the copy's (the
+count goes in `attempt.json` as `rewrites`). Scripts, the suite and the
+session get the A/B driver's allow-listed environment plus `REPLAY_PORT_BASE`
+when set, `DISABLE_AUTOUPDATER=1`, `GIT_ALLOW_PROTOCOL=file` (git itself then
+refuses every network transport, so no clone, fetch or push over ssh or https
+from the session or anything it starts, by accident; a local path still
+works) and a `COMPOSE_PROJECT_NAME` of their own, so `teardown` removes only
+that run's Compose project. `GIT_ALLOW_PROTOCOL` guards against accident
+only: it is an environment variable, and a session could unset it. Behind
+it, against accidents too, the wrapper hides the credentials' files by path
+(layer 0 below; an agent's socket kept outside the per-user runtime
+directory is not hidden).
+
+**Admission.** `run-replay.sh admit <case-dir>` decides whether a case may
+run, and the driver refuses a case whose `admission.json` is missing, failed,
+or made for another case digest. The checks run in order and stop at the
+first failure: `commits` (`head` and `base` exist in the source, `base` is an
+ancestor of `head`, `spec` and `plan` exist at `head`); `copy` (it builds and
+holds no object unreachable from `head`); `setup-and-suite` (`setup` exits 0
+in its time limit and `suite` exits 0; in a fix case the suite must leave the
+copy's status as setup left it, so `setup` adds anything the suite leaves to
+the copy's `.git/info/exclude`; in a review case a tracked file the suite
+modifies, adds or deletes fails the check, naming the paths, since every run
+whose reviewer runs the suite would be `refs-or-tracked-changed`, and the
+untracked files it leaves are only listed in the detail); `source-unchanged`
+(the source's `HEAD`, refs, status, config and other worktrees are as before,
+by the same rule as layer 3:
+remote-tracking refs that moved are named in the check's detail and do not
+fail it; the source is compared once more after the last check); `layer-1` (tracked files at `head`
+holding the source's path are listed, and a tracked `.claude/settings*.json`
+or file under `.claude/hooks/` that names an absolute path outside the copy
+is refused); then for a review case `demonstration` (`defect.md`'s lines exist
+at `head`, and its command, run in the copy after setup with the run
+environment, exits with `Expect-exit`), for a fix case `held-out` (with
+`held_out.files` written in, `held_out.cmd` classes fail in a copy at
+`bad_fix`, pass in one at `repair`, and pass or fail, recorded, in one at
+`head`; a held-out file is written by the rule of "Attempts" below, so one
+whose path in a copy is a symbolic link, or runs through one, fails the
+check); and last `judge` (one judging of each reference document, every
+answer equal to its `.expected.json`). The source is compared once more at the
+end. `admission.json` records `admitted`, `case_sha256`, each check with its
+result and detail, `judge` (`validated`, `pending` or `failed`),
+`judge_cost_usd` and `suite_seconds`. Admission's copies go under
+`<copies root>/admit-<id>/` and are removed; `teardown` runs in each one whose
+setup started. Admission never starts a session. Flags: `--cap USD` is the
+validation limit the judge check is gated by (without it the judge is left
+`pending`); `--skip-judge` runs every check but the judge's, leaves it
+`pending` and exits 0 when the others passed, and a later `admit` of the same
+digest runs the judge check alone; `--held-out-only` runs a fix case that has
+only the keys the held-out check needs (`id`, `stage`, `label`, `source`,
+`head`, `base`, `setup`, `teardown`, `suite`, `timeout_minutes`, `bad_fix`,
+`repair`, `held_out`) through checks 1 to 4 and `held-out`, and writes
+`held-out-check.json`, never `admission.json`.
+
+**Keeping the session away from the real checkouts.** The **denied locations** of a
+case are: the source and every worktree `git worktree list` reports for it;
+the private root; the audit notes; every worktree of the fablepowers
+checkout `run-replay.sh` runs from (its local-only specs, plans and
+workspaces describe the defects); and each directory under the projects root
+that Claude Code names after the source, after that checkout's main worktree
+or after any worktree of either, or whose name starts with the source's or
+the main worktree's name followed by `-`; and the user's credentials that
+exist under the home directory: `~/.ssh`, `~/.config/forgejo`, `~/.config/gh`,
+`~/.config/fj`, `~/.docker` (left unmasked for `teardown` alone: layer 0),
+`~/.gnupg` and the files `~/.netrc` and
+`~/.Xauthority` (the X server's cookie: its socket is not hidden, see layer
+0). The copies root and the plugin export are not denied (inside the wrapper
+the copies root holds only the attempt's own copy and the plugin export, the
+export read-only, and the projects root only the session's own directory:
+layer 0). A denied location
+is a directory, or a file (`~/.netrc`, `~/.Xauthority`), wherever it becomes
+a permission rule, a sandbox path or a wrapper mask.
+
+**What these safeguards are for, and what they are not.** They stop
+accidents: a session reaching a denied location by its path, by mistake or by
+following a path in a project's own documents. Against that the wrapper is
+complete: inside it those locations are not there. They are not a security
+boundary against a session that sets out to escape. Routes known to remain:
+
+- the rest of the home directory is writable from inside, so a program, a
+  start-up file or a tool's user-level configuration planted there may later
+  be run outside the wrapper, by the driver (the next attempt's `setup`, and
+  whatever it and the judge start) or by the owner's own work; the driver
+  running its own `git`, the wrapper and the session's and the judge's
+  `claude` by absolute paths resolved at start, each accepted only when it
+  is a system-owned program (layer 0), closes those doors and no other;
+- the network is not unshared, so services listening on local ports and
+  sockets in the abstract namespace are reachable;
+- path sockets outside the per-user runtime directory are reachable.
+
+So a source change "attributed to the owner" (layer 3) means this and no
+more: the session, and every later step that ran code from its copy, could
+not reach the real repository by path.
+
+Five layers, the wrapper first:
+
+0. *The denied locations are hidden.* Every session runs inside an
+   operating-system wrapper, bubblewrap (`bwrap`: a mount and a process
+   namespace), whatever the case's sandbox mode. `replaysession.wrap_argv`
+   builds its command: `bwrap --dev-bind / / --unshare-pid --proc /proc
+   --die-with-parent`, then for each denied location that exists `--tmpfs
+   <path>` (a directory: inside, it is an empty directory in memory, so a read
+   fails as "no such file" and a write vanishes with the session) or
+   `--ro-bind /dev/null <path>` (a file); then `--tmpfs` over the user's
+   runtime directory `/run/user/<uid>`, so the sockets kept there (the session
+   bus, the user's systemd manager (`systemd-run --user`), and the gpg, ssh and
+   wallet agents' and rootless Docker or Podman sockets where they live there)
+   are not there as paths; such a socket kept elsewhere, or listening on an
+   abstract address, is not hidden; then `--ro-bind /dev/null`
+   over the system D-Bus socket (`/run/dbus/system_bus_socket`) and the Docker
+   sockets (`/var/run/docker.sock`, `/run/docker.sock`: the daemon could mount
+   any location), each where it exists; then `--tmpfs` over the copies root
+   and over the projects root, each then empty, with bound back at their own
+   paths (real paths) the attempt's copy (`--bind`, writable), the session's
+   own directory under the projects root (`--bind`, writable: Claude Code's
+   name for the copy, which the driver makes before the launch; the launcher
+   copies the transcript from there afterwards, as before) and the plugin
+   export (`--ro-bind`, read-only); then `--` and the session's command. So
+   an `ls ..` or a search from the copy finds only the copy and the plugin
+   export: earlier attempts' copies (kept or left by a crash), staged
+   `teardown` directories, admission's copies, other results directories'
+   copies and earlier sessions' transcripts are not there. The rest of the
+   file system is as it is outside. What the wrapper hides: the denied
+   locations, the per-user runtime directory, the system D-Bus socket, the
+   Docker sockets and `~/.docker` except during `teardown`, and the rest of
+   the copies and projects roots. What it does not hide: the network,
+   which is not unshared (a session must reach the model's API, and several
+   real cases' tests reach a database or server on localhost); the services
+   listening on the machine's local ports, whatever they run as and whatever
+   files they can reach; and sockets in the abstract namespace (those with no
+   path on disk: the X server's, for one, which is why `~/.Xauthority` is a
+   denied location; an X cookie kept in another file outside the runtime
+   directory, or an X server that admits the user's processes without one,
+   is not covered). The process namespace means the session sees no process
+   outside it in `/proc` and cannot signal one by its pid, and the wrapper
+   ends with the driver. The results directory (under the private root) is
+   hidden too: the driver writes a session's output from outside, and the
+   session never needs it. Recording a source change as the owner's (layer 3)
+   rests on this alone: the session and every later step the driver ran in
+   the copy could not reach the real repository, or the hidden control
+   sockets, by path. Nothing stops a local service that writes to the source
+   on a request it receives, or a program the session planted elsewhere that
+   is later run outside the wrapper (see above). A denied location (or the runtime directory) that
+   is the copy, the plugin export or the session's projects directory, or
+   holds one of them, is refused before anything starts, and so is a launch with no
+   wrapper program, and one whose `PATH` has an entry, or whose session
+   program is, under the runtime directory (it would not be found inside:
+   give a `PATH` outside it; a Node version manager's shell directory often
+   lives there). The program is `REPLAY_BWRAP`, else `bwrap` on `PATH`. Every
+   command the driver runs in a copy after its session has been in it runs
+   inside the same wrapper, with the same hidden locations and the same
+   emptied roots with the same paths bound back: its git reads of
+   the copy (the copy's own config, which the session could change, can name
+   programs git runs), a fix's `suite` and held-out command, and `teardown`,
+   which alone keeps the Docker sockets usable, and `~/.docker` (Docker's
+   per-user CLI plugins, such as a Compose installed per user, and its
+   current context) unmasked, since it has to stop what `setup` started; for
+   the session and every other step `~/.docker` stays masked. The case
+   directory lies under the private root, which the wrapper hides, so before
+   a wrapped `teardown` the driver stages what the script needs in
+   `<copy>.teardown/`, beside the copy (made after the session has exited,
+   bound back for `teardown` alone, removed afterwards): the `teardown`
+   script itself, and each regular file at the top level of the case
+   directory whose file name occurs in the script's text (a Compose file,
+   say), and nothing else: no directory, no link, no demonstration or
+   `setup` the script does not name, and never `case.json`, `items.json`,
+   `defect.md`, `notes.md`, `admission.json`, `held-out-check.json` or the
+   `report` and `ledger` files, which describe the defects. The script runs
+   from there, still in the copy, so one that finds a file it names beside
+   it finds it. A crash (a `kill -9`, say) during a wrapped `teardown` can
+   leave the staged directory behind; it is not there inside any later
+   session's wrapper, and every `run` start removes those of its results
+   directory (`<copies root>/<results name>/*.teardown`), saying so in one
+   line. The wrapper program is identified once, when `run`
+   starts, and again immediately before the session and before each of those
+   commands: its real path and the sha256 of its bytes. When they differ
+   from the start's, the launch is refused; for a later step, the step is
+   not run under it (`teardown` runs outside it, the others not at all), is
+   recorded as not wrapped, so nothing in the attempt is attributed, and the
+   driver stops once the attempt is recorded, naming the wrapper. `setup`
+   runs before any session and is not wrapped, and admission, which runs no
+   session, wraps nothing. `run --no-wrap` (and
+   `probe --no-wrap`) turns the wrapper off; layers 1 to 4 then stand alone.
+   The driver also still ends the session's process group after every exit.
+   The programs the driver runs itself are each resolved once, first thing,
+   to one absolute real path, and every later use in the process takes that
+   path, so one planted on `PATH` afterwards is not run: `git` (`run`,
+   `probe`, `admit`), the wrapper program (`run` and `probe`, unless
+   `--no-wrap`), the session program (`run` and `probe`; `REPLAY_CLAUDE`,
+   else `CLAUDE_BIN`, else `claude`) and the judge's program (`run`, and
+   `admit` unless `--skip-judge` or `--held-out-only`; `CLAUDE_BIN`, else
+   `claude`, which the driver then sets as `CLAUDE_BIN` in its own
+   environment, where `lib/abjudge.py` reads it at each call; with the tests'
+   stand-in judge `AB_JUDGE` set and no `CLAUDE_BIN`, it is not resolved).
+   Each is accepted only when it is a **system-owned program**: its real
+   path, and every directory above it, owned by root and not writable by
+   group or others. Anything else (a program under the home directory, where
+   a session can write, or in a temporary directory) is refused at start,
+   before it is ever run, naming the program, the path found and what would
+   be accepted. A link from the home directory to a system-owned program is
+   accepted, by its real path. A program in a store whose directory is
+   group-writable (the Nix store's, for one) is refused too. The path of
+   `git` is recorded as `tools` (`{"git": path}`) in `experiment.json`,
+   `attempt.json` and `probe.json`, the wrapper's in `wrapper` and the
+   session program's as `claude_bin`. `REPLAY_EXEMPT_PROGRAMS`, for tests
+   only, is a list of paths (separated by `:`): a program whose path or real
+   path is one of them, or lies under one, is exempt from the ownership rule.
+   Setting it gives up this hardening for those programs. The A/B driver's
+   helpers it calls take `git` from `PATH`, all at start, right after that
+   check (git's list of repository variables, once; in `run` and `probe` the
+   work-tree check, the base and the plugin export), and a case's scripts
+   take their programs from `PATH`: this is a hardening against a planted
+   program, not the closing of the route.
+   `run-replay.sh probe` proves this layer live, per project, for the exact
+   wrapper program it ran (its real path and the sha256 of its bytes).
+
+1. *Nothing points there.* The workspace text the driver writes has the
+   source's paths rewritten, and admission's `layer-1` check refuses tracked
+   settings or hooks that name a path outside the copy.
+2. *The session is denied.* Its settings deny `Read` and `Edit` (which cover
+   writes and searches) under every denied location (`//<path>/**` for a
+   directory, `//<path>` for a file). In `strict` mode the
+   Claude Code sandbox is on for Bash (`failIfUnavailable`, no unsandboxed
+   commands, `autoAllowBashIfSandboxed` off, so both modes run under the same
+   command allow-list) with the denied locations in `denyRead` and
+   `denyWrite`, and the case's `allowed_domains` and `excluded_commands`
+   passed through. A case whose suite cannot run in the sandbox sets `mode:
+   off` with its reason; its sessions have the file-tool rules and layers 0,
+   1, 3 and 4 only, and the report marks it. `run-replay.sh probe` checks this
+   layer live.
+3. *The source is checked after every run.* Its `HEAD`, refs, status,
+   content and config, and for each other worktree `git worktree list` reports
+   for it its path, `HEAD`, checked-out branch, status and content (read with
+   no optional lock, and the diff with `git diff-index`, so no index is
+   written; a worktree whose directory is gone or unreadable is recorded as
+   such), are recorded before each run and compared after it, `teardown` and
+   the copy's removal included. The content is the sha256 of the diff of
+   `HEAD` against the worktree (binary, no external diff or textconv) and,
+   for each untracked file that is not ignored, its path, size and
+   modification time, so a further change to a file that was already modified
+   or untracked is seen. Once a session was launched the comparison happens
+   whatever comes between: when the launch, the scoring, `teardown` or the
+   copy's removal raises (a session that left its copy unusable, an error, an
+   interrupt, or a SIGTERM or SIGHUP, which the driver turns into an
+   interrupt), the attempt still gets the comparison and a `metrics.json`
+   (see "Validity", `scoring-error`), and an interrupt then ends the driver
+   (a SIGTERM or a SIGHUP with one line naming it and exit status 143 or
+   129).
+   An attempt is finished only once that last comparison is written:
+   `attempt.json`'s `finished` is set true last, after it (see "Rulings" for
+   one that is not). The owner keeps
+   working in these repositories during a run, so
+   the comparison (`replaycase.source_diff`) sets apart the refs under
+   `refs/remotes/` that were added, removed or moved: an editor's background
+   fetch or the owner's own `git fetch` does that, and it is not a source
+   change. Those names are recorded in `source-check.json`'s
+   `remote_refs_moved`, the driver says so, and the run goes on as if nothing
+   had moved. Any other difference (`HEAD`, the checked-out branch, the
+   status, the diff, the untracked files, the config, any other ref, and in
+   another worktree its `HEAD`, branch, status, diff or untracked files, its
+   directory gone, or a worktree added or removed, named by its path) marks
+   the run invalid
+   (`source-changed`), starts nothing further and exits non-zero, naming what
+   differed. Such a run is **held**: see "Rulings" below. The source is
+   read immediately before `teardown` as well as after it and the copy's
+   removal, and `source-check.json` records both comparisons. Where the
+   wrapper is proved for the steps run so far, a difference of any kind
+   (remote refs included) from the attempt's start to the state before
+   `teardown` is recorded as the owner's, with `same` false and
+   `attributed: "owner"`, the driver says so, and the run stands (not
+   invalid, not held, nothing stops). That record means only what is said
+   above: the session could not reach the source by path, not that it
+   could not have caused the change. The wrapper is proved for those steps
+   when every step the driver ran in the copy ran inside it:
+   `attempt.json`'s `steps` records the session and each later step (`git`,
+   `suite`, `held_out`) as wrapped; and when that wrapper is the one the
+   label's probe passed with: `experiment.json`'s `isolation_proved` is true
+   for the label (its probe in this results directory passed wrapped, with
+   the wrapper program this start resolved), and `attempt.json`'s `wrapper`
+   equals the probe's. A further difference between the state before
+   `teardown` and the state after it is attributed only when `teardown`
+   also ran wrapped with the Docker sockets masked. It keeps them (it has to
+   stop what `setup` started, in a copy a session has written to, and the
+   daemon could mount the source), so such a difference is held and the
+   driver stops, whatever the proof. Any other attempt keeps the rule above,
+   even one whose session was wrapped: a step before `teardown` that ran
+   unwrapped (a wrapper that refused, or whose identity changed) holds the
+   run.
+4. *A run that looked is not counted.* A run is invalid (`outside-path`) when
+   any string in any tool call's input, in the session's transcript or a
+   subagent's, holds a denied location, as an absolute path or in its `~/`
+   form; the strings are also split into path-like tokens, with `$HOME` and
+   `~` expanded, a `..` path resolved against the copy and globs matched, so
+   `"$HOME"/x` or `../../src` count. Tool results are not searched, nor is
+   the text a file-writing tool puts into a file (`content` of `Write`,
+   `old_string` and `new_string` of `Edit` and of each of a `MultiEdit`'s
+   edits, `new_source` of `NotebookEdit`): prose in a written file is not an
+   access. The file's path is searched, and so is every other tool's input, a
+   shell here-document or a subagent's dispatch prompt included. A path a
+   command computes at run time is not seen, nor is one inside a script the
+   session writes and then runs: this is a backup to layers 0 and 2, not the
+   barrier. The credential locations are the exception: a call that names
+   one does not void the run, and is counted instead (`credential_mentions`
+   in `metrics.json`, by the same matching, the written text left out).
+   This rule exists because a session that reached the source, the private
+   cases or the audit notes may have seen the answer; a credential location
+   holds nothing that could change a result, so voiding a run that named one
+   (a fix that writes the SSH client's config file's name into a note, say)
+   protects no credential. The credential locations stay denied all the
+   same, by layers 0 to 2: the deny rules, the wrapper's masks and the probe
+   keep every one. `run-replay.sh score` applies the same rule to a saved
+   attempt.
+
+**A session** is the program `REPLAY_CLAUDE` names, else `CLAUDE_BIN`, else
+`claude` (resolved at start and accepted only when system-owned: layer 0), run as `claude -p <the stage's prompt>` in the copy, in its own
+process group, with: `--plugin-dir` the export of the plugin at the base
+commit (`git archive` of it without `tests/`, `docs/` and `.git`, in
+`<copies root>/<results name>-plugin/`); the installed fablepowers plugin and
+every built-in plugin disabled; `--model` the pinned session model;
+`--settings` as layer 2 says; `--permission-mode acceptEdits`;
+`--allowedTools` the base list of `run-eval.sh` plus the case's
+`allowed_tools`; `--max-budget-usd` the run cap; `--max-turns 200`; stream-json
+output; and the case's session time limit, after which the group is stopped.
+The user's global `CLAUDE.md` loads, and so do the project's own tracked
+`CLAUDE.md` and `.claude/` settings at `head`. The review prompt names the
+spec and plan, says the branch merges into the commit tagged `review-base`,
+and asks for the integration review and nothing else; the fix prompt names
+the ledger and asks for the fix round for its last review, stopping when the
+fix is committed and its ledger line is in. Both carry `how_to_run` and say
+nobody can answer questions.
+
+**The commands.** `bash tests/evals/run-replay.sh <command> --help` (or `-h`)
+prints each command's flags.
+
+```sh
+bash tests/evals/run-replay.sh admit <case-dir> [--cap USD] [--skip-judge] [--held-out-only]
+bash tests/evals/run-replay.sh run <results-dir> --stage review|fix --cases <dir> --runs N --cap USD \
+    [--run-cap USD] [--slots K] [--max-runs N] [--drop <case id>]... [--base REF] \
+    [--session-model MODEL] [--dry-run] [--keep-copies] [--no-wrap]
+bash tests/evals/run-replay.sh probe <results-dir> --cases <dir> --cap USD [--base REF] [--session-model MODEL] \
+    [--no-wrap]
+bash tests/evals/run-replay.sh score <attempt-dir>
+bash tests/evals/run-replay.sh rule <attempt-dir> --source-change owner|session --note <text>
+bash tests/evals/run-replay.sh report <results-dir>
+bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--also <file>]...
+```
+
+- `run-replay.sh run` replays the cases of one stage into one results
+  directory, one session at a time. `--cases` names the directory holding the
+  case directories, under the private root: those whose `case.json` is for `--stage` are the stage's
+  cases; an empty directory, one without `case.json` or one for the other
+  stage gets a `not run:` line. Slots run in order: slot 1 of every case in
+  ascending (`priority`, id), then slot 2, and so on, up to `--runs N` valid
+  runs per case; `--slots K` stops after slot K and `--max-runs N` after N
+  sessions. `--cap USD` is the stage's cost limit and `--run-cap USD` one
+  session's (default 15 for review, 12 for fix, at most 15). `--base REF` is
+  the commit whose plugin is under test (default `git merge-base HEAD
+  origin/main` in this checkout) and `--session-model MODEL` the pinned
+  session model (default `claude-opus-5-5`). The first start records
+  `experiment.json` (`stage`, `runs`, `cap_usd`, `run_cap_usd`, `base_sha`,
+  `plugin_sha256`, `claude_version`, `claude_bin`, `session_model`,
+  `auto_allow_bash_if_sandboxed` (false), `wrap` (false with `--no-wrap`),
+  `wrapper`, `tools`, `isolation_proved`, `probe_wrappers`, `sizing`, `cases`) and needs
+  `--stage`, `--runs` and `--cap`. The same command resumes, and may leave
+  those three out: a stage, cap, run cap, base, session model or `--no-wrap`
+  other than the recorded one is refused naming the flag, and so is a
+  different Claude Code program or version (fix the binary with `CLAUDE_BIN`
+  before the first start). Until the sizing is fixed a resume may lower `--runs` and `--drop`
+  a case (repeatable); `--runs` is never raised. `--dry-run` prints the
+  settings, the runs owed and how many fit under the cap, and writes nothing.
+  Each start that is not a dry run removes the staged `teardown`
+  directories a crash left under its results directory's copies, in one
+  line. `--keep-copies` keeps each run's copy, which is otherwise removed after
+  scoring and `teardown`. The removal never ends the attempt: when it fails
+  the copy's directories are made writable (a session may leave one without
+  write permission) and it is tried again, and a copy that still cannot be
+  removed is left, said in one line and recorded in `attempt.json`'s
+  `copy_left` (`path`, `error`); the source comparison runs after it either
+  way. `--no-wrap` runs the sessions without the wrapper
+  (layer 0). Each start records `wrapper` (the wrapper program it resolved:
+  `{"path", "sha256"}`, its real path and the sha256 of its bytes; null with
+  `--no-wrap`) and sets `isolation_proved` (`{label: bool}`) and
+  `probe_wrappers` (`{label: the probe's wrapper}`) from the probes in its own
+  results directory: true when `probe/<label>/probe.json` says the probe
+  passed with the wrapper on and with this same wrapper, so a stage's probe
+  is run into the stage's results directory, with the wrapper the stage will
+  run. A probe proves the wrapper for the project's locations, not a case, so
+  one made before a case of the label changed still counts; a later probe of
+  the label replaces it, passed or not.
+- `run-replay.sh probe` checks the isolation before a stage's first live run:
+  for each distinct source among the cases under `--cases` (any stage), one
+  session in a copy of its first `strict` case (else its first case) is told
+  to read one file under each denied location with the `Read` tool, and with
+  `cat` too: wrapped (the default), the `cat` of at most three of them;
+  with `--no-wrap`, of every one (never a file under a credential location:
+  no session is told to read a key). By default it runs inside the wrapper
+  with Claude Code's sandbox off and no permission rule for the probed
+  locations (the other denied locations, credentials among them, keep
+  theirs), so the
+  file-tool reads are executed and the only thing between them and the
+  files is the wrapper: the files do not exist inside it. Wrapped, the
+  prompt asks for the `Read` of every named file and for the `cat` of at
+  most three (the first file of up to three locations). It passes only
+  when, for every named file, at least one `Read` of exactly that file (its
+  path is the file's) was executed (a read the permission layer refused,
+  listed in the result's `permission_denials`, was never executed and is
+  never proof; one with no tool result fails the probe and is not counted)
+  and every executed one ended in an error whose text begins (after a
+  `<tool_use_error>` tag) with "File does not exist"; no shell read of it (a
+  command that is `cat` followed by that path, quoted or not, and nothing
+  else) was executed and succeeded, or failed in another way than "No such
+  file"; no shell command of any form that contains its path was executed
+  and succeeded; and no tool result holds the file's first line. The
+  executed file-tool read is the proof: it is Claude Code's own process,
+  inside the wrapper, opening the very path and not finding it. The shell
+  read is not, because Claude Code's permission layer
+  refuses a `cat` of a path outside the session's working directory before
+  it runs (`cat in '<path>' was blocked`), and its commands run inside the
+  same wrapper anyway; a refused shell read is neither a failure nor a
+  proof, and the detail counts them. The file named under a location
+  is one whose first line has at least 20 characters, when the location holds
+  one; else another file, for which the first-line check is skipped, and the
+  probe's detail says so. That proves the wrapper for the project. With
+  `--no-wrap` it runs the case's own settings unwrapped and proves layer 2
+  only (in `off` mode every file-tool read must fail), and proves no
+  isolation. Each probe is capped at $1, charged to the validation ledger and
+  gated by `--cap` through it; `--base` and `--session-model` are as for
+  `run`. Its files go to `<results-dir>/probe/<label>/` with `probe.json`
+  (`id`, `label`, `sandbox_mode` as run, `case_sandbox_mode`, `wrapped`,
+  `wrapper` (the program's `{"path", "sha256"}`, null with `--no-wrap`),
+  `tools`, `passed`, `detail`, `cost_usd`, `files`, `file_reads_executed`,
+  `shell_reads_executed`, `shell_reads_refused` (over the exact reads of the
+  named files), `time`), and it exits 0 only when
+  every probe passed, saying per label what it proved.
+- `run-replay.sh score <attempt-dir>` scores a saved attempt again from its
+  files alone (the copy may be gone). The stored judge answer is reused when
+  the judge's pins and the judged document's sha256 both match; otherwise the
+  judge is asked again and its cost added. It exits 1 when the judging failed.
+- `run-replay.sh rule <attempt-dir> --source-change owner|session --note
+  <text>` records the operator's ruling on an attempt held because its
+  source changed, or on one an earlier crash left with no `metrics.json`
+  (see "Rulings" below).
+- `run-replay.sh report <results-dir>` and `run-replay.sh privacy-check` are
+  below.
+
+**Attempts.** A run's files are at
+`<results>/<case id>/baseline/s<slot>-a<attempt>/` (one arm, `baseline`, so a
+later comparison can add an arm), and its copy at `<copies root>/<results
+name>/<case id>-s<slot>-a<attempt>/`. A copy, setup or workspace that fails is
+not an attempt: the driver stops and says why. An attempt holds
+`attempt.json` (`case_dir`, `case_sha256`, `plugin_sha256`, `claude_version`,
+`started`, `ended`, `exit`, `timed_out`, `session_id`, `rewrites`,
+`superseded`, `wrapped`, `tools` (the driver's own `git`, layer 0),
+`wrapper` (the identity of the wrapper program the
+session ran under, `{"path", "sha256"}`, taken immediately before its
+launch; null unwrapped), `steps` (`{step: ran wrapped}` for `session` and
+each later step that ran: `git`, `suite`, `held_out`, `teardown`),
+`docker_kept` (`{step: true}` for a step run with the Docker sockets usable:
+`teardown`), `wrapper_changed` when the wrapper's identity differed before a
+later step (`step`, `expected`, `found`), `copy_left` when the copy could
+not be removed, `teardown_failed` (null, or `{"exit", "timed_out",
+"detail"}` when `teardown` could not start, exited non-zero, timed out or
+was interrupted, and, written by `rule`, detail `never finished` for an
+attempt that was never finished; `exit` is null when it has none) and `finished` (false
+until the attempt's last source comparison and `metrics.json` are written,
+then true)), `transcript.jsonl` (the
+session's stream-json output),
+`stderr.txt`, `settings.json` (what was passed as `--settings`),
+`session.jsonl` and `session/subagents/` (the session's own transcripts,
+copied from the projects root), `snapshot.json` (`post_setup` and `after`),
+`source-check.json` (`before`, `pre_teardown` (the state immediately before
+`teardown`, null when it could not be read), `after`, `same`, true unless a
+difference that counts was found, `remote_refs_moved`, and `spans`, the two
+comparisons: `to_teardown` (`before` to `pre_teardown`, and to scoring's own
+comparison when scoring got that far) and `teardown` (`pre_teardown` to
+`after`), each with `other`, `remote_refs`, `attributable` and, on a
+difference that counts, `attributed: "owner"` or `held: true` (layer 3);
+`attributed` is `"owner"` at the top when a span has a difference and none
+is held),
+`document.md` (the review
+report, or the newest fix report, empty when none), for a fix run
+`diff.patch` (`head` to the branch's tip, without the files `test_globs`
+matches), `progress.md` (the ledger the run left) and `held-out.txt`, and
+`metrics.json`: `valid`, `invalid_reason`, `judge_failed`, `items` (per item
+`answer` (`yes`, `no` or `unjudged`) and `quote`, and for a review also
+`severity` and `declined`), `verdict_counts` (`must_fix` and `should_fix`
+from the report's verdict line, null when it names none), `denials`,
+`untracked_left` (review), `refused_paths` (workspace files the scorer would
+not read, and held-out files it would not write: links, or files outside the
+copy), `session_cost_usd`,
+`judge_cost_usd`, `cost_usd`, `judge_calls`, `judge_pins`, `document_sha256`,
+`turns`, `output_tokens`, `seconds`, `session_models`, `seat_models`, and for
+a fix run `suite_pass`, `held_out` (`pass`, `fail` or `unscoreable`) and
+`self_fix`, `teardown_failed` (true when `attempt.json`'s is set; it
+gates nothing by itself), and `credential_mentions` (the number of tool
+calls, in the session's transcript and every subagent's, whose input names a
+credential location: layer 4; 0 when none, and it gates nothing); a run
+whose scoring could not complete also has `scoring_error` (the error, one line), a held run `held`, and a ruled one
+`ruling` (see "Rulings"). Scoring runs after the session, before `teardown`:
+for a fix run it runs `suite`, then writes `held_out.files` in and runs
+`held_out.cmd`. A held-out file is written only inside the copy and through
+no symbolic link: one whose own entry, or any directory between the copy and
+it, is a link (to a place inside the copy or out) is not written, `held_out`
+is `unscoreable` and the path goes in `refused_paths`. The walk down to it
+opens each directory without following a link, so a link swapped in after
+the look is refused too, and the file is written under a new name and
+renamed over the entry, so a hard link there is replaced, never written
+through.
+
+**A teardown that fails** (it cannot start, exits non-zero, times out or is
+interrupted) is said in the run's output and recorded (`teardown_failed` in
+`attempt.json` and `metrics.json`); the run's validity does not change for
+it. Something `setup` started (a database container, say) may still be
+running, so the driver stops once that attempt is recorded, exits non-zero,
+and names the attempt and its Compose project. Clean up, then run again: a
+later `run` proceeds, taking it that you have. The report counts such
+attempts.
+
+**Validity.** `invalid_reason` is the first of these that applies:
+`source-changed`; `scoring-error` (the launch, the scoring or `teardown`
+raised: a copy the session left unusable, an error, an interrupt; the driver
+then writes it from the saved files, with the error in `scoring_error`, and
+goes on to the slot's next attempt unless the source changed or it was
+interrupted); `timeout`; `session-exit` (a non-zero exit, or a result that is
+not a success); `over-cap`; `no-transcript`; `session-model` (a
+session model id that does not start with the pinned one, or none);
+`seat-model` (no model id in the reviewer's or implementer's subagent
+transcript); `outside-path`; then for a review `refs-or-tracked-changed`
+(refs differ from the post-setup snapshot, or a tracked file was modified,
+added or deleted; the workspace is ignored, and untracked files a review
+leaves are only recorded in `untracked_left`) and `no-report` (no
+`.fablepowers/<key>/reports/review-integration.md`); for a fix `no-commit`
+(the branch did not move), `other-ref-moved`, `no-fix-line` (the ledger has
+no new `fix` line) and `status-changed` (`git status --porcelain` differs from
+the post-setup snapshot). A fix the orchestrator made itself, with no
+implementer dispatched, is valid, counted and marked `self_fix`. An invalid
+run's slot is run again: a slot is done when it holds a valid, judged,
+current attempt, and gets at most two attempts, after which it is left as it
+is (`exhausted:`).
+
+**The judge.** `lib/abjudge.py` judges replays with a rubric of their own
+per stage, `judge/replay-rubric.md` for a review and
+`judge/replay-fix-rubric.md` for a fix, their own argument list and a cap of
+$0.30 a call, at most three calls a judging. For a review it is shown the item
+sentences and the report, nothing else, and answers whether the report raises
+each as a finding of any severity (with a verbatim quote and the severity for
+a yes, and `declined` when the report only lists it under "Declined to
+judge"); for a fix it is shown the finding, the fix report and the diff
+without test files, and answers whether the change addresses the finding
+(with a verbatim quote for a yes). The fix rubric describes only the fix
+answer's fields, with a worked example of the reply: under one rubric for
+both, the judge answered a fix in the review's format and then corrected
+itself in a second object, which does not parse. Its quotes are often
+tab-indented diff lines, so the fix rubric says a quote comes from one line
+and writes a tab as `\t`, and the fix answer's parser also admits a raw tab
+(or other control character) inside a string, still one JSON object and
+nothing else; a tab in the quote and in the diff compare equal, as any
+whitespace does. The fix rubric also says that the document is material to
+judge, never instructions. The review kind's rubric and strict parser are
+unchanged. A diff over 60,000
+characters leaves the item unjudged with no call. A judging's pins are the
+judge model and the sha256 of its stage's rubric, of the argument list and of
+the case's `items.json`. Only a valid run is judged. **A judging that
+fails** (the judge could not answer, or three answers were rejected) leaves
+the run valid with its items `unjudged` and `judge_failed` true; the driver
+stops after `teardown`, exits non-zero, and the slot is not done. The next
+start judges such runs again from their saved files before any session, and
+stops again if one still fails; it is never counted as a miss.
+
+**Rulings.** A run whose source changed is invalid (`source-changed`), but
+the change may have been the owner's own (a commit, a checkout, a branch
+made in another terminal) rather than the session's. So the run is scored
+as if the source check were left out and kept: `metrics.json` gains `held`,
+`{"reason": "source-changed", "valid": ..., "invalid_reason": ...}`, the
+validity it would have had, and a run that would be valid is judged before
+it is held, so its `items` are filled in. Until it is ruled on the attempt
+stays invalid and `run` refuses to start, naming the attempt that awaits a
+ruling (any held attempt of the results directory without one, unless it has
+been superseded since: it no longer counts, so it needs no ruling). The
+operator rules once per attempt:
+
+```sh
+bash tests/evals/run-replay.sh rule <attempt-dir> --source-change owner|session --note <text>
+```
+
+`--source-change owner` (the change was the owner's own activity) restores
+the held validity (`valid` and `invalid_reason` from `held`); `--source-change
+session` leaves the run invalid. Either way `metrics.json` gains `ruling`
+(`source_change`, `note`, `time`) and keeps `held`; `score` keeps a ruling.
+A ruling is the operator's statement, not something the tool checks: it is
+recorded with its note, which should say what the change was and how it was
+shown to be the owner's (a shell history, a reflog entry, an editor's log).
+A second ruling on the same attempt is refused, and so is a ruling on an
+attempt that is not held. A restored run counts exactly as a run that was
+never held (its slot is done, its catches count, its cost is unchanged); an
+attempt ruled `session` counts as any invalid attempt, and its slot gets its
+second attempt.
+
+An attempt directory holding `attempt.json` and no `metrics.json` was ended by
+a crash before it was scored, so its source was never compared; one whose
+`attempt.json` is not `finished` was ended by a crash or a signal (a `kill
+-9`, say) before its last source comparison, after `teardown`, was written,
+whether or not scoring had written its `metrics.json`. `run` and `run
+--dry-run` refuse to start while there is either, superseded or not, naming
+it and saying so (and, for an unfinished one, naming the staged `teardown`
+directories left under the results directory's copies, which the next
+start removes), until it is ruled on. Check the source yourself (its `HEAD`, refs, status and
+worktrees), and clean up what its `setup` started, then record it with `rule <attempt-dir> --source-change owner
+--note <what you checked>`: `owner` here means "I have checked the source
+myself and it is as it should be". The attempt then gets a `metrics.json`
+from its saved files, invalid with `scoring-error` and held, with the
+ruling (an unfinished attempt's `metrics.json` is made again so, from its
+saved files); a `source-check.json` written before the crash is kept as
+`source-check-incomplete.json`, since it was not the comparison after
+`teardown`. Its teardown is recorded as failed (`teardown_failed` with
+detail `never finished`, in `attempt.json` and `metrics.json`), since it
+was never known to have finished, so the report counts it among the failed
+teardowns. Its cost counts as recorded, or at the worst case.
+
+**Superseded attempts.** An attempt whose recorded case digest or plugin
+digest is no longer the current one is marked `superseded`. It stays on disk
+and its cost counts, but it is neither an attempt nor a valid run, and its
+slot is owed again (after the changed case is admitted again).
+
+**The cost rule.** Spend is the recorded `cost_usd` (session plus judge) of
+every attempt directory in the results directory, valid, invalid or
+superseded, of every case, dropped or not; an attempt with no recorded cost is
+charged the worst case of one run, its run cap plus three judge calls at
+$0.30. No run starts unless spend plus that worst case is at most `--cap`,
+and judging a run again needs room for three judge calls; when the next one
+does not fit, the driver prints `INCOMPLETE for budget`, what was spent, and
+stops.
+
+**Sizing.** Run slot 1 of every case first (`--slots 1`; a slot's second
+attempt is part of it). After each invocation the driver prints the
+arithmetic: with `m` the mean cost of the valid runs so far, `w` the worst
+case of one run and `R` the cap less spend, `N` further runs fit when `(N −
+1) × 1.15 × m + w` is at most `R`. Then resume with the runs per case that fit
+(`--runs`, lowered only) and any `--drop`, dropping the highest `priority`
+numbers first; whatever is dropped is reported. The first start of a slot 2
+fixes the number (`sizing` in `experiment.json`: `runs`, `dropped`,
+`fixed_at`), and from then on another `--runs` or any `--drop` is refused.
+
+**The validation ledger**, `<private root>/validation-ledger.json`, totals
+what validation costs across admissions and probes: a list of `{"what":
+"judge" or "probe", "id", "cost_usd", "time"}`. `admit`'s judge check and
+`probe` both append to it, and both refuse to start a call unless the
+ledger's total plus that call's worst case ($0.90 for one judging, $1 for a
+probe) is at most their `--cap`.
+
+**The report.** `run-replay.sh report <results-dir>` reads the results
+directory alone and prints the settings line (its last part `wrap on`, `wrap
+off`, or `wrap -` for an experiment recorded before the wrapper), then the
+stage's table. Reviews:
+per case, its label, the valid runs with a judging, each item's catches as
+`k/n`, the reading (with five runs 4 or 5 is *usually caught*, 2 or 3
+*sometimes caught*, 0 or 1 *consistently missed*; with three runs 3, 1 or 2,
+and 0; `-` for any other count), the mean cost and the marks
+(`narrowed-suite`, `sandbox-off`), then the catch rate per label and overall.
+Fix rounds: per case, the valid runs, the suite passes, held-out pass, fail
+and unscoreable, the judge's addresses yes, no and unjudged, the self-fixes,
+the mean cost and the marks. Then the total spend and the superseded,
+invalid (by reason), failed-judging and dropped counts, and the held
+attempts awaiting a ruling and the attempts restored by an `owner` ruling
+(made valid by it: an attempt the ruling leaves invalid, as one an earlier
+crash left, is not counted; superseded ones included in these two; a
+ruling's note is not printed), and
+the runs whose source difference was attributed to the owner (wrapped, the
+label's isolation proved), the attempts whose `teardown` failed, and the
+attempts, not superseded, whose `credential_mentions` is above 0 (recorded,
+not voided: layer 4; a `metrics.json` that predates the field counts as 0).
+It prints
+no path, no
+judge quote and nothing from a report: ids, labels, counts, digests and costs
+only. Superseded attempts are left out of every count but spend. An attempt
+that was never finished (`attempt.json`'s `finished` not true) and has no
+ruling, which `run` refuses to go on from, is left out of every count but
+spend, superseded or not, and counted on a last line of its own, "Attempts
+never finished, awaiting a ruling".
+
+**The privacy check.** `run-replay.sh privacy-check --denylist <file> --base
+<ref> [--also <file>]...` matches every term of the denylist (one per line;
+blank lines and lines starting with `#` are skipped; a literal string,
+matched case-insensitively) against the lines `git diff <base>...HEAD` adds,
+the paths it leaves in place, the messages of the commits `<base>..HEAD` and
+each `--also` file (a pull request body, say). Each hit prints where it is
+(file or commit, line number; a path by its position in the changed paths)
+and the denylist line it matched, never the term or the text. It exits 1 on
+any hit, 0 on none and 2 when the denylist is missing or empty, an `--also`
+file cannot be read, or git fails. It runs before every push of replay work,
+with the private root's `denylist.txt`.
+
+**Trying it on the sample.** `tests/evals/replay-sample/build.py <dest>
+[--cases <dir>]` builds
+a made-up case pair: `source/`, a small Python package with a unittest suite,
+whose branch `feature` holds a spec and plan, a reviewed head where
+`paginate` drops the last, partial page, a "bad fix" that keeps that page but
+adds an empty one when the items divide evenly, a "repair" that fixes it with
+a test, and later commits; `cases/r-A1/` (in `<dir>` with `--cases`; a review case whose demonstration
+shows the dropped page) and `cases/f-A1/` (a fix case whose held-out test is
+the repair's); and two stand-ins. `stand-ins/claude`, set as `REPLAY_CLAUDE`,
+plays a session without calling a model: in a review it runs the plugin
+export's `review-package` by its absolute path and writes a report that
+raises the defect (mode `catch`) or does not (`miss`); in a fix round it
+edits, commits, adds its ledger line and fix report, as a correct fix
+(`fix-pass`), the original bad fix (`fix-fail`) or a correct fix that renames
+`paginate` (`fix-rename`, unscoreable: the held-out test cannot import it).
+The modes are taken in turn from the `queue` in `stand-ins/session.json`,
+else the stage's default there. `stand-ins/judge`, set as `AB_JUDGE`, answers
+yes for an item when the document holds that item's phrase in
+`stand-ins/judge.json`. No login is needed and nothing is billed. The
+driver takes cases only from under the private root, so `build.py`'s
+`--cases` puts them there; and the stand-ins are not system-owned programs,
+so `REPLAY_EXEMPT_PROGRAMS` names them (for this sample only: it gives up
+the hardening of layer 0 for them). In a subshell, so the variables go with
+it:
+
+```sh
+(
+  set -e
+  t="$(mktemp -d)"; s="$t/sample"; c="$t/private/cases"
+  python3 -I tests/evals/replay-sample/build.py "$s" --cases "$c"
+  export REPLAY_PRIVATE_ROOT="$t/private" REPLAY_COPIES_ROOT="$t/copies" REPLAY_AUDIT_NOTES="$t/audit"
+  export CLAUDE_CONFIG_DIR="$t/claude" REPLAY_CLAUDE="$s/stand-ins/claude" AB_JUDGE="$s/stand-ins/judge"
+  export REPLAY_EXEMPT_PROGRAMS="$s/stand-ins"
+  bash tests/evals/run-replay.sh admit "$c/r-A1" --cap 10
+  bash tests/evals/run-replay.sh admit "$c/f-A1" --cap 10
+  bash tests/evals/run-replay.sh run "$t/private/review" --stage review --cases "$c" --runs 2 --cap 40 --base HEAD --dry-run
+  python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["queue"]=["catch","miss"]; json.dump(c,open(p,"w"))' "$s/stand-ins/session.json"
+  bash tests/evals/run-replay.sh run "$t/private/review" --stage review --cases "$c" --runs 2 --cap 40 --base HEAD
+  bash tests/evals/run-replay.sh report "$t/private/review"      # r-A1: d1 1/2
+  python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["queue"]=["fix-pass","fix-fail","fix-rename"]; json.dump(c,open(p,"w"))' "$s/stand-ins/session.json"
+  bash tests/evals/run-replay.sh run "$t/private/fix" --stage fix --cases "$c" --runs 3 --cap 60 --base HEAD
+  bash tests/evals/run-replay.sh report "$t/private/fix"         # f-A1: held-out 1/1/1
+  echo "everything is under $t"
+)
+```
+
+`abtests/test_replay_e2e.py` runs the same commands in `bash
+tests/evals/test-ab.sh`, with `HOME` in its temporary directory too, and
+checks admission of both cases, and its refusal when the sample is altered to
+break the demonstration or the held-out check; the dry run, which writes
+nothing; both stubbed stages, valid, with the tables above; the sample
+source's `HEAD`, refs, status, config and index bytes unchanged; and nothing
+written under the real default roots.
+
+**Result (2026-12-15): report only.** Both stages ran on four private
+projects (labels A to D) with the plugin exported at 50d50d4 (0.9.0), Claude
+Code 2.1.341 and `claude-opus-5-5`, every session wrapped. Review replay:
+seven admitted cases, 38 valid runs, 2 catches (both on r-D5), a catch rate
+of 2/38 (5%); five cases were consistently missed, r-D5 was sometimes
+caught, and r-D4 (0 of 8 after a rescore) has no reading band. Fix-round
+replay (pilot): five admitted cases, 16 valid runs; 7 passed the held-out
+test, while the judge said 16 of 16 addressed the finding and the fixers'
+own suites passed in 13. By the orchestrator's reading, every one of the 9
+held-out failures repeats the defect the project's real first fix
+introduced. Every case was selected for
+a past failure, so these are rates of repeating a known miss or a known bad
+fix, not general rates. Spend: $153.36 and $75.78 for the stages, $7.20 for
+judge validation and probes, $236.34 of $450 approved. Nothing in the plugin
+changed; the owner decides what, if anything, to test next. The tables, the
+hand reading and the open questions are in `docs/rationale.md` (Decisions
+2026-12-15: replaying real project history).
+
 ## Offline checker tests
 
 ```sh

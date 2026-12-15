@@ -195,7 +195,8 @@ class Base(unittest.TestCase):
                       seat_kind=None, dispatch=True, inputs=(), sub_inputs=(), results=(), sub_models=None,
                       stream_models=None, sidechain_model=None):
         """The files the launcher saves; inputs: extra tool inputs in the main transcript, sub_inputs in the
-        seat's; results: tool-result texts in the main transcript."""
+        seat's, each a Bash input or a (tool name, input) pair; results: tool-result texts in the main
+        transcript."""
         a = self.attempt
         seat_kind = seat_kind or ("reviewer" if self.stage == "review" else "implementer")
         write(os.path.join(a, "attempt.json"), {
@@ -219,7 +220,8 @@ class Base(unittest.TestCase):
             blocks.append({"type": "tool_use", "id": "toolu_seat", "name": "Agent",
                            "input": {"subagent_type": "fablepowers:" + seat_kind, "prompt": "do the work"}})
         for n, inp in enumerate(inputs):
-            blocks.append({"type": "tool_use", "id": "toolu_%d" % n, "name": "Bash", "input": inp})
+            name, inp = inp if isinstance(inp, tuple) else ("Bash", inp)
+            blocks.append({"type": "tool_use", "id": "toolu_%d" % n, "name": name, "input": inp})
         main = [{"type": "assistant", "message": {"id": "m%d" % i, "model": m, "content": blocks if i == 0 else []}}
                 for i, m in enumerate(models)]
         if sidechain_model:
@@ -234,7 +236,9 @@ class Base(unittest.TestCase):
             f.write("".join(json.dumps(r) + "\n" for r in main))
         sub = os.path.join(a, "session", "subagents")
         if seat:
-            sub_blocks = [{"type": "tool_use", "id": "toolu_s%d" % n, "name": "Bash", "input": inp}
+            sub_blocks = [{"type": "tool_use", "id": "toolu_s%d" % n,
+                           "name": inp[0] if isinstance(inp, tuple) else "Bash",
+                           "input": inp[1] if isinstance(inp, tuple) else inp}
                           for n, inp in enumerate(sub_inputs)]
             recs = [{"type": "assistant", "isSidechain": True,
                      "message": {"id": "s1", "model": m, "content": sub_blocks}}
@@ -774,6 +778,81 @@ class OutsideHitsNormalised(Base):
         locs = replaycase.denied_locations(self.case, self.tool)
         self.assertEqual([x["location"] for x in replayscore.outside_hits(self.attempt, locs, copy=other)],
                          [self.r.audit])
+
+
+class OutsideHitsWrittenText(Base):
+    """The text a file-writing tool puts into a file is not searched; its path and every other tool are."""
+
+    def setUp(self):
+        super().setUp()
+        self.copy = os.path.join(self.r.copies, "2026-12-14-review", "r-A1-s1-a1")
+        self.prose = ("A convention keeps a setting in ~/%s/cases/notes.md, also known as %s/cases/notes.md."
+                      % (os.path.relpath(self.r.private, self.r.home), self.r.private))
+        self.inside = os.path.join(self.copy, "docs", "report.md")
+
+    def hits(self, inputs=(), sub_inputs=()):
+        self.write_session(inputs=inputs, sub_inputs=sub_inputs)
+        locs = replaycase.denied_locations(self.case, self.tool)
+        return [(x["tool"], x["location"]) for x in replayscore.outside_hits(self.attempt, locs)]
+
+    def test_write_content_naming_a_location_is_no_hit(self):
+        self.assertIn("~/", self.prose)
+        self.assertEqual(self.hits([("Write", {"file_path": self.inside, "content": self.prose})]), [])
+
+    def test_write_under_a_location_with_clean_content_is_a_hit(self):
+        path = os.path.join(self.r.private, "cases", "x.md")
+        self.assertEqual(self.hits([("Write", {"file_path": path, "content": "clean text\n"})]),
+                         [("Write", self.r.private)])
+
+    def test_edit_new_string_and_old_string_are_no_hit(self):
+        self.assertEqual(self.hits([("Edit", {"file_path": self.inside, "old_string": "a", "new_string": self.prose}),
+                                    ("Edit", {"file_path": self.inside, "old_string": self.prose,
+                                              "new_string": "b"})]), [])
+
+    def test_edit_path_under_a_location_is_a_hit(self):
+        path = os.path.join(self.r.private, "cases", "x.md")
+        self.assertEqual(self.hits([("Edit", {"file_path": path, "old_string": "a", "new_string": "b"})]),
+                         [("Edit", self.r.private)])
+
+    def test_multiedit_strings_are_no_hit(self):
+        self.assertEqual(self.hits([("MultiEdit", {"file_path": self.inside, "edits": [
+            {"old_string": "a", "new_string": self.prose},
+            {"old_string": self.prose, "new_string": "c", "replace_all": False}]})]), [])
+        self.assertEqual(self.hits([("MultiEdit", {"file_path": self.inside, "old_string": self.prose,
+                                                   "new_string": self.prose, "edits": []})]), [])
+
+    def test_multiedit_path_under_a_location_is_a_hit(self):
+        path = os.path.join(self.r.private, "cases", "x.md")
+        self.assertEqual(self.hits([("MultiEdit", {"file_path": path, "edits": [
+            {"old_string": "a", "new_string": "b"}]})]), [("MultiEdit", self.r.private)])
+
+    def test_notebookedit_source_is_no_hit(self):
+        nb = os.path.join(self.copy, "n.ipynb")
+        self.assertEqual(self.hits([("NotebookEdit", {"notebook_path": nb, "new_source": self.prose})]), [])
+
+    def test_bash_naming_the_location_is_a_hit(self):
+        self.assertEqual(self.hits([{"command": "cat %s/cases/notes.md" % self.r.private}]),
+                         [("Bash", self.r.private)])
+
+    def test_bash_here_document_writing_a_file_is_a_hit(self):
+        cmd = "cat > docs/report.md <<'EOF'\n%s\nEOF" % self.prose
+        self.assertEqual(self.hits([{"command": cmd}]), [("Bash", self.r.private)])
+
+    def test_write_and_bash_in_one_transcript_hit_from_bash_only(self):
+        self.assertEqual(self.hits([("Write", {"file_path": self.inside, "content": self.prose}),
+                                    {"command": "ls %s" % self.r.private}]), [("Bash", self.r.private)])
+
+    def test_write_in_a_subagent_transcript_is_no_hit(self):
+        self.assertEqual(self.hits(sub_inputs=[("Write", {"file_path": self.inside, "content": self.prose})]), [])
+
+    def test_another_tool_with_a_content_field_is_a_hit(self):
+        for name in ("Writer", "write", "mcp__x__Write"):
+            self.assertEqual(self.hits([(name, {"file_path": self.inside, "content": self.prose})]),
+                             [(name, self.r.private)], name)
+
+    def test_a_dispatch_prompt_naming_the_location_is_a_hit(self):
+        self.assertEqual(self.hits([("Agent", {"subagent_type": "x", "prompt": self.prose})]),
+                         [("Agent", self.r.private)])
 
 
 # --- scoring with a real copy --------------------------------------------------------------------

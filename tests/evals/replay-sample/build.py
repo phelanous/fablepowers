@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Build the replay sample: a made-up source repository, its two cases and two stand-ins.
 
-    python3 -I tests/evals/replay-sample/build.py <dest>
+    python3 -I tests/evals/replay-sample/build.py <dest> [--cases <dir>]
 
-<dest> must not exist, or be an empty directory, outside every git work tree.
+<dest> must not exist, or be an empty directory, outside every git work tree;
+so must <dir>, where the two cases go (default <dest>/cases). The driver takes
+cases only from under its private root (REPLAY_PRIVATE_ROOT), so give
+--cases <private root>/cases to run them.
 Everything in it is made up here; nothing comes from a real project. It writes:
 
   source/              a small Python package with a unittest suite (`shelf`), on
@@ -14,7 +17,7 @@ Everything in it is made up here; nothing comes from a real project. It writes:
                        items divide evenly (the second defect); a "repair" that
                        fixes it and adds tests/test_pages_exact.py; and two later
                        unrelated commits
-  cases/r-A1/          a review case at the head (defect.md with a runnable
+  cases/r-A1/          (under <dir> with --cases) a review case at the head (defect.md with a runnable
                        demonstration, reference reports and expected answers)
   cases/f-A1/          a fix case for the review's finding (the report and ledger,
                        both holding source/'s absolute path; bad_fix, repair,
@@ -642,16 +645,20 @@ def inside_work_tree(path):
 
 
 def main(argv):
-    if len(argv) != 1:
-        sys.exit("usage: build.py <dest>")
+    cases = None
+    if len(argv) == 3 and argv[1] == "--cases":
+        cases = os.path.abspath(argv[2])
+    elif len(argv) != 1:
+        sys.exit("usage: build.py <dest> [--cases <dir>]")
     dest = os.path.abspath(argv[0])
-    if os.path.exists(dest) and (not os.path.isdir(dest) or os.listdir(dest)):
-        sys.exit("build.py: %s exists and is not an empty directory" % dest)
-    if inside_work_tree(dest):
-        sys.exit("build.py: %s is inside a git work tree; build the sample outside every one" % dest)
+    cases = cases or os.path.join(dest, "cases")
+    for d in (dest, cases):
+        if os.path.exists(d) and (not os.path.isdir(d) or os.listdir(d)):
+            sys.exit("build.py: %s exists and is not an empty directory" % d)
+        if inside_work_tree(d):
+            sys.exit("build.py: %s is inside a git work tree; build the sample outside every one" % d)
     src = os.path.join(dest, "source")
     shas = build_source(src)
-    cases = os.path.join(dest, "cases")
     build_review_case(os.path.join(cases, "r-A1"), src, shas)
     build_fix_case(os.path.join(cases, "f-A1"), src, shas)
     stand_ins = os.path.join(dest, "stand-ins")

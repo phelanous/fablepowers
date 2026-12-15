@@ -27,7 +27,10 @@ It counts too the attempts whose source-check.json attributes a source
 difference to the owner (a wrapped run of a label whose isolation was proved:
 such a run stands), and the attempts whose metrics.json says teardown_failed
 (superseded ones included), and the settings line shows `wrap` (on, off, or `-` when
-experiment.json predates the wrapper).
+experiment.json predates the wrapper). An attempt whose attempt.json is not `finished` and that has no
+ruling (a crash or a signal ended the driver before its last source comparison; `run` refuses to go on
+from it) is left out of every count, superseded or not, its cost alone counting in spend, and is counted
+in a footer line of its own, "Attempts never finished, awaiting a ruling".
 
 privacy_check(denylist, base, also, repo, out) matches every term of the
 denylist (each non-empty line not starting with `#`, a literal string,
@@ -164,6 +167,7 @@ def report(results_dir, out):
     invalid = {}
     judge_failed = 0
     unscored = 0
+    unfinished = 0
     spend = 0.0
     dropped = []
     rows = []
@@ -174,12 +178,17 @@ def report(results_dir, out):
         label = info.get("label", "?")
         live = []
         for _slot, _att_no, att, met, chk in _attempts(results_dir, cid):
+            cost = met.get("cost_usd") if met else None
+            spend += cost if isinstance(cost, (int, float)) else worst
+            if att and att.get("finished") is not True and not (met and "ruling" in met):
+                # never finished (a crash or a signal ended the driver before its last source comparison) and not
+                # ruled on: `run` refuses to go on from it, so it is in no count but its own (and spend)
+                unfinished += 1
+                continue
             if chk.get("attributed") == "owner":
                 attributed += 1
             if met and met.get("teardown_failed") is True:
                 torn += 1
-            cost = met.get("cost_usd") if met else None
-            spend += cost if isinstance(cost, (int, float)) else worst
             if met and isinstance(met.get("held"), dict):
                 ruling = met.get("ruling")
                 if not isinstance(ruling, dict):
@@ -273,6 +282,8 @@ def report(results_dir, out):
               % attributed)
     out.write("Attempts whose teardown failed (what setup started may have been left running): %d\n" % torn)
     out.write("Dropped cases: %d%s\n" % (len(dropped), (" (%s)" % ", ".join(dropped)) if dropped else ""))
+    out.write("Attempts never finished, awaiting a ruling (left out of every count above but spend): %d\n"
+              % unfinished)
     return 0
 
 

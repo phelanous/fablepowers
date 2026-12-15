@@ -7,9 +7,11 @@ root as a string, as it does for real), and REPLAY_BWRAP at a stand-in wrapper
 (BWRAP_STANDIN: it appends its arguments as one JSON line to bwrap-calls.jsonl
 beside itself, then runs what follows `--`, so no test ever runs the real
 bwrap; temp_roots(hiding=True) gives BWRAP_HIDING_STANDIN instead, which
-also refuses, exit 126, to run a program or script that lies under a `--tmpfs` path, as the real wrapper's
-hidden locations would not let it), and REPLAY_RUNTIME_DIR at a stand-in runtime directory (so no test
-depends on the machine's /run/user, which may hold entries of its PATH); it
+also refuses, exit 126, to run a program or script, or in a working directory, that lies under a `--tmpfs`
+path and is not bound back after it, as the real wrapper's hidden locations would not let it),
+REPLAY_RUNTIME_DIR at a stand-in runtime directory (so no test depends on the machine's /run/user, which may
+hold entries of its PATH), and REPLAY_EXEMPT_PROGRAMS (for tests only: the driver's ownership rule for the
+programs it runs itself) at the stand-in wrapper's directory and <tmp>/bin; it
 restores them and removes the directory on exit. tiny_source(dest):
 a small git repository (see its docstring). Every git call runs with the
 user's global and system config off.
@@ -23,7 +25,7 @@ import tempfile
 import types
 
 ROOT_VARS = ("HOME", "CLAUDE_CONFIG_DIR", "REPLAY_PRIVATE_ROOT", "REPLAY_COPIES_ROOT", "REPLAY_AUDIT_NOTES",
-             "REPLAY_BWRAP", "REPLAY_RUNTIME_DIR")
+             "REPLAY_BWRAP", "REPLAY_RUNTIME_DIR", "REPLAY_EXEMPT_PROGRAMS")
 BWRAP_STANDIN = r'''#!%(python)s
 import json, os, sys
 args = sys.argv[1:]
@@ -33,26 +35,45 @@ rest = args[args.index("--") + 1:]
 os.execvp(rest[0], rest)  # as bwrap does: the command is looked up on PATH
 '''
 # The hiding stand-in: as BWRAP_STANDIN, but before running what follows `--` it refuses (exit 126, a message on
-# stderr) when that command's program, or its first argument that is not an option (a script it runs), lies
-# under a `--tmpfs` path it was given: inside the real wrapper such a path does not exist. Relative paths are
-# taken from the working directory, a bare program name from PATH. It hides nothing else.
+# stderr) when that command's program, or its first argument that is not an option (a script it runs), or its
+# working directory, lies under a `--tmpfs` path it was given and under no `--bind` or `--ro-bind` destination
+# given after that `--tmpfs`: inside the real wrapper such a path does not exist. Relative paths are taken from
+# the working directory, a bare program name from PATH. It hides nothing else.
 BWRAP_HIDING_STANDIN = r'''#!%(python)s
 import json, os, shutil, sys
 args = sys.argv[1:]
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bwrap-calls.jsonl"), "a") as f:
     f.write(json.dumps(args) + "\n")
 sep = args.index("--")
-hidden = [os.path.realpath(args[i + 1]) for i in range(sep - 1) if args[i] == "--tmpfs"]
+mounts, i = [], 0  # (kind, destination) in order: "hide" for --tmpfs, "show" for a bind of a real path
+while i < sep:
+    if args[i] == "--tmpfs":
+        mounts.append(("hide", os.path.realpath(args[i + 1])))
+        i += 2
+    elif args[i] in ("--bind", "--ro-bind", "--dev-bind"):
+        if args[i + 1] != "/dev/null":
+            mounts.append(("show", os.path.realpath(args[i + 2])))
+        i += 3
+    else:
+        i += 1
+def under(p, root):
+    return os.path.commonpath([p, root]) == root
+def hidden_by(real):
+    last = None
+    for kind, dest in mounts:
+        if under(real, dest):
+            last = dest if kind == "hide" else None
+    return last
 rest = args[sep + 1:]
 prog = rest[0] if "/" in rest[0] else (shutil.which(rest[0]) or rest[0])
 script = next((a for a in rest[1:] if not a.startswith("-")), None)
-for what in [prog] + ([script] if script else []):
+for what in [prog] + ([script] if script else []) + [os.getcwd()]:
     real = os.path.realpath(os.path.abspath(what))
-    for h in hidden:
-        if os.path.commonpath([real, h]) == h:
-            sys.stderr.write("bwrap-hiding-stand-in: %%s lies under the hidden %%s: it does not exist inside the "
-                             "wrapper\n" %% (what, h))
-            sys.exit(126)
+    h = hidden_by(real)
+    if h is not None:
+        sys.stderr.write("bwrap-hiding-stand-in: %%s lies under the hidden %%s: it does not exist inside the "
+                         "wrapper\n" %% (what, h))
+        sys.exit(126)
 os.execvp(rest[0], rest)
 '''
 IDENT = ["-c", "user.name=Replay Test", "-c", "user.email=replay-test@example.invalid",
@@ -80,7 +101,9 @@ def git(cwd, *args):
 def temp_roots(hiding=False):
     """Yield a namespace: tmp, home, config, private, copies, audit, projects (all absolute, made), bwrap (the
     stand-in wrapper), bwrap_log (its calls, one JSON list of arguments per line, once it was run) and runtime
-    (the stand-in runtime directory, made). hiding: the stand-in wrapper is BWRAP_HIDING_STANDIN, which refuses
+    (the stand-in runtime directory, made), and exempt (the paths REPLAY_EXEMPT_PROGRAMS names: the stand-in
+wrapper's directory and <tmp>/bin, where the tests put their stand-in programs, which are not system-owned).
+hiding: the stand-in wrapper is BWRAP_HIDING_STANDIN, which refuses
     to run a program or script under a location it was told to hide, else BWRAP_STANDIN."""
     saved = {k: os.environ.get(k) for k in ROOT_VARS}
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="replay-test-"))
@@ -101,9 +124,10 @@ def temp_roots(hiding=False):
     with open(r.bwrap, "w", encoding="utf-8") as f:
         f.write((BWRAP_HIDING_STANDIN if hiding else BWRAP_STANDIN) % {"python": sys.executable})
     os.chmod(r.bwrap, 0o755)
+    r.exempt = [os.path.dirname(r.bwrap), os.path.join(tmp, "bin")]
     os.environ.update(HOME=home, CLAUDE_CONFIG_DIR=r.config, REPLAY_PRIVATE_ROOT=r.private,
                       REPLAY_COPIES_ROOT=r.copies, REPLAY_AUDIT_NOTES=r.audit, REPLAY_BWRAP=r.bwrap,
-                      REPLAY_RUNTIME_DIR=r.runtime)
+                      REPLAY_RUNTIME_DIR=r.runtime, REPLAY_EXEMPT_PROGRAMS=os.pathsep.join(r.exempt))
     try:
         yield r
     finally:
@@ -113,6 +137,45 @@ def temp_roots(hiding=False):
             else:
                 os.environ[k] = v
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def hidden_by(args, path):
+    """With a wrapper's argument list args, the `--tmpfs` destination that hides path inside it (path under
+    it, and under no `--bind`, `--ro-bind` or `--dev-bind` of a real path given after it), else None: the
+    hiding stand-in's rule, for a test to apply to any path."""
+    sep = args.index("--")
+    real = os.path.realpath(path)
+    last, i = None, 0
+    while i < sep:
+        if args[i] == "--tmpfs":
+            if os.path.commonpath([real, os.path.realpath(args[i + 1])]) == os.path.realpath(args[i + 1]):
+                last = args[i + 1]
+            i += 2
+        elif args[i] in ("--bind", "--ro-bind", "--dev-bind"):
+            dest = os.path.realpath(args[i + 2])
+            if args[i + 1] != "/dev/null" and os.path.commonpath([real, dest]) == dest:
+                last = None
+            i += 3
+        else:
+            i += 1
+    return last
+
+
+def bind_backs(args):
+    """[(option, source, destination)] of every --bind and --ro-bind of a real path (not /dev/null) in a
+    wrapper's argument list, in order (the whole file system's --dev-bind / / left out)."""
+    sep = args.index("--")
+    out, i = [], 0
+    while i < sep:
+        if args[i] in ("--bind", "--ro-bind", "--dev-bind"):
+            if args[i] != "--dev-bind" and args[i + 1] != "/dev/null":
+                out.append((args[i], args[i + 1], args[i + 2]))
+            i += 3
+        elif args[i] == "--tmpfs":
+            i += 2
+        else:
+            i += 1
+    return out
 
 
 def commit(repo, path, text, message):

@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EVALS = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(EVALS, "lib"))
-from replay_util import commit, git, temp_roots, tiny_source  # noqa: E402
+from replay_util import bind_backs, commit, git, hidden_by, temp_roots, tiny_source  # noqa: E402
 from test_replay_case import make_case, write  # noqa: E402
 import abjudge  # noqa: E402
 import replaycase  # noqa: E402
@@ -483,6 +483,34 @@ class TestWrapArgv(Base):
         self.assertIn(self.d, got)
         self.assertIn(runtime, got)
 
+    def test_keep_docker_alone_leaves_the_docker_configuration_unmasked(self):
+        # integration fix c2-3, A (re-review c2-2, low 3): Docker's per-user plugins and context live there
+        docker = os.path.join(self.roots.home, ".docker")
+        os.makedirs(os.path.join(docker, "cli-plugins"))
+        locations = replaycase.denied_locations(self.case, self.tool)
+        self.assertIn(docker, locations)
+        got = replaysession.wrap_argv(self.argv, locations, program="/usr/bin/bwrap", keep_docker=True)
+        self.assertNotIn(docker, got)
+        got = replaysession.wrap_argv(self.argv, locations, program="/usr/bin/bwrap")
+        self.assertIn(["--tmpfs", docker], [got[i:i + 2] for i in range(len(got) - 1)])
+
+    def test_emptied_roots_with_paths_bound_back_come_last_by_real_path(self):
+        root = os.path.join(self.roots.tmp, "emptied")
+        inside, ro = os.path.join(root, "a", "copy"), os.path.join(root, "plugin")
+        for d in (inside, ro):
+            os.makedirs(d)
+        link = os.path.join(self.roots.tmp, "emptied-link")
+        os.symlink(root, link)
+        got = replaysession.wrap_argv(self.argv, [self.d], program="/usr/bin/bwrap", runtime=self.missing,
+                                      system_bus=self.missing, empty=[link, root + "-gone"],
+                                      bind=[os.path.join(link, "a", "copy"), os.path.join(root, "gone")],
+                                      ro_bind=[ro])
+        self.assertEqual(got[got.index("--tmpfs", got.index(self.d) + 1):], [
+            "--tmpfs", root, "--bind", inside, inside, "--ro-bind", ro, ro, "--"] + self.argv)
+        # a bound path under a denied location is refused, as a kept one is
+        with self.assertRaises(LaunchRefused):
+            replaysession.wrap_argv(self.argv, [root], program="/usr/bin/bwrap", bind=[inside])
+
     def test_a_kept_path_under_the_runtime_directory_is_refused(self):
         runtime = os.path.join(self.roots.tmp, "run-user-2")
         copy = os.path.join(runtime, "copies", "r-A1-s1-a1")
@@ -536,12 +564,45 @@ class TestLaunchWrapped(Base):
         masks = args[len(replaysession.WRAP_ARGS):sep]
         for loc in (self.src.path, self.src.worktree, self.roots.private, self.roots.audit, self.tool):
             self.assertIn(["--tmpfs", loc], [masks[i:i + 2] for i in range(0, len(masks), 2)])
-        for kept in (self.copy, self.plugin, self.roots.copies):
-            self.assertNotIn(kept, masks)
+        for kept in (self.copy, self.plugin):
+            self.assertNotIn(["--tmpfs", kept], [masks[i:i + 2] for i in range(len(masks) - 1)])
+            self.assertIsNone(hidden_by(args, kept))
         rec = self.recorded()
         self.assertEqual(args[sep + 1:], [replaysession.claude_program()] + rec["argv"])
         self.assertEqual(rec["argv"][0], "-p")
         self.assertEqual(rec["cwd"], os.path.realpath(self.copy))
+
+    def test_the_copies_and_projects_roots_are_emptied_and_only_its_own_paths_bound_back(self):
+        # integration fix c2-3, A: an earlier attempt's copy, a staged teardown directory and an earlier session's
+        # transcript directory are not there inside; the copy, the plugin export (read-only) and the session's own
+        # projects directory are, and the launcher still collects the session's transcript
+        sibling = os.path.join(self.roots.copies, "2026-12-14-review", "r-A1-s0-a1")
+        staged = sibling + ".teardown"
+        other = os.path.join(self.roots.copies, "2026-12-14-fix", "f-A1-s1-a1")
+        for d in (sibling, staged, other):
+            os.makedirs(d)
+        earlier = os.path.join(self.roots.projects, replaycase.claude_dir_name(sibling))
+        os.makedirs(earlier)
+        own = os.path.join(self.roots.projects, replaycase.claude_dir_name(self.copy))
+        self.assertFalse(os.path.exists(own))
+        res = self.launch("files")
+        self.assertEqual(res["exit"], 0)
+        args = bwrap_calls(self.roots)[0]
+        sep = args.index("--")
+        pairs = [args[i:i + 2] for i in range(sep - 1)]
+        self.assertIn(["--tmpfs", self.roots.copies], pairs)
+        self.assertIn(["--tmpfs", self.roots.projects], pairs)
+        self.assertEqual(bind_backs(args), [("--bind", self.copy, self.copy), ("--bind", own, own),
+                                            ("--ro-bind", self.plugin, self.plugin)])
+        self.assertGreater(args.index("--bind"), args.index(self.roots.projects))
+        for gone_path in (sibling, staged, other, earlier):
+            self.assertIsNotNone(hidden_by(args, gone_path), gone_path)
+        for there in (self.copy, own, self.plugin):
+            self.assertIsNone(hidden_by(args, there), there)
+        self.assertTrue(os.path.isdir(own), "the session's own projects directory was not made before launch")
+        with open(os.path.join(self.out, "session.jsonl")) as f:
+            self.assertEqual(f.read(), '{"main": true}\n')
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "session", "subagents", "agent-a1.jsonl")))
 
     def test_a_credential_file_is_bound_to_dev_null(self):
         netrc = os.path.join(self.roots.home, ".netrc")

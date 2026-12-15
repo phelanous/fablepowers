@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 import unittest
 from fractions import Fraction
 from unittest import mock
@@ -22,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EVALS = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(EVALS, "lib"))
-from replay_util import commit, git, temp_roots, tiny_source  # noqa: E402
+from replay_util import bind_backs, commit, git, hidden_by, temp_roots, tiny_source  # noqa: E402
 from test_replay_case import make_case, write  # noqa: E402
 import replay  # noqa: E402
 import replaycase  # noqa: E402
@@ -167,6 +168,8 @@ with open(os.path.join(HERE, "judge.json")) as f:
     conf = json.load(f)
 with open(os.path.join(HERE, "events.log"), "a") as f:
     f.write("judge\n")
+with open(os.path.join(HERE, "judge-claude-bin.log"), "a") as f:
+    f.write(os.environ.get("CLAUDE_BIN", "-") + "\n")
 req = json.load(sys.stdin)
 if conf.get("mode") == "fail":
     sys.stdout.write("not json")
@@ -1048,7 +1051,9 @@ class Isolation(Base):
             masks = args[:args.index("--")]
             self.assertIn(self.src.path, masks)
             self.assertIn(self.r.private, masks)
-            self.assertNotIn(self.r.copies, masks)
+            copy = bind_backs(args)[0][2]  # the copy: bound back first, writable
+            self.assertEqual(os.path.dirname(copy), os.path.join(self.r.copies, "2026-12-14-review"))
+            self.assertIsNone(hidden_by(args, copy))
             self.assertEqual(args[args.index("--") + 1], self.claude)
         self.assertIn("wrap: on; isolation proved for: none", self.run_cmd("--dry-run", runs="1")[1])
         self.assertTrue(self.report().splitlines()[0].endswith("; wrap on"))
@@ -1203,7 +1208,17 @@ class WrappedSteps(Base):
                 self.assertIn(loc, masks)
             self.assertIn(self.r.runtime, masks)
             copy = os.path.join(self.r.copies, "2026-12-14-fix", "f-A1-s1-a1")
-            self.assertNotIn(copy, masks)
+            self.assertIsNone(hidden_by(call, copy))
+            # the copies and projects roots are emptied, the plugin export bound back read-only
+            self.assertIn(["--tmpfs", self.r.copies], [call[i:i + 2] for i in range(len(call) - 1)])
+            self.assertIn(["--tmpfs", self.r.projects], [call[i:i + 2] for i in range(len(call) - 1)])
+            plugin = os.path.join(self.r.copies, "2026-12-14-fix-plugin")
+            self.assertIn(("--ro-bind", plugin, plugin), bind_backs(call))
+        # the staged teardown directory is bound back for teardown alone
+        self.assertIsNone(hidden_by(teardown[0], staged))
+        self.assertIn(("--bind", staged, staged), bind_backs(teardown[0]))
+        for call in (suite[0], held[0]):
+            self.assertNotIn(staged, call)
         for call in (suite[0], held[0]):
             for sock in self.socks:
                 self.assertIn(sock, self.masks(call))
@@ -1327,6 +1342,10 @@ class WrapperIdentity(Base):
         self.case("r-A2", priority=2)
         self.other = os.path.join(self.r.tmp, "other", "bwrap-other")
         os.makedirs(os.path.dirname(self.other))
+        patcher = mock.patch.dict(os.environ, {"REPLAY_EXEMPT_PROGRAMS": os.pathsep.join(
+            self.r.exempt + [os.path.dirname(self.other)])})  # a stand-in: not system-owned
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with open(self.r.bwrap) as f:
             write(self.other, f.read() + "# another wrapper\n", 0o755)
 
@@ -1774,17 +1793,103 @@ class StagedTeardown(Base):
         self.assertFalse(os.path.exists(self.markers))
         self.assertEqual(len(self.sessions()), 1)
 
-    def test_the_staged_directory_holds_no_file_that_describes_the_defects(self):
+    def test_the_staged_directory_holds_the_script_and_the_files_it_names_only(self):
+        # integration fix c2-3, A (re-review c2-2, should-fix 1): no demonstration, no setup script, nothing the
+        # script does not name
         d = self.case("f-A1", admit=False)
+        write(os.path.join(d, "teardown.sh"), "#!/bin/sh\nhere=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+              "docker compose -f \"$here/db-compose.yaml\" down -v\n", 0o755)
+        write(os.path.join(d, "db-compose.yaml"), "services: {}\n")
+        write(os.path.join(d, "demo.mjs"), "console.log('the defect')\n")
         write(os.path.join(d, "demo", "run.sh"), "#!/bin/sh\n", 0o755)
         write(os.path.join(d, "admission.json"), "{}")
         write(os.path.join(d, "held-out-check.json"), "{}")
+        self.assertTrue(os.path.isfile(os.path.join(d, "setup.sh")))
         dest = os.path.join(self.r.tmp, "staged")
         replaycase.stage_teardown(replaycase.load_case(d), dest)
         got = sorted(os.path.relpath(os.path.join(root, n), dest)
                      for root, dirs, names in os.walk(dest) for n in dirs + names)
-        self.assertEqual(got, ["demo", "demo/run.sh", "setup.sh", "teardown.sh"])
+        self.assertEqual(got, ["db-compose.yaml", "teardown.sh"])
         self.assertTrue(os.access(os.path.join(dest, "teardown.sh"), os.X_OK))
+
+    def test_a_script_naming_a_file_that_describes_the_defects_still_does_not_get_it(self):
+        d = self.case("r-A1", admit=False)
+        write(os.path.join(d, "teardown.sh"), "#!/bin/sh\n# see defect.md, items.json and setup.sh\n", 0o755)
+        dest = os.path.join(self.r.tmp, "staged")
+        replaycase.stage_teardown(replaycase.load_case(d), dest)
+        self.assertEqual(sorted(os.listdir(dest)), ["setup.sh", "teardown.sh"])
+
+    def test_a_leftover_staged_directory_is_removed_at_the_next_run_start(self):
+        # integration fix c2-3, A: a crash (kill -9) during a wrapped teardown leaves <copy>.teardown; every run
+        # start removes those of its results directory, saying so, and the never-finished refusal names them
+        self.case("r-A1")
+        copies = os.path.join(self.r.copies, "2026-12-14-review")
+        left = os.path.join(copies, "r-A1-s1-a1.teardown")
+        other = os.path.join(self.r.copies, "2026-12-14-fix", "f-A1-s1-a1.teardown")  # another results directory's
+        self.assert_ok(self.run_cmd("--max-runs", "0", runs="1"))
+        for x in (left, other):
+            write(os.path.join(x, "teardown.sh"), "#!/bin/sh\n", 0o755)
+        d = self.stub("r-A1", "s1-a1", {"valid": True, "invalid_reason": None, "judge_failed": False,
+                                        "cost_usd": 1.0})
+        a = read_json(os.path.join(d, "attempt.json"))
+        a["finished"] = False
+        write(os.path.join(d, "attempt.json"), json.dumps(a))
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("staged teardown directory left at %s, holding case files, is removed at the next run start"
+                      % left, out)
+        self.assertTrue(os.path.isdir(left))  # a refused start removes nothing
+        self.assert_ok(self.drive("rule", d, "--source-change", "owner", "--note", "checked"))
+        rc, out = self.run_cmd("--dry-run", runs="1")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(os.path.isdir(left))  # a dry run writes nothing
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertIn("removing 1 staged teardown directory left by an earlier run: %s" % left, out)
+        self.assertFalse(os.path.lexists(left))
+        self.assertTrue(os.path.isdir(other))
+
+
+class WhatASessionSees(Base):
+    """Integration fix c2-3, A: inside the wrapper the copies root and the projects root are empty but for the
+    attempt's own copy, its own projects directory and the plugin export; ~/.docker is masked for every step but
+    teardown."""
+
+    def test_a_kept_sibling_copy_and_a_staged_directory_are_not_bound_back(self):
+        self.case("r-A1")
+        stray = os.path.join(self.r.copies, "2026-12-14-fix", "f-A1-s1-a1.teardown")
+        write(os.path.join(stray, "demo.mjs"), "the defect\n")
+        self.assert_ok(self.run_cmd("--keep-copies", runs="2"))
+        copies = os.path.join(self.r.copies, "2026-12-14-review")
+        first, second = os.path.join(copies, "r-A1-s1-a1"), os.path.join(copies, "r-A1-s2-a1")
+        self.assertTrue(os.path.isdir(first))  # kept
+        calls = [c for c in bwrap_calls(self.r) if c[c.index("--") + 1] == self.claude]
+        self.assertEqual(len(calls), 2)
+        args = calls[1]
+        plugin = os.path.join(self.r.copies, "2026-12-14-review-plugin")
+        own = os.path.join(self.r.projects, replaycase.claude_dir_name(second))
+        self.assertEqual(bind_backs(args), [("--bind", second, second), ("--bind", own, own),
+                                            ("--ro-bind", plugin, plugin)])
+        for gone_path in (first, stray, os.path.join(self.r.projects, replaycase.claude_dir_name(first))):
+            self.assertIsNotNone(hidden_by(args, gone_path), gone_path)
+        for there in (second, own, plugin):
+            self.assertIsNone(hidden_by(args, there), there)
+
+    def test_teardown_alone_sees_the_docker_configuration(self):
+        docker = os.path.join(self.r.home, ".docker")
+        write(os.path.join(docker, "cli-plugins", "docker-compose"), "#!/bin/sh\n", 0o755)
+        d = self.case("r-A1")
+        self.assert_ok(self.run_cmd(runs="1"))
+        staged = os.path.join(self.r.copies, "2026-12-14-review", "r-A1-s1-a1.teardown")
+        calls = bwrap_calls(self.r)
+        session = [c for c in calls if c[c.index("--") + 1] == self.claude]
+        teardown = [c for c in calls if c[c.index("--") + 1:] == [os.path.join(staged, "teardown.sh")]]
+        others = [c for c in calls if c not in session and c not in teardown]
+        self.assertEqual((len(session), len(teardown)), (1, 1))
+        self.assertGreaterEqual(len(others), 2)  # the git reads in the copy
+        self.assertIsNone(hidden_by(teardown[0], docker))
+        for call in session + others:
+            self.assertEqual(hidden_by(call, docker), docker)
+        self.assertTrue(d)
 
 
 class Unfinished(Base):
@@ -1810,11 +1915,28 @@ class Unfinished(Base):
             self.assertIn("the attempt %s was never finished" % d, out)
             self.assertIn("run-replay.sh rule %s --source-change owner" % d, out)
         self.assertEqual(self.sessions(), [])
+        # the report does not count it as a valid, judged run (integration fix c2-3, B: re-review c2-2,
+        # should-fix 2), and counts it on a line of its own
+        never = "Attempts never finished, awaiting a ruling (left out of every count above but spend)"
+        torn = "Attempts whose teardown failed (what setup started may have been left running)"
+        rc, report = self.drive("report", self.results)
+        self.assertEqual(rc, 0, report)
+        self.assertNotIn("A: 1/", report)
+        self.assertIn("A: 0/0 (-)", report)
+        self.assertEqual(OwnerActivity.footer(self, report, never), "1")
+        self.assertEqual(OwnerActivity.footer(self, report, torn), "0")
         rc, out = self.drive("rule", d, "--source-change", "owner", "--note", "checked: clean, cleaned up")
         self.assertEqual(rc, 0, out)
         m = self.metrics("r-A1", "s1-a1")
         self.assertEqual((m["valid"], m["invalid_reason"]), (False, "scoring-error"))
         self.assertEqual(m["ruling"]["source_change"], "owner")
+        # its teardown is recorded as failed: never finished (re-review c2-2, low 1)
+        self.assertEqual(self.attempt_json("r-A1", "s1-a1")["teardown_failed"],
+                         {"exit": None, "timed_out": False, "detail": "never finished"})
+        self.assertIs(m["teardown_failed"], True)
+        rc, report = self.drive("report", self.results)
+        self.assertEqual(OwnerActivity.footer(self, report, never), "0")
+        self.assertEqual(OwnerActivity.footer(self, report, torn), "1")
         self.assertTrue(os.path.exists(os.path.join(d, "source-check-incomplete.json")))
         self.assert_ok(self.run_cmd(runs="1"))
         self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a2", "r-A2-s1-a1"])
@@ -1855,7 +1977,9 @@ class Unfinished(Base):
                 p.wait()
         with open(log) as f:
             out = f.read()
-        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(rc, 143, out)  # 128 + SIGTERM, one line, no traceback (integration fix c2-3, D)
+        self.assertNotIn("Traceback", out)
+        self.assertEqual(out.splitlines()[-1], "run-replay: ended by SIGTERM")
         with open(started) as f:
             pid = int(f.read())
         for _ in range(50):  # the teardown's process group went with the interrupt
@@ -1903,6 +2027,34 @@ class ResultsUnderPrivate(Base):
         self.assert_ok(self.run_cmd("--dry-run", runs="1"))
         self.conf(default="probe-missing")
         self.assert_ok(self.drive("probe", self.results, "--cases", self.cases, "--cap", "10"))
+
+    def test_run_probe_and_admit_refuse_cases_outside_the_private_root(self):
+        # integration fix c2-3, D (re-review c2-2, low 4)
+        self.case("r-A1")
+        elsewhere = os.path.join(self.r.tmp, "elsewhere-cases")
+        shutil.copytree(self.cases, elsewhere, symlinks=True)
+        want = "the cases directory %s is not under the private root %s" % (elsewhere, self.r.private)
+        for extra in ((), ("--dry-run",)):
+            rc, out = self.drive(
+                "run", self.results, "--cases", elsewhere, "--stage", "review", "--runs", "1", "--cap", "200",
+                *extra)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(want, out)
+        rc, out = self.drive("probe", self.results, "--cases", elsewhere, "--cap", "10")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(want, out)
+        rc, out = self.drive("admit", os.path.join(elsewhere, "r-A1"), "--skip-judge")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the case directory %s is not under the private root" % os.path.join(elsewhere, "r-A1"), out)
+        self.assertEqual(self.sessions(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.results, "experiment.json")))
+        # a cases directory under the private root by name, linked to elsewhere, is refused too (real paths)
+        linked = os.path.join(self.r.private, "linked-cases")
+        os.symlink(elsewhere, linked)
+        rc, out = self.drive("run", self.results, "--cases", linked, "--stage", "review", "--runs", "1", "--cap",
+                             "200", "--dry-run")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the cases directory %s is not under the private root" % linked, out)
 
 
 class DryRun(Base):
@@ -2092,8 +2244,9 @@ class Probe(Base):
 # --- the other commands ---------------------------------------------------------------------------------
 
 class DriverTools(Base):
-    """The driver's own git: resolved once, first thing, to a system location, and used for every later call of
-    the process (integration fix c2-2b)."""
+    """The driver's own programs (git, the wrapper, the session's and the judge's claude): resolved once, first
+    thing, to an absolute real path, accepted only when system-owned, and used for every later call of the
+    process (integration fixes c2-2b and c2-3, C)."""
 
     def setUp(self):
         super().setUp()
@@ -2110,12 +2263,13 @@ class DriverTools(Base):
         self.addCleanup(patcher.stop)
         self.addCleanup(replaycase._TOOLS.clear)  # the next test resolves its own
 
-    def assert_refused_naming_the_plant(self, rc_out):
+    def assert_refused_naming_the_plant(self, rc_out, planted=None, marker=None):
         rc, out = rc_out
         self.assertEqual(rc, 1, out)
-        self.assertIn(self.planted, out)
-        self.assertIn("must come from a system location", out)
-        self.assertFalse(os.path.exists(self.marker), "the planted git ran")
+        self.assertIn(planted or self.planted, out)
+        self.assertIn("is not a system-owned program", out)
+        self.assertIn(replaycase.ACCEPTED, out)
+        self.assertFalse(os.path.exists(marker or self.marker), "the planted program ran")
 
     def test_run_refuses_at_start_a_git_planted_under_home_and_never_runs_it(self):
         write(self.planted, self.plant_text, 0o755)
@@ -2131,22 +2285,111 @@ class DriverTools(Base):
         self.assert_refused_naming_the_plant(self.drive("admit", os.path.join(self.cases, "r-A1"),
                                                         "--skip-judge"))
 
-    def test_a_git_under_a_temporary_directory_or_linked_from_home_is_refused(self):
+    def test_a_git_owned_by_the_user_is_refused_and_a_link_to_a_system_git_is_taken_by_its_real_path(self):
         tmp_bin = os.path.join(self.r.tmp, "tmp-bin")
         write(os.path.join(tmp_bin, "git"), self.plant_text, 0o755)
         with mock.patch.dict(os.environ, {"PATH": tmp_bin + os.pathsep + os.environ["PATH"]}):
             with self.assertRaises(replaycase.ToolRefused) as cm:
                 replaycase.resolve_tools()
-        self.assertIn("under a temporary directory", str(cm.exception))
-        # a link under home to the system's git is refused too: the link is what a session could replace
+        self.assertIn("is owned by uid %d, not root" % os.getuid(), str(cm.exception))
+        # a link under home to the system's git: its real path is the system's, and that is what is run from then on
         os.symlink(self.real_git, self.planted)
-        with self.assertRaises(replaycase.ToolRefused) as cm:
-            replaycase.resolve_tools()
-        self.assertIn("under the home directory", str(cm.exception))
-        self.assertIn("(really %s)" % self.real_git, str(cm.exception))
+        self.assertEqual(replaycase.resolve_tools(), {"git": self.real_git})
         self.assertFalse(os.path.exists(self.marker))
 
-    def test_a_git_a_session_plants_is_never_run_by_the_driver(self):
+    def test_a_root_owned_git_under_another_prefix_is_accepted(self):
+        # integration fix c2-3, C: the rule is ownership, not a list of places; tests cannot make root-owned
+        # files, so the ownership the rule sees is simulated through its seam for everything under the prefix
+        prefix = os.path.join(self.r.tmp, "opt", "git-2")
+        git_path = os.path.join(prefix, "bin", "git")
+        write(git_path, "#!/bin/sh\nexec '%s' \"$@\"\n" % self.real_git, 0o755)
+        real_stat = os.stat
+
+        def as_root(path):  # the prefix and everything outside the temporary directory: root's
+            st = real_stat(path)
+            if path == prefix or path.startswith(prefix + os.sep) or not (
+                    path == self.r.tmp or path.startswith(self.r.tmp + os.sep)):
+                return types.SimpleNamespace(st_uid=0, st_mode=st.st_mode & ~0o022)
+            return st
+
+        with mock.patch.dict(os.environ, {"PATH": os.path.dirname(git_path) + os.pathsep + os.environ["PATH"]}):
+            with self.assertRaises(replaycase.ToolRefused):  # the temporary directory above it is not root's
+                replaycase.resolve_tools()
+            with mock.patch.object(replaycase, "_stat", side_effect=as_root):
+                with self.assertRaises(replaycase.ToolRefused) as cm:
+                    replaycase.resolve_tools()
+                # every directory above it counts: the first that is not root's is named
+                self.assertIn("%s is owned by uid" % os.path.join(self.r.tmp, "opt"), str(cm.exception))
+
+            def all_root(path):
+                st = real_stat(path)
+                return types.SimpleNamespace(st_uid=0, st_mode=st.st_mode & ~0o022)
+
+            with mock.patch.object(replaycase, "_stat", side_effect=all_root):
+                self.assertEqual(replaycase.resolve_tools(), {"git": git_path})
+
+    def test_a_group_or_world_writable_directory_above_it_is_refused(self):
+        real_stat = os.stat
+        parent = os.path.dirname(self.real_git)
+
+        def writable_parent(path):
+            st = real_stat(path)
+            mode = st.st_mode | 0o002 if path == parent else st.st_mode
+            return types.SimpleNamespace(st_uid=st.st_uid, st_mode=mode)
+
+        with mock.patch.object(replaycase, "_stat", side_effect=writable_parent):
+            with self.assertRaises(replaycase.ToolRefused) as cm:
+                replaycase.resolve_tools()
+        self.assertIn("%s is writable by others" % parent, str(cm.exception))
+
+    def test_a_bwrap_planted_under_home_is_refused_at_probe_and_run_and_never_run(self):
+        # integration fix c2-3, C (re-review c2-2, should-fix 3, its run 10)
+        marker = os.path.join(self.r.tmp, "planted-bwrap-ran")
+        planted = os.path.join(self.planted_dir, "bwrap")  # a pass-through, as in the re-review's run 10
+        write(planted, "#!/bin/sh\necho ran >> '%s'\nexec %s '%s' \"$@\"\n"
+              % (marker, sys.executable, self.r.bwrap), 0o755)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("REPLAY_BWRAP")
+            self.conf(default="probe-missing")
+            self.assert_refused_naming_the_plant(
+                self.drive("probe", self.results, "--cases", self.cases, "--cap", "10"), planted, marker)
+            self.assertFalse(os.path.exists(os.path.join(self.results, "probe")))
+            self.conf(default="ok")
+            self.assert_refused_naming_the_plant(self.run_cmd(runs="1"), planted, marker)
+            self.assertFalse(os.path.exists(os.path.join(self.results, "experiment.json")))
+        self.assertEqual(self.sessions(), [])
+
+    def test_a_claude_planted_under_home_is_refused_and_never_run(self):
+        marker = os.path.join(self.r.tmp, "planted-claude-ran")
+        planted = os.path.join(self.planted_dir, "claude")
+        write(planted, "#!/bin/sh\necho ran >> '%s'\nexec '%s' \"$@\"\n" % (marker, self.claude), 0o755)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("REPLAY_CLAUDE")
+            os.environ.pop("CLAUDE_BIN", None)
+            self.assert_refused_naming_the_plant(self.run_cmd(runs="1"), planted, marker)
+            self.assert_refused_naming_the_plant(
+                self.drive("probe", self.results, "--cases", self.cases, "--cap", "10"), planted, marker)
+            # the judge's program too, when it is named so and admission would run the judge
+            os.environ["CLAUDE_BIN"] = "claude"
+            self.assert_refused_naming_the_plant(self.drive("admit", os.path.join(self.cases, "r-A1"), "--cap",
+                                                            "10"), planted, marker)
+        self.assertEqual(self.sessions(), [])
+
+    def test_the_judge_runs_the_program_resolved_at_start(self):
+        # integration fix c2-3, C: abjudge takes CLAUDE_BIN from its environment at each call; the driver sets it
+        # to the absolute real path it resolved at start, so a later plant on PATH is not the judge
+        link_dir = os.path.join(self.r.tmp, "bin", "named")
+        os.makedirs(link_dir)
+        os.symlink(self.claude, os.path.join(link_dir, "claude"))
+        with mock.patch.dict(os.environ, {"CLAUDE_BIN": "claude",
+                                          "PATH": link_dir + os.pathsep + os.environ["PATH"]}):
+            self.assert_ok(self.run_cmd(runs="1"))
+        with open(os.path.join(self.bin, "judge-claude-bin.log")) as f:
+            seen = f.read().split()
+        self.assertGreaterEqual(len(seen), 1)
+        self.assertEqual(set(seen), {os.path.realpath(self.claude)})
+
+    def test_a_session_plants_a_git_and_the_driver_never_runs_it(self):
         # the directory is on PATH but empty at the start; the first session plants a git there; everything the
         # driver runs after it (the source comparisons, scoring's git, the next attempt's copy and setup) uses
         # the git it resolved at the start
@@ -2169,15 +2412,19 @@ class DriverTools(Base):
         self.drive("probe", self.results, "--cases", self.cases, "--cap", "10")
         self.assertEqual(read_json(os.path.join(self.results, "probe", "A", "probe.json"))["tools"], want)
 
-    def test_the_tests_override_is_used_for_every_git_call(self):
-        # REPLAY_TOOLS_DIR (for tests only) points the driver at a stand-in, which a temporary directory would
-        # otherwise refuse; the stand-in logs each call and runs the real git
+    def test_the_tests_exemption_is_used_for_every_git_call(self):
+        # REPLAY_EXEMPT_PROGRAMS (for tests only) lets a stand-in that is not system-owned be the driver's git;
+        # the stand-in logs each call and runs the real git
         tools = os.path.join(self.r.tmp, "tools")
         log = os.path.join(self.r.tmp, "tools.log")
         write(os.path.join(tools, "git"), "#!/bin/sh\necho \"$1\" >> '%s'\nexec '%s' \"$@\"\n"
               % (log, self.real_git), 0o755)
-        with mock.patch.dict(os.environ, {"REPLAY_TOOLS_DIR": tools}):
-            self.assert_ok(self.run_cmd(runs="1"))
+        with mock.patch.dict(os.environ, {"PATH": tools + os.pathsep + os.environ["PATH"]}):
+            rc, out = self.run_cmd(runs="1")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("%s is not a system-owned program" % os.path.join(tools, "git"), out)
+            with mock.patch.dict(os.environ, {"REPLAY_EXEMPT_PROGRAMS": os.pathsep.join(self.r.exempt + [tools])}):
+                self.assert_ok(self.run_cmd(runs="1"))
         self.assertEqual(self.exp()["tools"], {"git": os.path.join(tools, "git")})
         with open(log) as f:
             calls = f.read().split()
@@ -2224,23 +2471,33 @@ class Commands(Base):
         self.assertEqual(args[:4], ("/d.txt", "origin/main", ["/a.md", "/b.md"], self.tool))
 
     def test_admit_reaches_its_module(self):
+        ra1, fa1 = os.path.join(self.r.private, "cases", "r-A1"), os.path.join(self.r.private, "cases", "f-A1")
         pending = {"admitted": False, "judge": "pending", "checks": [
             {"name": "commits", "ok": True, "detail": ""}, {"name": "judge", "ok": False, "detail": "pending"}]}
         with mock.patch.object(replay.replayadmit, "admit", return_value=pending) as admit:
-            self.assertEqual(self.drive("admit", "/c/r-A1", "--skip-judge", "--cap", "10")[0], 0)
-            admit.assert_called_once_with("/c/r-A1", self.tool, skip_judge=True, held_out_only=False,
+            self.assertEqual(self.drive("admit", ra1, "--skip-judge", "--cap", "10")[0], 0)
+            admit.assert_called_once_with(ra1, self.tool, skip_judge=True, held_out_only=False,
                                           cap=Fraction(10))
-            self.assertEqual(self.drive("admit", "/c/r-A1", "--cap", "10")[0], 1)
+            self.assertEqual(self.drive("admit", ra1, "--cap", "10")[0], 1)
         failed = dict(pending, checks=[{"name": "commits", "ok": False, "detail": "x"}])
         with mock.patch.object(replay.replayadmit, "admit", return_value=failed):
-            self.assertEqual(self.drive("admit", "/c/r-A1", "--skip-judge")[0], 1)
+            self.assertEqual(self.drive("admit", ra1, "--skip-judge")[0], 1)
         held = {"ok": True, "classes": {"bad_fix": "fail", "repair": "pass", "head": "fail"}, "checks": []}
         with mock.patch.object(replay.replayadmit, "admit", return_value=held) as admit:
-            self.assertEqual(self.drive("admit", "/c/f-A1", "--held-out-only")[0], 0)
+            self.assertEqual(self.drive("admit", fa1, "--held-out-only")[0], 0)
             self.assertIs(admit.call_args[1]["held_out_only"], True)
         with mock.patch.object(replay.replayadmit, "admit", return_value={"admitted": True, "judge": "validated",
                                                                           "checks": []}):
-            self.assertEqual(self.drive("admit", "/c/r-A1")[0], 0)
+            self.assertEqual(self.drive("admit", ra1)[0], 0)
+
+
+    def test_sigterm_and_sighup_end_the_driver_with_one_line_and_their_status(self):
+        # integration fix c2-3, D (re-review c2-2, low 5)
+        for sig, status in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with mock.patch.object(replay.replayreport, "report", side_effect=replay.Signalled(sig)):
+                rc, out = self.drive("report", self.results)
+            self.assertEqual(rc, status, out)
+            self.assertEqual(out, "run-replay: ended by %s\n" % sig.name)
 
 
 if __name__ == "__main__":

@@ -84,6 +84,7 @@ ATTRIBUTED_OWNER = "owner"
 REASONS_COMMON = ("source-changed", "scoring-error", "timeout", "session-exit", "over-cap", "no-transcript",
                   "session-model", "seat-model", "outside-path")
 SCORING_ERROR = "scoring-error"
+NEVER_FINISHED = "never finished"  # attempt.json's teardown_failed detail that rule records for an unfinished attempt
 INCOMPLETE_CHECK = "source-check-incomplete.json"
 NO_METRICS = ("the attempt ended with no metrics.json (a crash or an interrupt ended it before it was scored); "
               "the source was never compared for it")
@@ -878,6 +879,8 @@ def unscored(attempt_dir, error, tool_repo=None, copy=None, run_cap=None, model=
              % (text, one_line(e))}
         if changed:
             m["held"] = {"reason": HELD_REASON, "valid": False, "invalid_reason": SCORING_ERROR}
+        att = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
+        m["teardown_failed"] = isinstance(att.get("teardown_failed"), dict)
         if isinstance(stored.get("ruling"), dict):
             m["ruling"] = stored["ruling"]
             if changed and stored["ruling"].get("source_change") == RULING_OWNER:
@@ -894,6 +897,9 @@ def rule(attempt_dir, source_change, note, at=None, tool_repo=None):
     """Record the operator's ruling on a held attempt (one whose source changed during its run), or on an
     attempt a crash left with attempt.json and no metrics.json (its source was never compared).
 
+    An attempt whose attempt.json is not `finished` has its teardown recorded as failed (attempt.json's
+    teardown_failed, detail NEVER_FINISHED, unless a failure is recorded already), so metrics.json's
+    teardown_failed is true: the driver ended before its teardown was known to have finished.
     source_change "owner" (the change was the owner's own activity) restores the held validity (valid and
     invalid_reason from `held`); "session" leaves the attempt invalid. Either way metrics.json gains
     ruling {"source_change", "note", "time"} and keeps `held`. An attempt with no metrics.json is first given
@@ -912,6 +918,11 @@ def rule(attempt_dir, source_change, note, at=None, tool_repo=None):
     m = _read_json(path)
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json"))
     check = os.path.join(attempt_dir, "source-check.json")
+    if (isinstance(attempt, dict) and attempt.get("finished") is not True
+            and not (isinstance(m, dict) and "ruling" in m) and not isinstance(attempt.get("teardown_failed"), dict)):
+        # the driver ended before teardown was known to have finished: what setup started may still run
+        attempt["teardown_failed"] = {"exit": None, "timed_out": False, "detail": NEVER_FINISHED}
+        _write_json(os.path.join(attempt_dir, "attempt.json"), attempt)
     if not isinstance(m, dict):
         if not os.path.isfile(path) and isinstance(attempt, dict):
             if os.path.lexists(check):  # scoring's comparison, before teardown: not the last word on the source

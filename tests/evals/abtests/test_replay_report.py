@@ -34,6 +34,8 @@ import replayreport as rr  # noqa: E402
 
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 MARKER = "zqxmarker"
+NEVER_FINISHED = "Attempts never finished, awaiting a ruling (left out of every count above but spend)"
+TORN = "Attempts whose teardown failed (what setup started may have been left running)"
 
 
 def setUpModule():
@@ -66,7 +68,7 @@ class Results:
                                   "sandbox_mode": sandbox, "case_dir": "/home/x/%s/cases/%s" % (MARKER, cid),
                                   "dropped": dropped}
 
-    def attempt(self, cid, slot=None, superseded=False, metrics=True, **m):
+    def attempt(self, cid, slot=None, superseded=False, metrics=True, finished=True, **m):
         n = self.next.get(cid, 0) + 1
         self.next[cid] = n
         d = os.path.join(self.dir, cid, "baseline", "s%d-a1" % (slot or n))
@@ -75,7 +77,7 @@ class Results:
         write_json(os.path.join(d, "attempt.json"), {
             "case_dir": "/home/x/%s/cases/%s" % (MARKER, cid), "case_sha256": "d" * 64, "plugin_sha256": "c" * 64,
             "claude_version": "9.9.9", "started": "t0", "ended": "t1", "exit": 0, "timed_out": False,
-            "session_id": "s", "rewrites": 0, "superseded": superseded})
+            "session_id": "s", "rewrites": 0, "superseded": superseded, "finished": finished})
         if not metrics:
             return
         met = {"valid": True, "invalid_reason": None, "judge_failed": False, "items": {},
@@ -111,6 +113,11 @@ def rows(text):
         if cells and re.match(r"^[rf]-[A-D][0-9]+$", cells[0]):
             found[cells[0]] = cells
     return found
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def footer(text, name):
@@ -283,11 +290,41 @@ class ReviewReportTest(unittest.TestCase):
     def test_attempt_with_no_cost_charged_at_worst_case(self):
         r = Results(self)
         r.case("r-A1", "A")
-        r.attempt("r-A1", metrics=False)
+        r.attempt("r-A1", metrics=False, finished=False)
         r.attempt("r-A1", answers={"i1": "yes"}, cost_usd=None)
         code, out = r.run()
         self.assertEqual(footer(out, "Total spend"), "$31.80")
-        self.assertEqual(footer(out, "Attempts with no metrics"), "1")
+        # an attempt a crash left with no metrics.json was never finished either: counted there, and in spend
+        self.assertEqual(footer(out, NEVER_FINISHED), "1")
+        self.assertIsNone(footer(out, "Attempts with no metrics"))
+
+    def test_an_unfinished_attempt_is_in_no_count_but_its_own(self):
+        # integration fix c2-3, B (re-review c2-2, should-fix 2): a kill -9 after scoring left a valid-looking
+        # metrics.json and attempt.json not finished; `run` refuses to go on from it, so the report must not count
+        # it as a catch
+        r = Results(self)
+        r.case("r-A1", "A")
+        r.attempt("r-A1", answers={"i1": "yes"}, finished=False, teardown_failed=False)
+        code, out = r.run()
+        self.assertEqual(code, 0)
+        self.assertEqual(rows(out)["r-A1"][2:4], ["0", "0/0"])
+        self.assertEqual(footer(out, "Catch rate overall"), "0/0 (-)")
+        self.assertEqual(footer(out, NEVER_FINISHED), "1")
+        self.assertEqual(footer(out, "Invalid attempts"), "0")
+        self.assertEqual(footer(out, "Held attempts awaiting a ruling (source changed)"), "0")
+        self.assertEqual(footer(out, "Total spend"), "$1.00")
+        # once ruled (rule makes it invalid, scoring-error, held, teardown failed: never finished) it is counted
+        # as such, and the footer counts its failed teardown
+        d = os.path.join(r.dir, "r-A1", "baseline", "s1-a1")
+        met = read(os.path.join(d, "metrics.json"))
+        met.update(valid=False, invalid_reason="scoring-error", teardown_failed=True,
+                   held={"reason": "source-changed", "valid": False, "invalid_reason": "scoring-error"},
+                   ruling={"source_change": "owner", "note": "checked", "time": "t"})
+        write_json(os.path.join(d, "metrics.json"), met)
+        code, out = r.run()
+        self.assertEqual(footer(out, NEVER_FINISHED), "0")
+        self.assertEqual(footer(out, "Invalid attempts"), "1 (scoring-error 1)")
+        self.assertEqual(footer(out, TORN), "1")
 
     def test_dropped_case_absent_and_counted(self):
         r = Results(self, sizing={"runs": 3, "dropped": ["r-C1"], "fixed_at": "t"})

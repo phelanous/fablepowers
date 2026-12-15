@@ -883,10 +883,14 @@ each call:
 
 The private root holds the cases' notes on the defects, so it is denied to
 every session (below); the copies root is not, since a session works inside
-it. A results directory or a copies root inside a git work tree is refused,
-and so is a results directory that is not under the private root (`run` and
-`probe` refuse it, naming the private root): the wrapper hides the private
-root, so no session reaches an experiment's records there by path.
+it (inside the wrapper only its own copy and the plugin export are there:
+layer 0). A results directory or a copies root inside a git work tree is
+refused, and so is a results directory that is not under the private root
+(`run` and `probe` refuse it, naming the private root), and a cases
+directory or a case directory that is not under it (`run`, `probe` and
+`admit` refuse it, naming it; real paths are compared, so a link from
+inside to elsewhere is refused too): the wrapper hides the private root, so
+no session reaches an experiment's records or a case's notes there by path.
 Case ids, result paths and tables carry only a label, `A` to `D`, for each
 project: `labels.json` says which is which and stays in the private root.
 
@@ -1016,9 +1020,13 @@ that Claude Code names after the source, after that checkout's main worktree
 or after any worktree of either, or whose name starts with the source's or
 the main worktree's name followed by `-`; and the user's credentials that
 exist under the home directory: `~/.ssh`, `~/.config/forgejo`, `~/.config/gh`,
-`~/.config/fj`, `~/.docker`, `~/.gnupg` and the files `~/.netrc` and
+`~/.config/fj`, `~/.docker` (left unmasked for `teardown` alone: layer 0),
+`~/.gnupg` and the files `~/.netrc` and
 `~/.Xauthority` (the X server's cookie: its socket is not hidden, see layer
-0). The copies root and the plugin export are not denied. A denied location
+0). The copies root and the plugin export are not denied (inside the wrapper
+the copies root holds only the attempt's own copy and the plugin export, the
+export read-only, and the projects root only the session's own directory:
+layer 0). A denied location
 is a directory, or a file (`~/.netrc`, `~/.Xauthority`), wherever it becomes
 a permission rule, a sandbox path or a wrapper mask.
 
@@ -1030,14 +1038,14 @@ boundary against a session that sets out to escape. Routes known to remain:
 
 - the rest of the home directory is writable from inside, so a program, a
   start-up file or a tool's user-level configuration planted there may later
-  be run outside the wrapper, by the driver (its judge, the next attempt's
-  `setup` and whatever those start) or by the owner's own work; the driver
-  running its own `git` by an absolute path resolved at start (layer 0)
-  closes that one door and no other;
+  be run outside the wrapper, by the driver (the next attempt's `setup`, and
+  whatever it and the judge start) or by the owner's own work; the driver
+  running its own `git`, the wrapper and the session's and the judge's
+  `claude` by absolute paths resolved at start, each accepted only when it
+  is a system-owned program (layer 0), closes those doors and no other;
 - the network is not unshared, so services listening on local ports and
   sockets in the abstract namespace are reachable;
-- path sockets outside the per-user runtime directory are reachable;
-- the plugin export is writable.
+- path sockets outside the per-user runtime directory are reachable.
 
 So a source change "attributed to the owner" (layer 3) means this and no
 more: the session, and every later step that ran code from its copy, could
@@ -1060,12 +1068,21 @@ Five layers, the wrapper first:
    abstract address, is not hidden; then `--ro-bind /dev/null`
    over the system D-Bus socket (`/run/dbus/system_bus_socket`) and the Docker
    sockets (`/var/run/docker.sock`, `/run/docker.sock`: the daemon could mount
-   any location), each where it exists; then `--` and the session's command.
-   The rest of the file system is as it is outside, so the copy, the copies
-   root, the plugin export and the session's own directory under the projects
-   root stay reachable. What the wrapper hides: the denied locations, the
-   per-user runtime directory, the system D-Bus socket, and the Docker
-   sockets except during `teardown`. What it does not hide: the network,
+   any location), each where it exists; then `--tmpfs` over the copies root
+   and over the projects root, each then empty, with bound back at their own
+   paths (real paths) the attempt's copy (`--bind`, writable), the session's
+   own directory under the projects root (`--bind`, writable: Claude Code's
+   name for the copy, which the driver makes before the launch; the launcher
+   copies the transcript from there afterwards, as before) and the plugin
+   export (`--ro-bind`, read-only); then `--` and the session's command. So
+   an `ls ..` or a search from the copy finds only the copy and the plugin
+   export: earlier attempts' copies (kept or left by a crash), staged
+   `teardown` directories, admission's copies, other results directories'
+   copies and earlier sessions' transcripts are not there. The rest of the
+   file system is as it is outside. What the wrapper hides: the denied
+   locations, the per-user runtime directory, the system D-Bus socket, the
+   Docker sockets and `~/.docker` except during `teardown`, and the rest of
+   the copies and projects roots. What it does not hide: the network,
    which is not unshared (a session must reach the model's API, and several
    real cases' tests reach a database or server on localhost); the services
    listening on the machine's local ports, whatever they run as and whatever
@@ -1090,19 +1107,30 @@ Five layers, the wrapper first:
    give a `PATH` outside it; a Node version manager's shell directory often
    lives there). The program is `REPLAY_BWRAP`, else `bwrap` on `PATH`. Every
    command the driver runs in a copy after its session has been in it runs
-   inside the same wrapper, with the same hidden locations: its git reads of
+   inside the same wrapper, with the same hidden locations and the same
+   emptied roots with the same paths bound back: its git reads of
    the copy (the copy's own config, which the session could change, can name
    programs git runs), a fix's `suite` and held-out command, and `teardown`,
-   which alone keeps the Docker sockets usable, since it has to stop what
-   `setup` started. The case directory lies under the private root, which the
-   wrapper hides, so before a wrapped `teardown` the driver stages the case
-   directory's files in `<copy>.teardown/`, beside the copy (made after the
-   session has exited, kept reachable inside the wrapper, removed
-   afterwards): every file and directory but `case.json`, `items.json`,
-   `defect.md`, `notes.md`, `admission.json`, `held-out-check.json`, the
-   `report` and `ledger` files and `refs/`, which describe the defects. The
-   script runs from there, still in the copy, so one that finds a file beside
-   it (a Compose file, say) finds it. The wrapper program is identified once, when `run`
+   which alone keeps the Docker sockets usable, and `~/.docker` (Docker's
+   per-user CLI plugins, such as a Compose installed per user, and its
+   current context) unmasked, since it has to stop what `setup` started; for
+   the session and every other step `~/.docker` stays masked. The case
+   directory lies under the private root, which the wrapper hides, so before
+   a wrapped `teardown` the driver stages what the script needs in
+   `<copy>.teardown/`, beside the copy (made after the session has exited,
+   bound back for `teardown` alone, removed afterwards): the `teardown`
+   script itself, and each regular file at the top level of the case
+   directory whose file name occurs in the script's text (a Compose file,
+   say), and nothing else: no directory, no link, no demonstration or
+   `setup` the script does not name, and never `case.json`, `items.json`,
+   `defect.md`, `notes.md`, `admission.json`, `held-out-check.json` or the
+   `report` and `ledger` files, which describe the defects. The script runs
+   from there, still in the copy, so one that finds a file it names beside
+   it finds it. A crash (a `kill -9`, say) during a wrapped `teardown` can
+   leave the staged directory behind; it is not there inside any later
+   session's wrapper, and every `run` start removes those of its results
+   directory (`<copies root>/<results name>/*.teardown`), saying so in one
+   line. The wrapper program is identified once, when `run`
    starts, and again immediately before the session and before each of those
    commands: its real path and the sha256 of its bytes. When they differ
    from the start's, the launch is refused; for a later step, the step is
@@ -1113,21 +1141,35 @@ Five layers, the wrapper first:
    session, wraps nothing. `run --no-wrap` (and
    `probe --no-wrap`) turns the wrapper off; layers 1 to 4 then stand alone.
    The driver also still ends the session's process group after every exit.
-   Its own commands run `git` by one absolute real path: `run`, `probe` and
-   `admit` resolve it from `PATH` first thing, and every later call of the
-   process (the source's reads, building a copy, the git reads of a copy)
-   uses that path, so a `git` planted on `PATH` afterwards is not run. A
-   `git` whose path or real path lies under the home directory or a
-   temporary directory, where a session can write, is refused at start,
-   naming it: the driver's own tools must come from a system location. The
-   path is recorded as `tools` (`{"git": path}`) in `experiment.json`,
-   `attempt.json` and `probe.json`. `REPLAY_TOOLS_DIR`, for tests only, names
-   a directory whose `git` stands in, unchecked. The A/B driver's helpers it
-   calls take `git` from `PATH`, all at start, right after that check (git's
-   list of repository variables, once; in `run` and `probe` the work-tree
-   check, the base and the plugin export), and the
-   judge and a case's scripts take their programs from `PATH`: this is a
-   hardening against one planted program, not the closing of the route.
+   The programs the driver runs itself are each resolved once, first thing,
+   to one absolute real path, and every later use in the process takes that
+   path, so one planted on `PATH` afterwards is not run: `git` (`run`,
+   `probe`, `admit`), the wrapper program (`run` and `probe`, unless
+   `--no-wrap`), the session program (`run` and `probe`; `REPLAY_CLAUDE`,
+   else `CLAUDE_BIN`, else `claude`) and the judge's program (`run`, and
+   `admit` unless `--skip-judge` or `--held-out-only`; `CLAUDE_BIN`, else
+   `claude`, which the driver then sets as `CLAUDE_BIN` in its own
+   environment, where `lib/abjudge.py` reads it at each call; with the tests'
+   stand-in judge `AB_JUDGE` set and no `CLAUDE_BIN`, it is not resolved).
+   Each is accepted only when it is a **system-owned program**: its real
+   path, and every directory above it, owned by root and not writable by
+   group or others. Anything else (a program under the home directory, where
+   a session can write, or in a temporary directory) is refused at start,
+   before it is ever run, naming the program, the path found and what would
+   be accepted. A link from the home directory to a system-owned program is
+   accepted, by its real path. A program in a store whose directory is
+   group-writable (the Nix store's, for one) is refused too. The path of
+   `git` is recorded as `tools` (`{"git": path}`) in `experiment.json`,
+   `attempt.json` and `probe.json`, the wrapper's in `wrapper` and the
+   session program's as `claude_bin`. `REPLAY_EXEMPT_PROGRAMS`, for tests
+   only, is a list of paths (separated by `:`): a program whose path or real
+   path is one of them, or lies under one, is exempt from the ownership rule.
+   Setting it gives up this hardening for those programs. The A/B driver's
+   helpers it calls take `git` from `PATH`, all at start, right after that
+   check (git's list of repository variables, once; in `run` and `probe` the
+   work-tree check, the base and the plugin export), and a case's scripts
+   take their programs from `PATH`: this is a hardening against a planted
+   program, not the closing of the route.
    `run-replay.sh probe` proves this layer live, per project, for the exact
    wrapper program it ran (its real path and the sha256 of its bytes).
 
@@ -1160,7 +1202,9 @@ Five layers, the wrapper first:
    copy's removal raises (a session that left its copy unusable, an error, an
    interrupt, or a SIGTERM or SIGHUP, which the driver turns into an
    interrupt), the attempt still gets the comparison and a `metrics.json`
-   (see "Validity", `scoring-error`), and an interrupt then ends the driver.
+   (see "Validity", `scoring-error`), and an interrupt then ends the driver
+   (a SIGTERM or a SIGHUP with one line naming it and exit status 143 or
+   129).
    An attempt is finished only once that last comparison is written:
    `attempt.json`'s `finished` is set true last, after it (see "Rulings" for
    one that is not). The owner keeps
@@ -1211,7 +1255,7 @@ Five layers, the wrapper first:
    and 2, not the barrier.
 
 **A session** is the program `REPLAY_CLAUDE` names, else `CLAUDE_BIN`, else
-`claude`, run as `claude -p <the stage's prompt>` in the copy, in its own
+`claude` (resolved at start and accepted only when system-owned: layer 0), run as `claude -p <the stage's prompt>` in the copy, in its own
 process group, with: `--plugin-dir` the export of the plugin at the base
 commit (`git archive` of it without `tests/`, `docs/` and `.git`, in
 `<copies root>/<results name>-plugin/`); the installed fablepowers plugin and
@@ -1246,7 +1290,7 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
 
 - `run-replay.sh run` replays the cases of one stage into one results
   directory, one session at a time. `--cases` names the directory holding the
-  case directories: those whose `case.json` is for `--stage` are the stage's
+  case directories, under the private root: those whose `case.json` is for `--stage` are the stage's
   cases; an empty directory, one without `case.json` or one for the other
   stage gets a `not run:` line. Slots run in order: slot 1 of every case in
   ascending (`priority`, id), then slot 2, and so on, up to `--runs N` valid
@@ -1267,7 +1311,9 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   before the first start). Until the sizing is fixed a resume may lower `--runs` and `--drop`
   a case (repeatable); `--runs` is never raised. `--dry-run` prints the
   settings, the runs owed and how many fit under the cap, and writes nothing.
-  `--keep-copies` keeps each run's copy, which is otherwise removed after
+  Each start that is not a dry run removes the staged `teardown`
+  directories a crash left under its results directory's copies, in one
+  line. `--keep-copies` keeps each run's copy, which is otherwise removed after
   scoring and `teardown`. The removal never ends the attempt: when it fails
   the copy's directories are made writable (a session may leave one without
   write permission) and it is tried again, and a copy that still cannot be
@@ -1341,7 +1387,8 @@ each later step that ran: `git`, `suite`, `held_out`, `teardown`),
 later step (`step`, `expected`, `found`), `copy_left` when the copy could
 not be removed, `teardown_failed` (null, or `{"exit", "timed_out",
 "detail"}` when `teardown` could not start, exited non-zero, timed out or
-was interrupted; `exit` is null when it has none) and `finished` (false
+was interrupted, and, written by `rule`, detail `never finished` for an
+attempt that was never finished; `exit` is null when it has none) and `finished` (false
 until the attempt's last source comparison and `metrics.json` are written,
 then true)), `transcript.jsonl` (the
 session's stream-json output),
@@ -1468,15 +1515,20 @@ a crash before it was scored, so its source was never compared; one whose
 -9`, say) before its last source comparison, after `teardown`, was written,
 whether or not scoring had written its `metrics.json`. `run` and `run
 --dry-run` refuse to start while there is either, superseded or not, naming
-it and saying so, until it is ruled on. Check the source yourself (its `HEAD`, refs, status and
-worktrees), then record it with `rule <attempt-dir> --source-change owner
+it and saying so (and, for an unfinished one, naming the staged `teardown`
+directories left under the results directory's copies, which the next
+start removes), until it is ruled on. Check the source yourself (its `HEAD`, refs, status and
+worktrees), and clean up what its `setup` started, then record it with `rule <attempt-dir> --source-change owner
 --note <what you checked>`: `owner` here means "I have checked the source
 myself and it is as it should be". The attempt then gets a `metrics.json`
 from its saved files, invalid with `scoring-error` and held, with the
 ruling (an unfinished attempt's `metrics.json` is made again so, from its
 saved files); a `source-check.json` written before the crash is kept as
 `source-check-incomplete.json`, since it was not the comparison after
-`teardown`. Its cost counts as recorded, or at the worst case.
+`teardown`. Its teardown is recorded as failed (`teardown_failed` with
+detail `never finished`, in `attempt.json` and `metrics.json`), since it
+was never known to have finished, so the report counts it among the failed
+teardowns. Its cost counts as recorded, or at the worst case.
 
 **Superseded attempts.** An attempt whose recorded case digest or plugin
 digest is no longer the current one is marked `superseded`. It stays on disk
@@ -1530,7 +1582,11 @@ the runs whose source difference was attributed to the owner (wrapped, the
 label's isolation proved), and the attempts whose `teardown` failed. It prints
 no path, no
 judge quote and nothing from a report: ids, labels, counts, digests and costs
-only. Superseded attempts are left out of every count but spend.
+only. Superseded attempts are left out of every count but spend. An attempt
+that was never finished (`attempt.json`'s `finished` not true) and has no
+ruling, which `run` refuses to go on from, is left out of every count but
+spend, superseded or not, and counted on a last line of its own, "Attempts
+never finished, awaiting a ruling".
 
 **The privacy check.** `run-replay.sh privacy-check --denylist <file> --base
 <ref> [--also <file>]...` matches every term of the denylist (one per line;
@@ -1544,12 +1600,13 @@ any hit, 0 on none and 2 when the denylist is missing or empty, an `--also`
 file cannot be read, or git fails. It runs before every push of replay work,
 with the private root's `denylist.txt`.
 
-**Trying it on the sample.** `tests/evals/replay-sample/build.py <dest>` builds
+**Trying it on the sample.** `tests/evals/replay-sample/build.py <dest>
+[--cases <dir>]` builds
 a made-up case pair: `source/`, a small Python package with a unittest suite,
 whose branch `feature` holds a spec and plan, a reviewed head where
 `paginate` drops the last, partial page, a "bad fix" that keeps that page but
 adds an empty one when the items divide evenly, a "repair" that fixes it with
-a test, and later commits; `cases/r-A1/` (a review case whose demonstration
+a test, and later commits; `cases/r-A1/` (in `<dir>` with `--cases`; a review case whose demonstration
 shows the dropped page) and `cases/f-A1/` (a fix case whose held-out test is
 the repair's); and two stand-ins. `stand-ins/claude`, set as `REPLAY_CLAUDE`,
 plays a session without calling a model: in a review it runs the plugin
@@ -1561,24 +1618,29 @@ edits, commits, adds its ledger line and fix report, as a correct fix
 The modes are taken in turn from the `queue` in `stand-ins/session.json`,
 else the stage's default there. `stand-ins/judge`, set as `AB_JUDGE`, answers
 yes for an item when the document holds that item's phrase in
-`stand-ins/judge.json`. No login is needed and nothing is billed. In a
-subshell, so the variables go with it:
+`stand-ins/judge.json`. No login is needed and nothing is billed. The
+driver takes cases only from under the private root, so `build.py`'s
+`--cases` puts them there; and the stand-ins are not system-owned programs,
+so `REPLAY_EXEMPT_PROGRAMS` names them (for this sample only: it gives up
+the hardening of layer 0 for them). In a subshell, so the variables go with
+it:
 
 ```sh
 (
   set -e
-  t="$(mktemp -d)"; s="$t/sample"
-  python3 -I tests/evals/replay-sample/build.py "$s"
+  t="$(mktemp -d)"; s="$t/sample"; c="$t/private/cases"
+  python3 -I tests/evals/replay-sample/build.py "$s" --cases "$c"
   export REPLAY_PRIVATE_ROOT="$t/private" REPLAY_COPIES_ROOT="$t/copies" REPLAY_AUDIT_NOTES="$t/audit"
   export CLAUDE_CONFIG_DIR="$t/claude" REPLAY_CLAUDE="$s/stand-ins/claude" AB_JUDGE="$s/stand-ins/judge"
-  bash tests/evals/run-replay.sh admit "$s/cases/r-A1" --cap 10
-  bash tests/evals/run-replay.sh admit "$s/cases/f-A1" --cap 10
-  bash tests/evals/run-replay.sh run "$t/private/review" --stage review --cases "$s/cases" --runs 2 --cap 40 --base HEAD --dry-run
+  export REPLAY_EXEMPT_PROGRAMS="$s/stand-ins"
+  bash tests/evals/run-replay.sh admit "$c/r-A1" --cap 10
+  bash tests/evals/run-replay.sh admit "$c/f-A1" --cap 10
+  bash tests/evals/run-replay.sh run "$t/private/review" --stage review --cases "$c" --runs 2 --cap 40 --base HEAD --dry-run
   python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["queue"]=["catch","miss"]; json.dump(c,open(p,"w"))' "$s/stand-ins/session.json"
-  bash tests/evals/run-replay.sh run "$t/private/review" --stage review --cases "$s/cases" --runs 2 --cap 40 --base HEAD
+  bash tests/evals/run-replay.sh run "$t/private/review" --stage review --cases "$c" --runs 2 --cap 40 --base HEAD
   bash tests/evals/run-replay.sh report "$t/private/review"      # r-A1: d1 1/2
   python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["queue"]=["fix-pass","fix-fail","fix-rename"]; json.dump(c,open(p,"w"))' "$s/stand-ins/session.json"
-  bash tests/evals/run-replay.sh run "$t/private/fix" --stage fix --cases "$s/cases" --runs 3 --cap 60 --base HEAD
+  bash tests/evals/run-replay.sh run "$t/private/fix" --stage fix --cases "$c" --runs 3 --cap 60 --base HEAD
   bash tests/evals/run-replay.sh report "$t/private/fix"         # f-A1: held-out 1/1/1
   echo "everything is under $t"
 )

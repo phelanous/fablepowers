@@ -13,21 +13,24 @@ operating-system wrapper (bubblewrap: a mount and a process namespace) in which 
 that exists is an empty in-memory directory (--tmpfs) or, for a file, /dev/null (--ro-bind), the user's
 runtime directory (/run/user/<uid>: the session bus, the user's systemd manager, agent sockets, rootless
 container sockets) is an empty in-memory directory, and the system D-Bus socket and the Docker sockets
-are /dev/null too; the rest of the file system is the same as outside (--dev-bind / /). What it does not
+are /dev/null too, and the copies root and the projects root are empty in-memory directories into which
+the copy and the session's own projects directory are bound back writable and the plugin export read-only
+(mounts); the rest of the file system is the same as outside (--dev-bind / /). What it does not
 hide: the network is not unshared, so services listening on the machine's local ports and sockets in the
 abstract namespace (the X server's, for one) stay reachable from inside; ~/.Xauthority is a denied location,
 so the cookie in it is not there inside (a cookie file kept elsewhere outside the runtime directory, or an X
 server that admits the local user without a cookie, is not covered). The wrapper program is
-REPLAY_BWRAP, else bwrap on the caller's PATH (wrapper_identity: its real path and the sha256 of its bytes,
-which the driver records); a launch with wrapping on and no wrapper program, one whose copy, plugin export
+REPLAY_BWRAP, else bwrap on the caller's PATH, accepted only when system-owned (resolve_wrapper;
+wrapper_identity: its real path and the sha256 of its bytes, which the driver records); a launch with wrapping on and no wrapper program, one whose copy, plugin export
 or the session's own directory under projects would be hidden, one whose PATH or session program lies under
 the runtime directory, or one whose wrapper program no longer has the identity given (check_wrapper, taken
 immediately before the start), is refused before anything starts. The driver runs every later command in
 the copy (the suite, the held-out command, its git reads, teardown) through wrap_argv too, after the same
-identity check, teardown alone with the Docker sockets left usable.
+identity check, teardown alone with the Docker sockets and ~/.docker left usable.
 
-The program run is REPLAY_CLAUDE, else CLAUDE_BIN, else claude, taken from the caller's environment;
-the session itself gets exactly the environment it is given.
+The program run is REPLAY_CLAUDE, else CLAUDE_BIN, else claude, taken from the caller's environment
+(resolved and checked at the driver's start: resolve_session_program); the session itself gets exactly
+the environment it is given.
 """
 import hashlib
 import json
@@ -144,10 +147,23 @@ def session_settings(case, copy, tool_repo, undenied=()):
     return settings
 
 
+def session_program_name():
+    """REPLAY_CLAUDE, else CLAUDE_BIN, else claude, from the caller's environment."""
+    return os.environ.get("REPLAY_CLAUDE") or os.environ.get("CLAUDE_BIN") or "claude"
+
+
+def resolve_session_program():
+    """The session program (session_program_name), resolved now to its absolute real path and accepted only when
+    system-owned (replaycase.system_program); kept for this process, so claude_program gives it back. `run` and
+    `probe` call it at start, before the program is ever run."""
+    return replaycase.resolve_program("claude", session_program_name(), "the session program")
+
+
 def claude_program():
-    """REPLAY_CLAUDE, else CLAUDE_BIN, else claude, from the caller's environment (resolved on its PATH)."""
-    prog = os.environ.get("REPLAY_CLAUDE") or os.environ.get("CLAUDE_BIN") or "claude"
-    return shutil.which(prog) or prog
+    """The session program: the path resolve_session_program kept for it in this process, else
+    session_program_name() resolved on the caller's PATH, unchecked."""
+    prog = session_program_name()
+    return replaycase.resolved("claude", prog) or shutil.which(prog) or prog
 
 
 def money_flag(amount):
@@ -165,11 +181,25 @@ def _under(path, root):
 
 # --- the wrapper -----------------------------------------------------------------------------------
 
+def wrapper_program_name():
+    return os.environ.get("REPLAY_BWRAP") or "bwrap"
+
+
+def resolve_wrapper():
+    """The wrapper program (REPLAY_BWRAP, else bwrap on the caller's PATH), resolved now to its absolute real
+    path, or None when there is none; one that is not system-owned raises replaycase.ToolRefused naming it
+    (replaycase.system_program), and is never run. Kept for this process, so wrapper_program gives it back.
+    `run` and `probe` call it at start."""
+    prog = wrapper_program_name()
+    if shutil.which(prog) is None:
+        return None
+    return replaycase.resolve_program("bwrap", prog, "the wrapper program")
+
+
 def wrapper_program():
-    """REPLAY_BWRAP, else bwrap, from the caller's environment (resolved on its PATH); None when absent."""
-    prog = os.environ.get("REPLAY_BWRAP") or "bwrap"
-    found = shutil.which(prog)
-    return os.path.abspath(found) if found else None
+    """The wrapper program as resolve_wrapper resolved it in this process, else resolved (and checked) now;
+    None when absent."""
+    return replaycase.resolved("bwrap", wrapper_program_name()) or resolve_wrapper()
 
 
 def wrapper_identity(program):
@@ -210,23 +240,54 @@ def check_runtime_path(env, program, runtime=None):
                             % (program, runtime))
 
 
-def wrap_argv(argv, locations, keep=(), program=None, keep_docker=False, runtime=None, system_bus=None):
+def own_projects_dirs(copy):
+    """The session's own directories under the projects root: Claude Code's name for the copy, and for its real
+    path when that differs (as _copy_session looks for the transcript)."""
+    projects = replaycase.roots().projects
+    out = []
+    for p in (copy, os.path.realpath(copy)):
+        d = os.path.join(projects, replaycase.claude_dir_name(p))
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def mounts(copy, plugin_dir, extra=()):
+    """wrap_argv's empty, bind and ro_bind for the session, or a later step, in copy: the copies root and the
+    projects root made empty, then bound back at their own paths the copy (and extra: a wrapped teardown's
+    staged directory) and the session's own directories under the projects root, writable, and the plugin
+    export (plugin_dir, None for none), read-only. Sibling copies, kept copies, staged teardown directories,
+    admission's copies, other results' directories and earlier sessions' transcripts are then not there."""
+    r = replaycase.roots()
+    return {"empty": [r.copies, r.projects], "bind": [copy] + list(extra) + own_projects_dirs(copy),
+            "ro_bind": [plugin_dir] if plugin_dir else []}
+
+
+def wrap_argv(argv, locations, keep=(), program=None, keep_docker=False, runtime=None, system_bus=None,
+              empty=(), bind=(), ro_bind=()):
     """The command that runs argv inside the wrapper, with every denied location that exists hidden.
 
     WRAP_ARGS; then per location that exists, `--tmpfs <path>` for a directory and `--ro-bind /dev/null
     <path>` for anything else (a file); then `--tmpfs <runtime directory>` when it exists, and `--ro-bind
     /dev/null <system bus socket>` when it exists; then, unless keep_docker, `--ro-bind /dev/null <socket>`
-    per DOCKER_SOCKETS path that exists; then `--` and argv unchanged. keep: the paths that must stay
-    reachable inside (the copy, the plugin export, the session's directory under projects): a location or the
-    runtime directory equal to one of them, or holding one, raises LaunchRefused naming it. program: the
-    wrapper program (default wrapper_program(); none found raises LaunchRefused). keep_docker: leave the
-    Docker sockets usable (teardown alone, which must stop what setup started). runtime and system_bus:
-    the runtime directory (default runtime_dir()) and the system bus socket (default SYSTEM_BUS).
+    per DOCKER_SOCKETS path that exists; then `--tmpfs <dir>` per empty directory that exists, `--bind <p>
+    <p>` per bind path and `--ro-bind <p> <p>` per ro_bind path that exists (real paths: an empty directory
+    with the paths under it bound back at their own place, and the rest of it not there); then `--` and argv
+    unchanged. keep, bind and ro_bind: the paths that must stay reachable inside (the copy, the plugin export,
+    the session's directory under projects): a location or the runtime directory equal to one of them, or
+    holding one, raises LaunchRefused naming it. program: the wrapper program (default wrapper_program(); none
+    found raises LaunchRefused). keep_docker: leave the Docker sockets usable, and ~/.docker
+    (replaycase.docker_config_location: Docker's per-user plugins and context) unmasked (teardown alone, which
+    must stop what setup started). runtime and system_bus: the runtime directory (default runtime_dir()) and
+    the system bus socket (default SYSTEM_BUS).
     """
     runtime = runtime or runtime_dir()
     system_bus = system_bus or SYSTEM_BUS
+    if keep_docker:
+        docker = replaycase.docker_config_location()
+        locations = [loc for loc in locations if os.path.normpath(loc) != docker]
     for loc in list(locations) + [runtime]:
-        for path in keep:
+        for path in list(keep) + list(bind) + list(ro_bind):
             if _under(path, loc):
                 raise LaunchRefused("the denied location %s would hide %s inside the wrapper" % (loc, path))
     if program is None:
@@ -248,6 +309,15 @@ def wrap_argv(argv, locations, keep=(), program=None, keep_docker=False, runtime
         for sock in DOCKER_SOCKETS:
             if os.path.exists(sock):
                 out += ["--ro-bind", "/dev/null", sock]
+    seen = set()
+    for opt, paths, test in (("--tmpfs", empty, os.path.isdir), ("--bind", bind, os.path.lexists),
+                             ("--ro-bind", ro_bind, os.path.lexists)):
+        for p in paths:
+            real = os.path.realpath(p)
+            if real in seen or not test(real):
+                continue
+            seen.add(real)
+            out += [opt, real] if opt == "--tmpfs" else [opt, real, real]
     return out + ["--"] + list(argv)
 
 
@@ -390,14 +460,20 @@ def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo, wrap
             "--max-turns", str(MAX_TURNS),
             "--output-format", "stream-json",
             "--verbose"]
+    bare = argv
     if wrap:
-        own = [os.path.join(replaycase.roots().projects, replaycase.claude_dir_name(p))
-               for p in (copy, os.path.realpath(copy))]  # the session's directory, as _copy_session looks
-        argv = wrap_argv(argv, locations, keep=[copy, plugin_dir] + own, program=program)
+        m = mounts(copy, plugin_dir)
+        argv = wrap_argv(bare, locations, program=program, **m)
         check_runtime_path(env, argv[argv.index("--") + 1])
     used = None
     if wrap and identity is not UNCHECKED:
         used = check_wrapper(argv[0], identity)  # the last thing before anything is written or started
+    if wrap:
+        # the session's own directory under projects, made now so the wrapper binds it back (its transcript
+        # goes there), and the command built again with it
+        for d in own_projects_dirs(copy):
+            os.makedirs(d, exist_ok=True)
+        argv = wrap_argv(bare, locations, program=argv[0], **m)
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "settings.json"), "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2, sort_keys=True)

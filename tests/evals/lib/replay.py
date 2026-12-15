@@ -89,11 +89,16 @@ attempt.json records `wrapped`, `wrapper` (the identity the session ran
 under: replaysession.wrapper_identity, its real path and sha256), `steps`
 ({step: whether it ran wrapped}: session, git, suite, held_out, teardown) and
 `docker_kept` ({step: true} for a step run with the Docker sockets usable).
-`run`, `probe` and `admit` first resolve the programs the driver runs itself
-(replaycase.resolve_tools: git, to its absolute real path, refused when it
-lies under the home directory or a temporary directory); every later git call
-of the process uses that path, and experiment.json, attempt.json and
-probe.json record it as `tools`. Each start records experiment.json's
+Inside the wrapper the copies root and the projects root are empty but for the
+attempt's copy and the session's own projects directory (writable) and the
+plugin export (read-only), and, for teardown alone, its staged directory
+(replaysession.mounts). `run`, `probe` and `admit` first resolve the programs
+the driver runs itself (resolve_programs: git, the wrapper, the session's and
+the judge's claude, each to its absolute real path, accepted only when
+system-owned: replaycase.system_program); every later use in the process
+takes that path (the judge's through CLAUDE_BIN, set in this process's
+environment), and experiment.json, attempt.json and probe.json record git's
+as `tools`. Each start records experiment.json's
 `wrapper` (the program it resolved), isolation_proved ({label: bool}) and
 probe_wrappers ({label: the probe's wrapper}) from <results>/probe/<label>/probe.json: true when that label's
 probe in this results directory passed with the wrapper on, run with this
@@ -113,11 +118,15 @@ difference keeps the rule above (held, the driver stops), even in an attempt
 whose session was wrapped. With --no-wrap nothing is wrapped and nothing is
 attributed.
 
-With wrap on, teardown runs from <copy>.teardown/, the case directory's files
-staged there after the session (replaycase.stage_teardown, the defect's files
-left out), since the case directory is under the private root, which the
-wrapper hides; it is removed afterwards. `run` and `probe` refuse a results
-directory that is not under the private root.
+With wrap on, teardown runs from <copy>.teardown/, where the teardown script
+and the case directory's top-level files its text names are staged after the
+session (replaycase.stage_teardown), since the case directory is under the
+private root, which the wrapper hides; it is removed afterwards, and every
+start of `run` removes those a crash left under its results directory's
+copies. `run` and `probe` refuse a results directory that is not under the
+private root, and `run`, `probe` and `admit` a cases directory or case
+directory that is not. SIGTERM and SIGHUP end the driver with one line and
+exit status 143 and 129.
 
 `rule` records the operator's ruling on a held attempt (replayscore.rule):
 `owner` (the change was the owner's own activity) restores the validity the run
@@ -158,7 +167,6 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -413,11 +421,10 @@ def further_runs_fit(mean, worst, room):
 # --- the experiment's settings ---------------------------------------------------------------------
 
 def claude_identity():
-    """(resolved program path, the version it reports) of the session program."""
-    prog = os.environ.get("REPLAY_CLAUDE") or os.environ.get("CLAUDE_BIN") or "claude"
-    path = shutil.which(prog)
-    if path is None:
-        raise Refused("the session program %s is not found" % prog)
+    """(resolved program path, the version it reports) of the session program, as resolve_programs resolved and
+    checked it (resolved and checked now when it was not)."""
+    path = (replaycase.resolved("claude", replaysession.session_program_name())
+            or replaysession.resolve_session_program())
     try:
         p = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, universal_newlines=True, env=abdriver.git_env())
@@ -426,6 +433,72 @@ def claude_identity():
     if p.returncode != 0 or not p.stdout.strip():
         raise Refused("%s --version failed: %s" % (path, p.stderr.strip() or p.returncode))
     return os.path.realpath(path), p.stdout.strip()
+
+
+def resolve_judge():
+    """The judge's program (CLAUDE_BIN, else claude: what abjudge runs), resolved to its absolute real path and
+    checked (replaycase.system_program), then set as CLAUDE_BIN in this process's environment, so every judge
+    call of the process runs that path. With AB_JUDGE set (the tests' stand-in judge, which runs no claude) and
+    no CLAUDE_BIN, nothing is resolved. Returns the path, or None."""
+    prog = os.environ.get("CLAUDE_BIN") or "claude"
+    if os.environ.get("AB_JUDGE") and not os.environ.get("CLAUDE_BIN"):
+        return None
+    real = replaycase.resolve_program("judge", prog, "the judge's program")
+    os.environ["CLAUDE_BIN"] = real
+    return real
+
+
+def resolve_programs(wrap, session=True, judge=True):
+    """First thing in `run`, `probe` and `admit`: the driver's own git (replaycase.resolve_tools), the wrapper
+    program when wrap, the judge's program when judge and the session program when session, each resolved once
+    to an absolute real path and accepted only when system-owned (replaycase.system_program: ToolRefused, naming
+    it, before anything runs); every later use in the process takes that path. Returns resolve_tools' {name:
+    path} for git."""
+    tools = replaycase.resolve_tools()
+    if wrap:
+        replaysession.resolve_wrapper()
+    if judge:
+        resolve_judge()
+    if session:
+        replaysession.resolve_session_program()
+    return tools
+
+
+def check_cases_under_private(cases_dir, private, case_dirs=()):
+    """Refuse a cases directory (or a case directory) that is not under the private root, naming it: the
+    wrapper hides the private root, so a case's notes on its defects are not reachable by path from a session
+    only there."""
+    for d in [cases_dir] + list(case_dirs):
+        if d is not None and (not under(d, private) or os.path.realpath(d) == os.path.realpath(private)):
+            raise Refused("the %s %s is not under the private root %s (REPLAY_PRIVATE_ROOT), which the wrapper "
+                          "hides: anywhere else a session could read a case's notes on its defects by path. "
+                          "Keep the cases under it" % ("cases directory" if d == cases_dir else "case directory",
+                                                       d, private))
+
+
+def leftover_staged(copies):
+    """The staged teardown directories (<copy>.teardown) left under one results directory's copies (a crash
+    during a wrapped teardown leaves one), sorted."""
+    try:
+        names = os.listdir(copies)
+    except OSError:
+        return []
+    return sorted(os.path.join(copies, n) for n in names
+                  if n.endswith(TEARDOWN_SUFFIX) and os.path.isdir(os.path.join(copies, n))
+                  and not os.path.islink(os.path.join(copies, n)))
+
+
+def remove_leftover_staged(copies):
+    """Remove every leftover staged teardown directory under copies, with one line saying so."""
+    left = leftover_staged(copies)
+    if not left:
+        return
+    print("removing %d staged teardown director%s left by an earlier run: %s"
+          % (len(left), "y" if len(left) == 1 else "ies", ", ".join(left)), flush=True)
+    for d in left:
+        why = remove_copy(d)
+        if why:
+            print("  %s could not be removed: %s" % (d, why), flush=True)
 
 
 def resolve_base(repo, ref):
@@ -584,12 +657,14 @@ def recorded_currency(results):
     return Currency(digests, exp.get("plugin_sha256"))
 
 
-def check_rulings(results):
+def check_rulings(results, copies=None):
     """Refuse, naming the first, while any attempt of the results directory has attempt.json and no
     metrics.json (an earlier crash or interrupt ended it: its source was never compared), or has attempt.json
     without `finished` true and no ruling (a crash or a signal ended the driver before the attempt's final
     source comparison was written, whether or not scoring had written metrics.json), or is held with no ruling
-    and not superseded (a superseded attempt no longer counts, so it needs no ruling)."""
+    and not superseded (a superseded attempt no longer counts, so it needs no ruling). copies: the results
+    directory's copies (<copies root>/<results name>), whose leftover staged teardown directories the refusal
+    of an unfinished attempt names."""
     cur = None
     for _cid, _s, _a, d in all_attempts(results):
         if not os.path.isfile(os.path.join(d, "attempt.json")):
@@ -601,12 +676,17 @@ def check_rulings(results):
                           "run-replay.sh rule %s --source-change owner --note <what you checked>" % (d, d))
         a = read_json(os.path.join(d, "attempt.json")) or {}
         if a.get("finished") is not True and "ruling" not in metrics_of(d):
+            staged = leftover_staged(copies) if copies else []
             raise Refused("the attempt %s was never finished: a crash or a signal ended the driver before its "
                           "final source comparison (after teardown) was written, so the source was never "
                           "compared for it after teardown, and what its setup started may still be running. "
-                          "Check the source yourself (its HEAD, refs, status and worktrees) and clean up, then "
+                          "Check the source yourself (its HEAD, refs, status and worktrees) and clean up%s, then "
                           "record it, and no run starts until you do: run-replay.sh rule %s --source-change owner "
-                          "--note <what you checked>" % (d, d))
+                          "--note <what you checked>"
+                          % (d, " (the staged teardown director%s left at %s, holding case files, %s removed at "
+                                "the next run start)" % ("y" if len(staged) == 1 else "ies", ", ".join(staged),
+                                                         "is" if len(staged) == 1 else "are")
+                             if staged else "", d))
         if replayscore.awaiting_ruling(metrics_of(d)):
             cur = cur or recorded_currency(results)
             if cur.superseded(d):
@@ -687,8 +767,9 @@ class Run:
                 wrapped = False
                 try:
                     if self.wrap:
-                        argv = replaysession.wrap_argv(argv, locations, keep=[copy] + list(keep),
-                                                       program=self.program, keep_docker=keep_docker)
+                        argv = replaysession.wrap_argv(argv, locations, program=self.program,
+                                                       keep_docker=keep_docker,
+                                                       **replaysession.mounts(copy, self.plugin_dir, extra=keep))
                         try:
                             replaysession.check_wrapper(argv[0], self.wrapper)
                         except replaysession.LaunchRefused:
@@ -958,14 +1039,17 @@ def judge_stop_text(d):
 def cmd_run(args):
     repo = os.path.abspath(args.repo)
     results = os.path.abspath(args.results).rstrip(os.sep) or os.sep
-    tools = replaycase.resolve_tools()  # first: every later git call of this process uses these
+    tools = resolve_programs(not args.no_wrap)  # first: every later call of this process uses these
     r = replaycase.roots()
     abdriver.check_outside_work_trees(results)
     abdriver.check_outside_work_trees(r.copies)
     check_under_private(results, r.private)
+    check_cases_under_private(args.cases, r.private)
     name = os.path.basename(results)
     plugin_dir = os.path.join(r.copies, name + "-plugin")
-    check_rulings(results)
+    check_rulings(results, os.path.join(r.copies, name))
+    if not args.dry_run:
+        remove_leftover_staged(os.path.join(r.copies, name))
     binary, version = claude_identity()
     exp_path = os.path.join(results, "experiment.json")
     resuming = os.path.exists(exp_path)
@@ -995,6 +1079,7 @@ def cmd_run(args):
 
     # The cases: admitted, recorded, dropped.
     cases = find_cases(args.cases, stage)
+    check_cases_under_private(args.cases, r.private, [c.dir for c in cases])
     by_id = {c.id: c for c in cases}
     recorded = exp["cases"]
     for cid in args.drop or []:
@@ -1221,14 +1306,16 @@ def cmd_probe(args):
     repo = os.path.abspath(args.repo)
     wrap = not args.no_wrap
     results = os.path.abspath(args.results).rstrip(os.sep) or os.sep
-    tools = replaycase.resolve_tools()  # first: every later git call of this process uses these
+    tools = resolve_programs(wrap, judge=False)  # first: every later call of this process uses these
     r = replaycase.roots()
     abdriver.check_outside_work_trees(results)
     abdriver.check_outside_work_trees(r.copies)
     check_under_private(results, r.private)
+    check_cases_under_private(args.cases, r.private)
     cases = find_cases(args.cases, None)
     if not cases:
         raise Refused("no case under %s" % args.cases)
+    check_cases_under_private(args.cases, r.private, [c.dir for c in cases])
     picks = probe_choice(cases)
     model = args.session_model or DEFAULT_MODEL
     name = os.path.basename(results)
@@ -1303,7 +1390,9 @@ def cmd_probe(args):
 # --- the other commands ------------------------------------------------------------------------------
 
 def cmd_admit(args):
-    replaycase.resolve_tools()  # first: every later git call of this process uses these
+    # first: every later call of this process uses these (the judge's program only when the judge may run)
+    resolve_programs(False, session=False, judge=not (args.skip_judge or args.held_out_only))
+    check_cases_under_private(None, replaycase.roots().private, [args.case_dir])
     rec = replayadmit.admit(args.case_dir, os.path.abspath(args.repo), skip_judge=args.skip_judge,
                             held_out_only=args.held_out_only, cap=args.cap)
     for ch in rec.get("checks", []):
@@ -1437,8 +1526,16 @@ COMMANDS = {"admit": cmd_admit, "run": cmd_run, "probe": cmd_probe, "score": cmd
             "report": cmd_report, "privacy-check": cmd_privacy}
 
 
+class Signalled(KeyboardInterrupt):
+    """SIGTERM or SIGHUP, turned into an interrupt (signals_interrupt); main ends with 128 + its number."""
+
+    def __init__(self, signum):
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+
 def _interrupted(signum, _frame):
-    raise KeyboardInterrupt(signal.Signals(signum).name)
+    raise Signalled(signum)
 
 
 @contextlib.contextmanager
@@ -1466,6 +1563,9 @@ def main(argv=None):
     try:
         with signals_interrupt():
             return COMMANDS[args.command](args)
+    except Signalled as e:  # what was underway is recorded: one line, and the signal's exit status
+        print("run-replay: ended by %s" % signal.Signals(e.signum).name, file=sys.stderr)
+        return 128 + e.signum
     except UsageError as e:
         ap.error(str(e))
     except (Refused, abdriver.Refused, replaycase.CaseError, replaysession.LaunchRefused, ValueError,

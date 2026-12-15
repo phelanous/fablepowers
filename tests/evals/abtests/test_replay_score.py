@@ -1138,6 +1138,33 @@ class Rulings(StubBase):
         self.assertFalse(os.path.exists(os.path.join(self.attempt, "source-check.json")))
         self.assertEqual(read_json(os.path.join(self.attempt, replayscore.INCOMPLETE_CHECK))["same"], True)
 
+    def unfinish(self, **over):
+        a = read_json(os.path.join(self.attempt, "attempt.json"))
+        a.update(finished=False, **over)
+        write(os.path.join(self.attempt, "attempt.json"), a)
+
+    def test_a_ruling_on_an_unfinished_attempt_records_its_teardown_as_failed(self):
+        # integration fix c2-3, B (re-review c2-2, low 1): it was never known to have finished
+        self.unfinish(teardown_failed=None)
+        m = replayscore.rule(self.attempt, "owner", "checked and cleaned up", tool_repo=self.tool)
+        self.assertIs(m["teardown_failed"], True)
+        self.assertEqual(read_json(os.path.join(self.attempt, "attempt.json"))["teardown_failed"],
+                         {"exit": None, "timed_out": False, "detail": "never finished"})
+        self.assertIs(replayscore.rescore(self.attempt, tool_repo=self.tool)["teardown_failed"], True)
+
+    def test_a_ruling_on_a_finished_attempt_leaves_its_teardown_record(self):
+        replayscore.rule(self.attempt, "owner", "mine", tool_repo=self.tool)
+        self.assertNotIsInstance(read_json(os.path.join(self.attempt, "attempt.json")).get("teardown_failed"), dict)
+
+    def test_the_fallback_metrics_of_an_unfinished_attempt_count_its_teardown_as_failed(self):
+        os.remove(os.path.join(self.attempt, "metrics.json"))
+        os.remove(os.path.join(self.attempt, "source-check.json"))
+        # the case does not load: the fallback
+        self.unfinish(case_dir=os.path.join(self.attempt, "no-such-case"))
+        m = replayscore.rule(self.attempt, "owner", "checked", tool_repo=self.tool)
+        self.assertIn("also failed", m["scoring_error"])
+        self.assertIs(m["teardown_failed"], True)
+
     def test_a_ruling_on_an_attempt_with_no_metrics_and_no_attempt_json_is_refused(self):
         os.remove(os.path.join(self.attempt, "metrics.json"))
         os.remove(os.path.join(self.attempt, "attempt.json"))

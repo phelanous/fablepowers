@@ -162,14 +162,15 @@ class Sample:
     def __init__(self, r):
         self.r = r
         self.dest = os.path.join(r.tmp, "sample")
-        p = subprocess.run([sys.executable, "-I", BUILD, self.dest], cwd="/", env=self.env(),
+        # the cases under the private root, as the driver requires and the README's walkthrough lays them out
+        self.cases = os.path.join(r.private, "cases")
+        p = subprocess.run([sys.executable, "-I", BUILD, self.dest, "--cases", self.cases], cwd="/", env=self.env(),
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            universal_newlines=True)
         if p.returncode != 0:
             raise AssertionError("build.py failed:\n" + p.stdout)
         self.printed = dict(line.split(": ", 1) for line in p.stdout.splitlines())
         self.source = os.path.join(self.dest, "source")
-        self.cases = os.path.join(self.dest, "cases")
         self.review = os.path.join(self.cases, "r-A1")
         self.fix = os.path.join(self.cases, "f-A1")
         self.stand_ins = os.path.join(self.dest, "stand-ins")
@@ -177,7 +178,9 @@ class Sample:
     def env(self):
         env = replay_util.git_env()
         env.update(REPLAY_CLAUDE=os.path.join(self.dest, "stand-ins", "claude"),
-                   AB_JUDGE=os.path.join(self.dest, "stand-ins", "judge"))
+                   AB_JUDGE=os.path.join(self.dest, "stand-ins", "judge"),
+                   # the stand-ins are not system-owned programs: exempt, as the README's walkthrough does
+                   REPLAY_EXEMPT_PROGRAMS=os.pathsep.join(self.r.exempt + [os.path.join(self.dest, "stand-ins")]))
         env.pop("CLAUDE_BIN", None)
         return env
 

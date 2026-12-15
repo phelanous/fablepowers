@@ -20,14 +20,12 @@ import errno
 import hashlib
 import json
 import os
-import pwd
 import re
 import shutil
 import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -107,64 +105,100 @@ def claude_dir_name(path):
 # --- the driver's own programs ---------------------------------------------------------------------
 
 TOOLS = ("git",)  # what the replay modules themselves run by name outside the wrapper (not a case's scripts)
-TOOLS_DIR_VAR = "REPLAY_TOOLS_DIR"  # for tests only: a directory whose programs stand in, unchecked
+# For tests only: os.pathsep-separated paths; a program whose path or real path is one of them, or lies under
+# one, is exempt from the ownership rule (system_program). Setting it gives up this hardening.
+EXEMPT_VAR = "REPLAY_EXEMPT_PROGRAMS"
+ROOT_UID = 0
+_stat = os.stat  # the ownership rule's view of a path (a seam: tests cannot make root-owned files)
 _TOOLS = {}
+_ASKED = {}  # {name: what was looked up}, for the programs resolved under a name of their own
 
 
 class ToolRefused(ValueError):
-    """A program the driver runs itself is missing, or lies where a session could have planted it."""
+    """A program the driver runs itself is missing, or is not a system-owned program."""
 
 
-def _planted_places():
-    """[(real path, what it is)]: the home directory and the temporary directories, where a session's writes
-    outlive it; a program the driver runs itself must not come from there."""
-    places = []
-    homes = [os.environ.get("HOME"), os.path.expanduser("~")]
-    try:
-        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
-    except KeyError:
-        pass
-    temps = [os.environ.get("TMPDIR"), tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm"]
-    for what, paths in (("the home directory", homes), ("a temporary directory", temps)):
-        for p in paths:
-            if p and os.path.isabs(p):
-                real = os.path.realpath(p)
-                if real != os.sep and (real, what) not in places:
-                    places.append((real, what))
-    return places
+ACCEPTED = ("a program whose real path, and every directory above it, is owned by root and not writable by "
+            "group or others")
+
+
+def _exempt(*paths):
+    for entry in (os.environ.get(EXEMPT_VAR) or "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        for root in {os.path.abspath(entry), os.path.realpath(entry)}:
+            for p in paths:
+                try:
+                    if os.path.commonpath([p, root]) == root:
+                        return True
+                except ValueError:
+                    pass
+    return False
+
+
+def not_system_owned(real):
+    """None when real (an absolute real path) and every directory above it are owned by root and not writable
+    by group or others; else the first that is not, and why, as one phrase."""
+    p = real
+    while True:
+        try:
+            st = _stat(p)
+        except OSError as e:
+            return "%s cannot be read (%s)" % (p, e.strerror or e)
+        if st.st_uid != ROOT_UID:
+            return "%s is owned by uid %d, not root" % (p, st.st_uid)
+        if st.st_mode & 0o022:
+            return "%s is writable by %s" % (p, "group and others" if st.st_mode & 0o022 == 0o022
+                                             else "group" if st.st_mode & 0o020 else "others")
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
+
+
+def system_program(prog, what):
+    """The absolute real path of prog (a name looked up on PATH, or a path), accepted only when it is a
+    system-owned program (not_system_owned), or exempt (EXEMPT_VAR, for tests). what names it in a refusal:
+    ToolRefused names the program, the path found and what would be accepted. Nothing is run."""
+    where = shutil.which(prog)
+    if where is None:
+        raise ToolRefused("%s %s is not found%s" % (what, prog, "" if os.sep in prog else " on PATH"))
+    where = os.path.abspath(where)
+    real = os.path.realpath(where)
+    if _exempt(where, real):
+        return real
+    why = not_system_owned(real)
+    if why:
+        raise ToolRefused("%s %s%s is not a system-owned program: %s. The driver runs it outside the wrapper, so "
+                          "it accepts only %s (a session can write anywhere else under the home directory); "
+                          "install one so, or put one first on PATH"
+                          % (what, where if where == prog else "%s, found at %s" % (prog, where),
+                             "" if real == where else " (really %s)" % real, why, ACCEPTED))
+    return real
 
 
 def resolve_tools(names=TOOLS):
     """Resolve each program the driver runs itself to its absolute real path, once, and keep it for every later
     call in this process (tool); returns {name: path}. `run`, `probe` and `admit` call it first, before anything
-    else runs. A program found on PATH whose path or real path lies under the home directory or a temporary
-    directory raises ToolRefused naming it: the driver's own tools must come from a system location, since a
-    session can write there and the driver runs them outside the wrapper. REPLAY_TOOLS_DIR (for tests only) names
-    a directory whose programs are taken first, without that check."""
-    override = os.environ.get(TOOLS_DIR_VAR)
-    places = _planted_places()
+    else runs. A program that is not system-owned raises ToolRefused naming it (system_program)."""
     found = {}
     for name in names:
-        if override:
-            cand = os.path.join(override, name)
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                found[name] = os.path.realpath(cand)
-                continue
-        where = shutil.which(name)
-        if where is None:
-            raise ToolRefused("the driver's own %s is not found on PATH" % name)
-        where = os.path.abspath(where)
-        real = os.path.realpath(where)
-        for p in (where, real):
-            for root, what in places:
-                if os.path.commonpath([p, root]) == root:
-                    raise ToolRefused(
-                        "%s on PATH is %s%s, under %s (%s): the driver's own tools must come from a system "
-                        "location, not one a session can write to; put the system's %s first on PATH"
-                        % (name, where, "" if real == where else " (really %s)" % real, what, root, name))
-        found[name] = real
+        found[name] = system_program(name, "the driver's own")
     _TOOLS.update(found)
     return dict(found)
+
+
+def resolve_program(key, prog, what):
+    """system_program(prog, what), kept under key for this process (resolved(key, prog) gives it back)."""
+    real = system_program(prog, what)
+    _TOOLS[key] = real
+    _ASKED[key] = prog
+    return real
+
+
+def resolved(key, prog):
+    """The path resolve_program kept under key, when it was resolved for this same prog; else None."""
+    return _TOOLS.get(key) if _ASKED.get(key) == prog else None
 
 
 def tool(name):
@@ -176,8 +210,9 @@ def tool(name):
 
 
 def resolved_tools():
-    """{name: path} of the programs resolved so far in this process (what attempt.json and the others record)."""
-    return dict(_TOOLS)
+    """{name: path} of the driver's own tools (TOOLS) resolved so far in this process (what attempt.json and the
+    others record)."""
+    return {k: v for k, v in _TOOLS.items() if k in TOOLS}
 
 
 # --- git -------------------------------------------------------------------------------------------
@@ -465,6 +500,13 @@ def workspace_key(case):
 CREDENTIALS = (".ssh", ".config/forgejo", ".config/gh", ".config/fj", ".netrc", ".docker", ".gnupg", ".Xauthority")
 
 
+def docker_config_location():
+    """~/.docker (Docker's per-user CLI plugins, contexts and registry logins): a credential location, left
+    reachable for teardown alone, where the Docker sockets are kept too."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return os.path.normpath(os.path.join(os.path.abspath(home), ".docker"))
+
+
 def credential_locations():
     """The credential locations (CREDENTIALS) that exist under the home directory now, sorted."""
     home = os.environ.get("HOME") or os.path.expanduser("~")
@@ -748,38 +790,37 @@ def _script(case, key, case_dir=None):
     return os.path.join(case_dir or case.dir, getattr(case, key))
 
 
-# What a staged teardown directory never holds: the files that describe the case's defects and its scoring
-# (and case.json, which names the source, the repair and the held-out tests), at the case directory's top.
+# What a staged teardown directory never holds, even when the script names it: the files that describe the
+# case's defects and its scoring (and case.json, which names the source, the repair and the held-out tests).
 TEARDOWN_HIDDEN = ("case.json", "items.json", "defect.md", "notes.md", "admission.json", "held-out-check.json")
-TEARDOWN_HIDDEN_DIRS = ("refs",)
 
 
 def stage_teardown(case, dest):
-    """Copy the case directory into dest (made here; it must not exist) for a teardown run where the case
-    directory is hidden, and return dest: every regular file and directory, modes kept, but TEARDOWN_HIDDEN,
-    the case's report and ledger files, and anything under TEARDOWN_HIDDEN_DIRS; symbolic links are left out.
-    A script that finds the files beside it from its own location finds them there."""
+    """Stage what a teardown run needs into dest (made here; it must not exist), for a teardown run where the
+    case directory is hidden, and return dest: the teardown script itself (at its own place under the case
+    directory) and each regular file at the top level of the case directory whose file name occurs in the
+    script's text; nothing else (no directory, no symbolic link, never TEARDOWN_HIDDEN or the case's report and
+    ledger files). Modes are kept. A script that finds the files it names beside it from its own location finds
+    them there."""
     hidden = set(TEARDOWN_HIDDEN)
     for key in ("report", "ledger"):
         rel = getattr(case, key, None)
         if isinstance(rel, str) and rel:
             hidden.add(os.path.normpath(rel).replace(os.sep, "/"))
+    script_rel = os.path.normpath(case.teardown)
+    script = os.path.join(case.dir, script_rel)
+    with open(script, "rb") as f:
+        text = f.read().decode("utf-8", "replace")
     os.mkdir(dest, 0o700)
-    for root, dirs, names in os.walk(case.dir):
-        rel_root = os.path.relpath(root, case.dir)
-        keep = []
-        for d in sorted(dirs):
-            if (rel_root == "." and d in TEARDOWN_HIDDEN_DIRS) or os.path.islink(os.path.join(root, d)):
-                continue
-            keep.append(d)
-            os.mkdir(os.path.join(dest, rel_root, d), 0o700)
-        dirs[:] = keep
-        for n in sorted(names):
-            src = os.path.join(root, n)
-            rel = os.path.normpath(os.path.join(rel_root, n)).replace(os.sep, "/")
-            if rel in hidden or os.path.islink(src) or not os.path.isfile(src):
-                continue
-            shutil.copy2(src, os.path.join(dest, rel), follow_symlinks=False)
+    target = os.path.join(dest, script_rel)
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    shutil.copy2(script, target, follow_symlinks=False)
+    for n in sorted(os.listdir(case.dir)):
+        src = os.path.join(case.dir, n)
+        if (n == script_rel or n in hidden or n not in text or os.path.islink(src)
+                or not os.path.isfile(src)):
+            continue
+        shutil.copy2(src, os.path.join(dest, n), follow_symlinks=False)
     return dest
 
 

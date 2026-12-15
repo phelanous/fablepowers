@@ -6,7 +6,9 @@ defaults would give under that HOME, so the copies root extends the private
 root as a string, as it does for real), and REPLAY_BWRAP at a stand-in wrapper
 (BWRAP_STANDIN: it appends its arguments as one JSON line to bwrap-calls.jsonl
 beside itself, then runs what follows `--`, so no test ever runs the real
-bwrap), and REPLAY_RUNTIME_DIR at a stand-in runtime directory (so no test
+bwrap; temp_roots(hiding=True) gives BWRAP_HIDING_STANDIN instead, which
+also refuses, exit 126, to run a program or script that lies under a `--tmpfs` path, as the real wrapper's
+hidden locations would not let it), and REPLAY_RUNTIME_DIR at a stand-in runtime directory (so no test
 depends on the machine's /run/user, which may hold entries of its PATH); it
 restores them and removes the directory on exit. tiny_source(dest):
 a small git repository (see its docstring). Every git call runs with the
@@ -30,6 +32,29 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bwrap-calls.
 rest = args[args.index("--") + 1:]
 os.execvp(rest[0], rest)  # as bwrap does: the command is looked up on PATH
 '''
+# The hiding stand-in: as BWRAP_STANDIN, but before running what follows `--` it refuses (exit 126, a message on
+# stderr) when that command's program, or its first argument that is not an option (a script it runs), lies
+# under a `--tmpfs` path it was given: inside the real wrapper such a path does not exist. Relative paths are
+# taken from the working directory, a bare program name from PATH. It hides nothing else.
+BWRAP_HIDING_STANDIN = r'''#!%(python)s
+import json, os, shutil, sys
+args = sys.argv[1:]
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bwrap-calls.jsonl"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+sep = args.index("--")
+hidden = [os.path.realpath(args[i + 1]) for i in range(sep - 1) if args[i] == "--tmpfs"]
+rest = args[sep + 1:]
+prog = rest[0] if "/" in rest[0] else (shutil.which(rest[0]) or rest[0])
+script = next((a for a in rest[1:] if not a.startswith("-")), None)
+for what in [prog] + ([script] if script else []):
+    real = os.path.realpath(os.path.abspath(what))
+    for h in hidden:
+        if os.path.commonpath([real, h]) == h:
+            sys.stderr.write("bwrap-hiding-stand-in: %%s lies under the hidden %%s: it does not exist inside the "
+                             "wrapper\n" %% (what, h))
+            sys.exit(126)
+os.execvp(rest[0], rest)
+'''
 IDENT = ["-c", "user.name=Replay Test", "-c", "user.email=replay-test@example.invalid",
          "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "init.defaultBranch=main"]
 
@@ -52,10 +77,11 @@ def git(cwd, *args):
 
 
 @contextlib.contextmanager
-def temp_roots():
+def temp_roots(hiding=False):
     """Yield a namespace: tmp, home, config, private, copies, audit, projects (all absolute, made), bwrap (the
     stand-in wrapper), bwrap_log (its calls, one JSON list of arguments per line, once it was run) and runtime
-    (the stand-in runtime directory, made)."""
+    (the stand-in runtime directory, made). hiding: the stand-in wrapper is BWRAP_HIDING_STANDIN, which refuses
+    to run a program or script under a location it was told to hide, else BWRAP_STANDIN."""
     saved = {k: os.environ.get(k) for k in ROOT_VARS}
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="replay-test-"))
     home = os.path.join(tmp, "home")
@@ -73,7 +99,7 @@ def temp_roots():
     r.bwrap_log = os.path.join(tmp, "wrapper", "bwrap-calls.jsonl")
     os.makedirs(os.path.dirname(r.bwrap))
     with open(r.bwrap, "w", encoding="utf-8") as f:
-        f.write(BWRAP_STANDIN % {"python": sys.executable})
+        f.write((BWRAP_HIDING_STANDIN if hiding else BWRAP_STANDIN) % {"python": sys.executable})
     os.chmod(r.bwrap, 0o755)
     os.environ.update(HOME=home, CLAUDE_CONFIG_DIR=r.config, REPLAY_PRIVATE_ROOT=r.private,
                       REPLAY_COPIES_ROOT=r.copies, REPLAY_AUDIT_NOTES=r.audit, REPLAY_BWRAP=r.bwrap,

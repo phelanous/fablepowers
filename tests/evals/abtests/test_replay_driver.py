@@ -10,8 +10,10 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import unittest
 from fractions import Fraction
 from unittest import mock
@@ -187,7 +189,9 @@ def bwrap_calls(roots):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        ctx = temp_roots()
+        # the cases are under the private root, as the README lays them out: the stand-in wrapper refuses to run
+        # a program or script under a location it hides, as the real one would not find it
+        ctx = temp_roots(hiding=True)
         self.r = ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
         self.src = tiny_source(os.path.join(self.r.tmp, "work", "proj"))
@@ -298,7 +302,7 @@ class Base(unittest.TestCase):
             "case_dir": os.path.join(self.cases, cid), "case_sha256": replaycase.case_digest(
                 os.path.join(self.cases, cid)), "plugin_sha256": exp["plugin_sha256"],
             "claude_version": VERSION, "started": None, "ended": None, "exit": 0, "timed_out": False,
-            "session_id": None, "rewrites": 0, "superseded": False}))
+            "session_id": None, "rewrites": 0, "superseded": False, "finished": metrics is not None}))
         if metrics is not None:
             write(os.path.join(d, "metrics.json"), json.dumps(metrics))
         return d
@@ -1183,8 +1187,9 @@ class WrappedSteps(Base):
         m = self.metrics("f-A1", "s1-a1", results)
         self.assertTrue(m["valid"], m)
         self.assertEqual((m["suite_pass"], m["held_out"]), (True, "pass"))
+        staged = os.path.join(self.r.copies, "2026-12-14-fix", "f-A1-s1-a1.teardown")
         suite, held, teardown = (self.calls_running(self.SUITE), self.calls_running(self.HELD_OUT),
-                                 self.calls_running([os.path.join(d, "teardown.sh")]))
+                                 self.calls_running([os.path.join(staged, "teardown.sh")]))
         self.assertEqual((len(suite), len(held), len(teardown)), (1, 1, 1))
         for call in (suite[0], held[0], teardown[0]):
             masks = self.masks(call)
@@ -1448,7 +1453,8 @@ class TeardownSpan(Base):
         real = replay.Run.teardown
 
         def masked(run, case, copy, env, step):
-            return real(run, case, copy, env, (lambda name, keep_docker=False: step(name)) if step else None)
+            return real(run, case, copy, env,
+                        (lambda name, keep_docker=False, keep=(): step(name, keep=keep)) if step else None)
         with mock.patch.object(replay.Run, "teardown", masked):
             out = self.assert_ok(self.run_cmd(runs="1"))
         self.assertNotIn("docker_kept", self.attempt_json("r-A1", "s1-a1"))
@@ -1492,9 +1498,9 @@ class TeardownSpan(Base):
         self.conf(queue=["commit-source"])
         real = replay.replaycase.run_teardown
 
-        def short(case, copy, env, wrap=None):
+        def short(case, copy, env, **kw):
             case.timeout_minutes = dict(case.timeout_minutes, setup=0.05)  # three seconds
-            return real(case, copy, env, wrap=wrap)
+            return real(case, copy, env, **kw)
         with mock.patch.object(replay.replaycase, "run_teardown", side_effect=short):
             rc, out = self.run_cmd(runs="1")
         self.assertEqual(rc, 1, out)
@@ -1562,10 +1568,10 @@ class WrapperRecheck(Base):
         self.conf(queue=["commit-source"])  # before teardown: attributed, were the wrapper unchanged
         real = replay.replaycase.run_teardown
 
-        def changed_first(case, copy, env, wrap=None):
+        def changed_first(case, copy, env, **kw):
             with open(self.r.bwrap, "a") as f:
                 f.write("# changed before teardown\n")
-            return real(case, copy, env, wrap=wrap)
+            return real(case, copy, env, **kw)
         with mock.patch.object(replay.replaycase, "run_teardown", side_effect=changed_first):
             rc, out = self.run_cmd(runs="1")
         self.assertEqual(rc, 1, out)
@@ -1669,6 +1675,227 @@ class CopyRemoval(Base):
         self.assertIn("teardown broke", m["scoring_error"])
         self.assertEqual(os.listdir(self.copies), [])
         self.assertIn("teardown could not complete", out)
+
+
+class StagedTeardown(Base):
+    """Integration re-review c2-1, must-fix 2: the cases live under the private root, which the wrapper hides, so
+    a wrapped teardown runs from a staged copy of the case directory, and a teardown that fails stops the
+    driver once the attempt is recorded."""
+
+    LISTING = "teardown-listing.txt"
+
+    def setUp(self):
+        super().setUp()
+        self.listing = os.path.join(self.r.tmp, self.LISTING)
+
+    def case_reading_beside(self, cid="r-A1", priority=1, status=0):
+        """A case whose teardown logs the file beside it (db-compose.yaml) to the markers file, lists the
+        directory it ran from, and exits status."""
+        d = self.case(cid, priority=priority, admit=False)
+        write(os.path.join(d, "db-compose.yaml"), "services: {db: {image: made-up}}  # beside teardown\n")
+        write(os.path.join(d, "teardown.sh"),
+              "#!/bin/sh\nhere=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+              "{ echo \"teardown from $here in $PWD\"; cat \"$here/db-compose.yaml\"; } >> '%s'\n"
+              "ls -A \"$here\" > '%s'\nexit %d\n" % (self.markers, self.listing, status), 0o755)
+        self.admit(d)
+        return d
+
+    def test_a_wrapped_teardown_of_a_case_under_the_private_root_runs_with_the_files_beside_it(self):
+        d = self.case_reading_beside()
+        self.assertTrue(d.startswith(self.r.private + os.sep))
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        with open(self.markers) as f:
+            log = f.read()
+        self.assertIn("# beside teardown", log)  # it read the file beside it
+        staged = os.path.join(self.r.copies, "2026-12-14-review", "r-A1-s1-a1.teardown")
+        self.assertIn("teardown from %s in %s" % (staged, staged[:-len(".teardown")]), log)
+        with open(self.listing) as f:
+            listed = set(f.read().split())
+        self.assertIn("db-compose.yaml", listed)
+        self.assertIn("teardown.sh", listed)
+        for name in ("items.json", "defect.md", "refs", "notes.md", "admission.json", "case.json"):
+            self.assertNotIn(name, listed)
+        # it ran in the wrapper, with the private root hidden, and from outside it
+        call = [c for c in bwrap_calls(self.r) if c[c.index("--") + 1:] == [os.path.join(staged, "teardown.sh")]]
+        self.assertEqual(len(call), 1)
+        self.assertIn(self.r.private, call[0][:call[0].index("--")])
+        self.assertFalse(os.path.lexists(staged))  # removed afterwards
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+        a = self.attempt_json("r-A1", "s1-a1")
+        self.assertIsNone(a["teardown_failed"])
+        self.assertIs(a["steps"]["teardown"], True)
+        self.assertIs(self.metrics("r-A1", "s1-a1")["teardown_failed"], False)
+        self.assertNotIn("teardown exited", out)
+
+    def test_a_teardown_that_fails_is_recorded_and_stops_the_driver_and_the_next_run_proceeds(self):
+        self.case_reading_beside(status=3)
+        self.case("r-A2", priority=2)
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        d = self.attempt("r-A1", "s1-a1")
+        self.assertIn("  teardown exited 3", out)
+        self.assertIn("stopped: teardown failed for r-A1 s1-a1 (exited 3", out)
+        self.assertIn("The attempt is recorded in %s" % d, out)
+        self.assertIn("a later run proceeds", out)
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1"])
+        failed = self.attempt_json("r-A1", "s1-a1")["teardown_failed"]
+        self.assertEqual((failed["exit"], failed["timed_out"]), (3, False))
+        self.assertIn("exited 3", failed["detail"])
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertIs(m["teardown_failed"], True)
+        self.assertIs(m["valid"], True)  # it gates nothing by itself
+        self.assertIs(replay.replayscore.rescore(d, tool_repo=self.tool)["teardown_failed"], True)
+        self.assertIs(self.attempt_json("r-A1", "s1-a1")["finished"], True)
+        # the next run proceeds (the operator has cleaned up)
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A2-s1-a1"])
+        rc, report = self.drive("report", self.results)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(OwnerActivity.footer(
+            self, report, "Attempts whose teardown failed (what setup started may have been left running)"), "1")
+
+    def test_a_teardown_that_cannot_be_staged_is_recorded_as_not_started_and_stops_the_driver(self):
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        with mock.patch.object(replay.replaycase, "stage_teardown", side_effect=OSError(28, "No space left")):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        failed = self.attempt_json("r-A1", "s1-a1")["teardown_failed"]
+        self.assertIsNone(failed["exit"])
+        self.assertIn("could not start", failed["detail"])
+        self.assertIn("stopped: teardown failed for r-A1 s1-a1 (could not start", out)
+        self.assertFalse(os.path.exists(self.markers))
+        self.assertEqual(len(self.sessions()), 1)
+
+    def test_the_staged_directory_holds_no_file_that_describes_the_defects(self):
+        d = self.case("f-A1", admit=False)
+        write(os.path.join(d, "demo", "run.sh"), "#!/bin/sh\n", 0o755)
+        write(os.path.join(d, "admission.json"), "{}")
+        write(os.path.join(d, "held-out-check.json"), "{}")
+        dest = os.path.join(self.r.tmp, "staged")
+        replaycase.stage_teardown(replaycase.load_case(d), dest)
+        got = sorted(os.path.relpath(os.path.join(root, n), dest)
+                     for root, dirs, names in os.walk(dest) for n in dirs + names)
+        self.assertEqual(got, ["demo", "demo/run.sh", "setup.sh", "teardown.sh"])
+        self.assertTrue(os.access(os.path.join(dest, "teardown.sh"), os.X_OK))
+
+
+class Unfinished(Base):
+    """Integration re-review c2-1, should-fix 1: an attempt is finished only once its final source comparison
+    is written; a crash or a signal after scoring leaves it unfinished, and run refuses until it is ruled on."""
+
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+
+    def test_an_attempt_scored_but_not_finished_refuses_run_until_it_is_ruled_on(self):
+        self.assert_ok(self.run_cmd("--max-runs", "0", runs="1"))
+        d = self.stub("r-A1", "s1-a1", {"valid": True, "invalid_reason": None, "judge_failed": False,
+                                        "cost_usd": 1.0})
+        a = read_json(os.path.join(d, "attempt.json"))
+        a["finished"] = False
+        write(os.path.join(d, "attempt.json"), json.dumps(a))
+        write(os.path.join(d, "source-check.json"), json.dumps({"before": {}, "after": {}, "same": True}))
+        for extra in ((), ("--dry-run",)):
+            rc, out = self.run_cmd(*extra, runs="1")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("the attempt %s was never finished" % d, out)
+            self.assertIn("run-replay.sh rule %s --source-change owner" % d, out)
+        self.assertEqual(self.sessions(), [])
+        rc, out = self.drive("rule", d, "--source-change", "owner", "--note", "checked: clean, cleaned up")
+        self.assertEqual(rc, 0, out)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual((m["valid"], m["invalid_reason"]), (False, "scoring-error"))
+        self.assertEqual(m["ruling"]["source_change"], "owner")
+        self.assertTrue(os.path.exists(os.path.join(d, "source-check-incomplete.json")))
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a2", "r-A2-s1-a1"])
+
+    def test_a_crash_after_scoring_and_before_the_final_comparison_leaves_the_attempt_unfinished(self):
+        with mock.patch.object(replay.replayscore, "source_check_spans", side_effect=RuntimeError("crashed")):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        d = self.attempt("r-A1", "s1-a1")
+        self.assertTrue(self.metrics("r-A1", "s1-a1")["valid"])  # scoring had written metrics.json
+        self.assertIs(self.attempt_json("r-A1", "s1-a1")["finished"], False)
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the attempt %s was never finished" % d, out)
+        self.assertEqual(len(self.sessions()), 1)
+
+    def test_sigterm_during_teardown_still_compares_the_source_and_records_it(self):
+        started = os.path.join(self.r.tmp, "teardown-started")
+        d = os.path.join(self.cases, "r-A1")
+        write(os.path.join(d, "teardown.sh"), "#!/bin/sh\necho $$ > '%s'\nexec sleep 60\n" % started, 0o755)
+        self.admit(d)
+        log = os.path.join(self.r.tmp, "driver.log")
+        argv = [sys.executable, os.path.join(EVALS, "lib", "replay.py"), "run", self.results, "--cases",
+                self.cases, "--stage", "review", "--runs", "1", "--cap", "200", "--repo", self.tool]
+        with open(log, "w") as f:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+        try:
+            for _ in range(600):
+                if os.path.exists(started) or p.poll() is not None:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(os.path.exists(started), "teardown never started")
+            p.send_signal(signal.SIGTERM)
+            rc = p.wait(timeout=20)  # well before the teardown's sleep would end
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        with open(log) as f:
+            out = f.read()
+        self.assertNotEqual(rc, 0, out)
+        with open(started) as f:
+            pid = int(f.read())
+        for _ in range(50):  # the teardown's process group went with the interrupt
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            self.fail("the teardown's process %d outlived the driver" % pid)
+        # the final comparison ran and was recorded, and then the attempt was marked finished
+        check = read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))
+        self.assertIn("spans", check, out)
+        self.assertIs(check["same"], True)
+        a = self.attempt_json("r-A1", "s1-a1")
+        self.assertIs(a.get("finished"), True, out)
+        self.assertIn("SIGTERM", a["teardown_failed"]["detail"])
+        self.assertIs(self.metrics("r-A1", "s1-a1")["teardown_failed"], True)
+        self.assertIn("teardown failed for r-A1 s1-a1", out)
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+        # recorded: a later run proceeds
+        write(os.path.join(d, "teardown.sh"), "#!/bin/sh\nexit 0\n", 0o755)
+        self.admit(d)
+        self.assert_ok(self.run_cmd(runs="1"))
+
+
+class ResultsUnderPrivate(Base):
+    """Integration re-review c2-1, low 2: a results directory outside the private root is refused."""
+
+    def test_run_and_probe_refuse_a_results_directory_outside_the_private_root(self):
+        self.case("r-A1")
+        for outside in (os.path.join(self.r.tmp, "elsewhere", "2026-12-14-review"), self.r.private):
+            for extra in ((), ("--dry-run",)):
+                rc, out = self.run_cmd(*extra, runs="1", results=outside)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("the results directory %s is not under the private root %s" % (outside, self.r.private),
+                              out)
+            rc, out = self.drive("probe", outside, "--cases", self.cases, "--cap", "10")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("is not under the private root %s" % self.r.private, out)
+        self.assertFalse(os.path.exists(os.path.join(self.r.tmp, "elsewhere")))
+        self.assertEqual(self.sessions(), [])
+        # inside it: accepted
+        self.assert_ok(self.run_cmd("--dry-run", runs="1"))
+        self.conf(default="probe-missing")
+        self.assert_ok(self.drive("probe", self.results, "--cases", self.cases, "--cap", "10"))
 
 
 class DryRun(Base):
@@ -1840,7 +2067,8 @@ class Probe(Base):
         self.conf(default="probe-none")
         rc, out = self.probe()
         self.assertEqual(rc, 1, out)
-        self.assertIn("no Read call names", out)
+        self.assertIn("no Read call reads exactly", out)
+        self.assertIn("(not attempted)", out)
 
     def test_the_ledger_gates_the_probe(self):
         write(os.path.join(self.r.private, "validation-ledger.json"),

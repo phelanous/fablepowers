@@ -87,6 +87,8 @@ SCORING_ERROR = "scoring-error"
 INCOMPLETE_CHECK = "source-check-incomplete.json"
 NO_METRICS = ("the attempt ended with no metrics.json (a crash or an interrupt ended it before it was scored); "
               "the source was never compared for it")
+NOT_FINISHED = ("the attempt was never finished (a crash or a signal ended the driver before its final source "
+                "comparison, after teardown, was written); the source was never compared for it after teardown")
 REASONS = {"review": REASONS_COMMON + ("refs-or-tracked-changed", "no-report"),
            "fix": REASONS_COMMON + ("no-commit", "other-ref-moved", "no-fix-line", "status-changed")}
 
@@ -667,6 +669,9 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
         m["suite_pass"] = kept.get("suite_pass")
         m["held_out"] = kept.get("held_out")
         m["self_fix"] = self_fix
+    # whether the attempt's teardown failed (attempt.json's teardown_failed, which the driver writes after
+    # teardown, and into metrics.json then): recorded, it gates nothing
+    m["teardown_failed"] = isinstance(attempt.get("teardown_failed"), dict)
     if error is not None:
         m["scoring_error"] = error
     if held is not None:
@@ -893,22 +898,30 @@ def rule(attempt_dir, source_change, note, at=None, tool_repo=None):
     one by unscored() (scoring-error, and held: a source-check.json that scoring wrote before teardown is
     renamed INCOMPLETE_CHECK, so no comparison stands for the attempt), so "owner" (I have checked the source
     myself and it is as it should be) leaves it invalid with scoring-error. Refused for an
-    attempt that is not held, one already ruled on, a directory with no attempt.json, or an empty note. Writes
-    metrics.json and returns it."""
+    attempt that is not held, one already ruled on, a directory with no attempt.json, or an empty note. An attempt
+    whose attempt.json is not `finished` (the driver ended after scoring and before its final source comparison)
+    is treated as one with no metrics.json: unscored() again from its files (its stored metrics kept as what was
+    stored), source-check.json renamed INCOMPLETE_CHECK. Writes metrics.json and returns it."""
     if source_change not in (RULING_OWNER, RULING_SESSION):
         raise RulingRefused("--source-change is owner or session, not %r" % (source_change,))
     if not isinstance(note, str) or not note.strip():
         raise RulingRefused("a ruling needs a --note saying what the change was")
     path = os.path.join(attempt_dir, "metrics.json")
     m = _read_json(path)
+    attempt = _read_json(os.path.join(attempt_dir, "attempt.json"))
+    check = os.path.join(attempt_dir, "source-check.json")
     if not isinstance(m, dict):
-        if not os.path.isfile(path) and isinstance(_read_json(os.path.join(attempt_dir, "attempt.json")), dict):
-            check = os.path.join(attempt_dir, "source-check.json")
+        if not os.path.isfile(path) and isinstance(attempt, dict):
             if os.path.lexists(check):  # scoring's comparison, before teardown: not the last word on the source
                 os.replace(check, os.path.join(attempt_dir, INCOMPLETE_CHECK))
             m = unscored(attempt_dir, NO_METRICS, tool_repo=tool_repo, stored={})
         else:
             raise RulingRefused("%s has no metrics.json" % attempt_dir)
+    elif isinstance(attempt, dict) and attempt.get("finished") is not True and "ruling" not in m:
+        # scored, but the driver ended before the final comparison: what source-check.json holds is not it
+        if os.path.lexists(check):
+            os.replace(check, os.path.join(attempt_dir, INCOMPLETE_CHECK))
+        m = unscored(attempt_dir, NOT_FINISHED, tool_repo=tool_repo, stored=m)
     if "ruling" in m:
         r = m["ruling"] if isinstance(m["ruling"], dict) else {}
         raise RulingRefused("%s was already ruled on (%s, at %s); a ruling is not given twice"

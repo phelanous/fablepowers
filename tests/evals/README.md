@@ -883,7 +883,10 @@ each call:
 
 The private root holds the cases' notes on the defects, so it is denied to
 every session (below); the copies root is not, since a session works inside
-it. A results directory or a copies root inside a git work tree is refused.
+it. A results directory or a copies root inside a git work tree is refused,
+and so is a results directory that is not under the private root (`run` and
+`probe` refuse it, naming the private root): the wrapper hides the private
+root, so no session can reach an experiment's records there.
 Case ids, result paths and tables carry only a label, `A` to `D`, for each
 project: `labels.json` says which is which and stays in the private root.
 
@@ -1068,7 +1071,15 @@ first:
    the copy (the copy's own config, which the session could change, can name
    programs git runs), a fix's `suite` and held-out command, and `teardown`,
    which alone keeps the Docker sockets usable, since it has to stop what
-   `setup` started. The wrapper program is identified once, when `run`
+   `setup` started. The case directory lies under the private root, which the
+   wrapper hides, so before a wrapped `teardown` the driver stages the case
+   directory's files in `<copy>.teardown/`, beside the copy (made after the
+   session has exited, kept reachable inside the wrapper, removed
+   afterwards): every file and directory but `case.json`, `items.json`,
+   `defect.md`, `notes.md`, `admission.json`, `held-out-check.json`, the
+   `report` and `ledger` files and `refs/`, which describe the defects. The
+   script runs from there, still in the copy, so one that finds a file beside
+   it (a Compose file, say) finds it. The wrapper program is identified once, when `run`
    starts, and again immediately before the session and before each of those
    commands: its real path and the sha256 of its bytes. When they differ
    from the start's, the launch is refused; for a later step, the step is
@@ -1109,8 +1120,12 @@ first:
    or untracked is seen. Once a session was launched the comparison happens
    whatever comes between: when the launch, the scoring, `teardown` or the
    copy's removal raises (a session that left its copy unusable, an error, an
+   interrupt, or a SIGTERM or SIGHUP, which the driver turns into an
    interrupt), the attempt still gets the comparison and a `metrics.json`
-   (see "Validity", `scoring-error`), and an interrupt then ends the driver. The owner keeps
+   (see "Validity", `scoring-error`), and an interrupt then ends the driver.
+   An attempt is finished only once that last comparison is written:
+   `attempt.json`'s `finished` is set true last, after it (see "Rulings" for
+   one that is not). The owner keeps
    working in these repositories during a run, so
    the comparison (`replaycase.source_diff`) sets apart the refs under
    `refs/remotes/` that were added, removed or moved: an editor's background
@@ -1204,7 +1219,7 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   `experiment.json` (`stage`, `runs`, `cap_usd`, `run_cap_usd`, `base_sha`,
   `plugin_sha256`, `claude_version`, `claude_bin`, `session_model`,
   `auto_allow_bash_if_sandboxed` (false), `wrap` (false with `--no-wrap`),
-  `isolation_proved`, `sizing`, `cases`) and needs
+  `wrapper`, `isolation_proved`, `probe_wrappers`, `sizing`, `cases`) and needs
   `--stage`, `--runs` and `--cap`. The same command resumes, and may leave
   those three out: a stage, cap, run cap, base, session model or `--no-wrap`
   other than the recorded one is refused naming the flag, and so is a
@@ -1239,7 +1254,9 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   other denied locations, credentials among them, keep theirs), so both
   reads are executed and the only thing between them and the files is the
   wrapper: the files do not exist inside it. It passes only when, for every
-  named file, at least one `Read` and at least one shell read were executed
+  named file, at least one `Read` and at least one shell read of exactly that
+  file (a `Read` whose path is the file's, a shell command that is `cat`
+  followed by that path, quoted or not, and nothing else) were executed
   (a read the permission layer refused, listed in the result's
   `permission_denials`, was never executed and counts as not attempted) and
   each ended in an error, the shell one with the "No such file" wording, and
@@ -1280,8 +1297,12 @@ launch; null unwrapped), `steps` (`{step: ran wrapped}` for `session` and
 each later step that ran: `git`, `suite`, `held_out`, `teardown`),
 `docker_kept` (`{step: true}` for a step run with the Docker sockets usable:
 `teardown`), `wrapper_changed` when the wrapper's identity differed before a
-later step (`step`, `expected`, `found`), and `copy_left` when the copy could
-not be removed), `transcript.jsonl` (the
+later step (`step`, `expected`, `found`), `copy_left` when the copy could
+not be removed, `teardown_failed` (null, or `{"exit", "timed_out",
+"detail"}` when `teardown` could not start, exited non-zero, timed out or
+was interrupted; `exit` is null when it has none) and `finished` (false
+until the attempt's last source comparison and `metrics.json` are written,
+then true)), `transcript.jsonl` (the
 session's stream-json output),
 `stderr.txt`, `settings.json` (what was passed as `--settings`),
 `session.jsonl` and `session/subagents/` (the session's own transcripts,
@@ -1309,7 +1330,8 @@ copy), `session_cost_usd`,
 `judge_cost_usd`, `cost_usd`, `judge_calls`, `judge_pins`, `document_sha256`,
 `turns`, `output_tokens`, `seconds`, `session_models`, `seat_models`, and for
 a fix run `suite_pass`, `held_out` (`pass`, `fail` or `unscoreable`) and
-`self_fix`; a run whose scoring could not complete also has
+`self_fix`, and `teardown_failed` (true when `attempt.json`'s is set; it
+gates nothing by itself); a run whose scoring could not complete also has
 `scoring_error` (the error, one line), a held run `held`, and a ruled one
 `ruling` (see "Rulings"). Scoring runs after the session, before `teardown`:
 for a fix run it runs `suite`, then writes `held_out.files` in and runs
@@ -1321,6 +1343,15 @@ opens each directory without following a link, so a link swapped in after
 the look is refused too, and the file is written under a new name and
 renamed over the entry, so a hard link there is replaced, never written
 through.
+
+**A teardown that fails** (it cannot start, exits non-zero, times out or is
+interrupted) is said in the run's output and recorded (`teardown_failed` in
+`attempt.json` and `metrics.json`); the run's validity does not change for
+it. Something `setup` started (a database container, say) may still be
+running, so the driver stops once that attempt is recorded, exits non-zero,
+and names the attempt and its Compose project. Clean up, then run again: a
+later `run` proceeds, taking it that you have. The report counts such
+attempts.
 
 **Validity.** `invalid_reason` is the first of these that applies:
 `source-changed`; `scoring-error` (the launch, the scoring or `teardown`
@@ -1391,14 +1422,18 @@ attempt ruled `session` counts as any invalid attempt, and its slot gets its
 second attempt.
 
 An attempt directory holding `attempt.json` and no `metrics.json` was ended by
-a crash before it was scored, so its source was never compared. `run` and
-`run --dry-run` refuse to start while there is one, superseded or not, naming
-it and saying so. Check the source yourself (its `HEAD`, refs, status and
+a crash before it was scored, so its source was never compared; one whose
+`attempt.json` is not `finished` was ended by a crash or a signal (a `kill
+-9`, say) before its last source comparison, after `teardown`, was written,
+whether or not scoring had written its `metrics.json`. `run` and `run
+--dry-run` refuse to start while there is either, superseded or not, naming
+it and saying so, until it is ruled on. Check the source yourself (its `HEAD`, refs, status and
 worktrees), then record it with `rule <attempt-dir> --source-change owner
 --note <what you checked>`: `owner` here means "I have checked the source
 myself and it is as it should be". The attempt then gets a `metrics.json`
 from its saved files, invalid with `scoring-error` and held, with the
-ruling; a `source-check.json` that scoring wrote before the crash is kept as
+ruling (an unfinished attempt's `metrics.json` is made again so, from its
+saved files); a `source-check.json` written before the crash is kept as
 `source-check-incomplete.json`, since it was not the comparison after
 `teardown`. Its cost counts as recorded, or at the worst case.
 
@@ -1451,7 +1486,8 @@ attempts awaiting a ruling and the attempts restored by an `owner` ruling
 crash left, is not counted; superseded ones included in these two; a
 ruling's note is not printed), and
 the runs whose source difference was attributed to the owner (wrapped, the
-label's isolation proved). It prints no path, no
+label's isolation proved), and the attempts whose `teardown` failed. It prints
+no path, no
 judge quote and nothing from a report: ids, labels, counts, digests and costs
 only. Superseded attempts are left out of every count but spend.
 

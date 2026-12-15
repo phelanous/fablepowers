@@ -25,7 +25,8 @@ again; superseded ones included in both); a restored attempt is otherwise
 counted as any valid run.
 It counts too the attempts whose source-check.json attributes a source
 difference to the owner (a wrapped run of a label whose isolation was proved:
-such a run stands), and the settings line shows `wrap` (on, off, or `-` when
+such a run stands), and the attempts whose metrics.json says teardown_failed
+(superseded ones included), and the settings line shows `wrap` (on, off, or `-` when
 experiment.json predates the wrapper).
 
 privacy_check(denylist, base, also, repo, out) matches every term of the
@@ -159,7 +160,7 @@ def report(results_dir, out):
 
     out.write(_settings_line(exp))
     superseded = 0
-    awaiting = restored = attributed = 0
+    awaiting = restored = attributed = torn = 0
     invalid = {}
     judge_failed = 0
     unscored = 0
@@ -175,6 +176,8 @@ def report(results_dir, out):
         for _slot, _att_no, att, met, chk in _attempts(results_dir, cid):
             if chk.get("attributed") == "owner":
                 attributed += 1
+            if met and met.get("teardown_failed") is True:
+                torn += 1
             cost = met.get("cost_usd") if met else None
             spend += cost if isinstance(cost, (int, float)) else worst
             if met and isinstance(met.get("held"), dict):
@@ -268,6 +271,7 @@ def report(results_dir, out):
     out.write("Attempts restored by an owner ruling: %d\n" % restored)
     out.write("Runs with a source difference attributed to the owner (wrapped, isolation proved): %d\n"
               % attributed)
+    out.write("Attempts whose teardown failed (what setup started may have been left running): %d\n" % torn)
     out.write("Dropped cases: %d%s\n" % (len(dropped), (" (%s)" % ", ".join(dropped)) if dropped else ""))
     return 0
 

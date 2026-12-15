@@ -57,11 +57,17 @@ attempt: the driver stops with the reason. Once the session was launched the
 source is compared after teardown and the removal whatever happened in
 between, whatever any step raised: when the launch, the scoring, teardown or
 the removal raised (a copy left
-unusable, an error, a KeyboardInterrupt), source-check.json is written from
+unusable, an error, a KeyboardInterrupt, or SIGTERM or SIGHUP, which main
+turns into one), source-check.json is written from
 that comparison and metrics.json by replayscore.unscored (invalid,
 scoring-error, with the error's one line in scoring_error); a scoring error
 with the source unchanged is an invalid attempt like any other, and an
-interrupt is recorded and then ends the driver. A source that changed
+interrupt is recorded and then ends the driver. attempt.json's `finished` is
+set true last, once that comparison and metrics.json are written. A teardown
+that cannot start, exits non-zero, times out or is interrupted is recorded
+(teardown_failed in attempt.json and metrics.json, gating nothing) and stops
+the driver once the attempt is recorded (something setup started may still
+run; a later run proceeds). A source that changed
 (replaycase.source_diff's `other`: HEAD, the checked-out branch, the status,
 the config, any ref outside refs/remotes/, any other worktree of the source)
 stops the driver (the run is marked source-changed and held, see replayscore),
@@ -102,13 +108,21 @@ difference keeps the rule above (held, the driver stops), even in an attempt
 whose session was wrapped. With --no-wrap nothing is wrapped and nothing is
 attributed.
 
+With wrap on, teardown runs from <copy>.teardown/, the case directory's files
+staged there after the session (replaycase.stage_teardown, the defect's files
+left out), since the case directory is under the private root, which the
+wrapper hides; it is removed afterwards. `run` and `probe` refuse a results
+directory that is not under the private root.
+
 `rule` records the operator's ruling on a held attempt (replayscore.rule):
 `owner` (the change was the owner's own activity) restores the validity the run
 would have had, `session` leaves it invalid; each with its note, once. While any
 attempt in the results directory is held with no ruling and not superseded,
 `run` refuses to start, naming it. So it does, superseded or not, while an
 attempt directory holds attempt.json and no metrics.json (an earlier crash
-ended it, and its source was never compared): `rule ... --source-change owner`
+ended it, and its source was never compared), or attempt.json not `finished`
+and no ruling (a crash or a signal ended it after scoring and before its last
+comparison): `rule ... --source-change owner`
 then records that the operator checked the source, and the attempt gets a
 metrics.json, invalid with scoring-error.
 
@@ -140,6 +154,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -168,6 +183,7 @@ JUDGING_WORST = abjudge.REPLAY_CAP_USD * abjudge.MAX_CALLS  # three judge calls 
 PROBE_CAP = Fraction(1)
 SIZING_MARGIN = Fraction("1.15")
 ATTEMPT_RE = re.compile(r"^s([0-9]+)-a([0-9]+)$")
+TEARDOWN_SUFFIX = ".teardown"  # <copy>.teardown: the staged case files a wrapped teardown runs from
 FLAGS = {"stage": "--stage", "cap_usd": "--cap", "run_cap_usd": "--run-cap", "base_sha": "--base",
          "session_model": "--session-model"}
 
@@ -565,21 +581,42 @@ def recorded_currency(results):
 
 def check_rulings(results):
     """Refuse, naming the first, while any attempt of the results directory has attempt.json and no
-    metrics.json (an earlier crash or interrupt ended it: its source was never compared), or is held with
-    no ruling and not superseded (a superseded attempt no longer counts, so it needs no ruling)."""
+    metrics.json (an earlier crash or interrupt ended it: its source was never compared), or has attempt.json
+    without `finished` true and no ruling (a crash or a signal ended the driver before the attempt's final
+    source comparison was written, whether or not scoring had written metrics.json), or is held with no ruling
+    and not superseded (a superseded attempt no longer counts, so it needs no ruling)."""
     cur = None
     for _cid, _s, _a, d in all_attempts(results):
-        if os.path.isfile(os.path.join(d, "attempt.json")) and not os.path.lexists(os.path.join(d, "metrics.json")):
+        if not os.path.isfile(os.path.join(d, "attempt.json")):
+            continue
+        if not os.path.lexists(os.path.join(d, "metrics.json")):
             raise Refused("the attempt %s has no metrics.json: a crash or an interrupt ended it before it was "
                           "scored, and the source was never compared for it. Check the source yourself (its "
                           "HEAD, refs, status and worktrees), then record it, and no run starts until you do: "
                           "run-replay.sh rule %s --source-change owner --note <what you checked>" % (d, d))
+        a = read_json(os.path.join(d, "attempt.json")) or {}
+        if a.get("finished") is not True and "ruling" not in metrics_of(d):
+            raise Refused("the attempt %s was never finished: a crash or a signal ended the driver before its "
+                          "final source comparison (after teardown) was written, so the source was never "
+                          "compared for it after teardown, and what its setup started may still be running. "
+                          "Check the source yourself (its HEAD, refs, status and worktrees) and clean up, then "
+                          "record it, and no run starts until you do: run-replay.sh rule %s --source-change owner "
+                          "--note <what you checked>" % (d, d))
         if replayscore.awaiting_ruling(metrics_of(d)):
             cur = cur or recorded_currency(results)
             if cur.superseded(d):
                 continue
             raise Refused("the attempt %s is held (its source changed during the run) and awaits a ruling; no "
                           "run starts until it is given: %s" % (d, rule_text(d)))
+
+
+def check_under_private(results, private):
+    """Refuse a results directory that is not under the private root (which every wrapped step hides): anywhere
+    else a session, or a step it influenced, could rewrite the experiment's records."""
+    if not under(results, private) or os.path.realpath(results) == os.path.realpath(private):
+        raise Refused("the results directory %s is not under the private root %s (REPLAY_PRIVATE_ROOT), which the "
+                      "wrapper hides: anywhere else a session could reach the experiment's records. Give a "
+                      "directory under it" % (results, private))
 
 
 def run_name(results, case_id, slot, attempt):
@@ -629,23 +666,24 @@ class Run:
         self.copies = os.path.join(replaycase.roots().copies, os.path.basename(results))
 
     def stepper(self, d, attempt, case, copy):
-        """A function of a step's name (and keep_docker) giving that step's argv function: with wrap on it puts
-        the step inside the wrapper, with the session's hidden locations (the Docker sockets usable only for
-        keep_docker), and it records in attempt.json's steps whether the step ran wrapped (a step run more
-        than once counts as wrapped only when every run was) and in docker_kept the steps that ran with the
+        """A function of a step's name (and keep_docker, keep) giving that step's argv function: with wrap on it
+        puts the step inside the wrapper, with the session's hidden locations (the Docker sockets usable only for
+        keep_docker; keep: paths besides the copy that must stay reachable inside), and it records in
+        attempt.json's steps whether the step ran wrapped (a step run more than once counts as wrapped only when
+        every run was) and in docker_kept the steps that ran with the
         Docker sockets usable. Immediately before, the wrapper program's identity is taken again
         (replaysession.check_wrapper) and compared with the one this run started with. A wrapper that refuses,
         or one whose identity differs (recorded in attempt.json's wrapper_changed: step, expected, found), records
         the step as not wrapped and raises replaysession.LaunchRefused: the step is not run under it."""
         locations = replaycase.denied_locations(case, self.repo)
 
-        def for_step(name, keep_docker=False):
+        def for_step(name, keep_docker=False, keep=()):
             def argv_of(argv):
                 wrapped = False
                 try:
                     if self.wrap:
-                        argv = replaysession.wrap_argv(argv, locations, keep=[copy], program=self.program,
-                                                       keep_docker=keep_docker)
+                        argv = replaysession.wrap_argv(argv, locations, keep=[copy] + list(keep),
+                                                       program=self.program, keep_docker=keep_docker)
                         try:
                             replaysession.check_wrapper(argv[0], self.wrapper)
                         except replaysession.LaunchRefused:
@@ -665,17 +703,44 @@ class Run:
         return for_step
 
     def teardown(self, case, copy, env, step):
-        """Run teardown: after a session (step given) inside the wrapper with the Docker sockets usable (recorded in
+        """Run teardown; returns None when it ran and exited 0, else its failure {"exit" (None when it timed out or
+        never started), "timed_out", "detail"} (said in one line).
+
+        After a session (step given) it runs inside the wrapper with the Docker sockets usable (recorded in
         attempt.json's docker_kept, so a source change during it is held); when the wrapper refuses, or its
-        identity changed, outside it, recorded so (the attempt's isolation is then not proved)."""
+        identity changed, outside it, recorded so (the attempt's isolation is then not proved). With wrap on the
+        case directory lies under the private root, which the wrapper hides, so its files are first staged
+        (replaycase.stage_teardown, the defect's files left out) in <copy>.teardown beside the copy, made now,
+        after the session has exited, kept reachable inside the wrapper and removed afterwards; teardown runs
+        from there."""
+        staged = None
+        rc, out = None, ""
         try:
-            rc, _out = replaycase.run_teardown(case, copy, env,
-                                               wrap=step("teardown", keep_docker=True) if step else None)
-        except replaysession.LaunchRefused as e:
-            print("  teardown ran outside the wrapper: %s" % e, flush=True)
-            rc, _out = replaycase.run_teardown(case, copy, env)
-        if rc != 0:
-            print("  teardown %s" % ("did not finish in time" if rc is None else "exited %d" % rc), flush=True)
+            if step is not None and self.wrap:
+                staged = copy + TEARDOWN_SUFFIX
+                try:
+                    if os.path.lexists(staged):
+                        remove_tree(staged)
+                    replaycase.stage_teardown(case, staged)
+                except (OSError, replaycase.CaseError) as e:
+                    return teardown_failure(None, False, "could not start: its files could not be staged at %s: %s"
+                                            % (staged, replayscore.one_line(e)))
+            try:
+                wrap = step("teardown", keep_docker=True, keep=[staged] if staged else ()) if step else None
+                rc, out = replaycase.run_teardown(case, copy, env, wrap=wrap, case_dir=staged)
+            except replaysession.LaunchRefused as e:
+                print("  teardown ran outside the wrapper: %s" % e, flush=True)
+                rc, out = replaycase.run_teardown(case, copy, env, case_dir=staged)
+        finally:
+            if staged is not None:
+                left = remove_copy(staged)
+                if left:
+                    print("  the staged teardown directory is left at %s: %s" % (staged, left), flush=True)
+        if rc == 0:
+            return None
+        last = ([ln.strip() for ln in (out or "").splitlines() if ln.strip()] or [""])[-1][:200]
+        what = "did not finish in time" if rc is None else "exited %d" % rc
+        return teardown_failure(rc, rc is None, what + ("; its last line: %s" % last if last else ""))
 
     def attempt(self, case, digest, slot, n):
         """Run one attempt; returns its metrics. Raises Refused before the attempt exists, Stopped after (the
@@ -697,6 +762,7 @@ class Run:
         launched = False  # a session may have run: the source is compared whatever happens next
         failure = None  # what ended the launch or the scoring early, when something did
         cleanup = None  # what teardown or the copy's removal raised, when something did
+        torn = None  # teardown's failure, when it failed (Run.teardown)
         attempt, step = None, None
         metrics = None
         run_cap = float(as_money(self.exp["run_cap_usd"]))
@@ -715,7 +781,7 @@ class Run:
                        "claude_version": self.exp["claude_version"], "started": now(), "ended": None,
                        "exit": None, "timed_out": None, "session_id": None, "rewrites": rewrites,
                        "superseded": False, "wrapped": self.wrap, "wrapper": self.wrapper,
-                       "steps": {"session": self.wrap}}
+                       "steps": {"session": self.wrap}, "teardown_failed": None, "finished": False}
             write_json(os.path.join(d, "attempt.json"), attempt)
             write_json(os.path.join(d, "snapshot.json"), {"post_setup": post})
             launched = True
@@ -757,10 +823,18 @@ class Run:
                           flush=True)
             try:
                 if set_up:
-                    self.teardown(case, copy, env, step)
+                    torn = self.teardown(case, copy, env, step)
             except BaseException as e:  # noqa: BLE001
                 cleanup = e
                 print("  teardown could not complete: %s" % replayscore.one_line(e), flush=True)
+                torn = {"exit": None, "timed_out": False,
+                        "detail": "could not complete: %s" % replayscore.one_line(e)}
+            if attempt is not None and launched:
+                attempt["teardown_failed"] = torn
+                try:
+                    write_json(os.path.join(d, "attempt.json"), attempt)
+                except BaseException as e:  # noqa: BLE001
+                    cleanup = cleanup or e
             if not self.keep:
                 try:
                     left = remove_copy(copy)
@@ -800,7 +874,15 @@ class Run:
                                            model=self.exp["session_model"])
         elif replayscore.source_unchanged(check) != replayscore.source_unchanged(scored):
             metrics = replayscore.rescore(d, tool_repo=self.repo)
+        metrics["teardown_failed"] = torn is not None
+        write_json(os.path.join(d, "metrics.json"), metrics)
+        # Set last: the attempt is finished only once its final comparison and metrics are written (check_rulings).
+        attempt["finished"] = True
+        write_json(os.path.join(d, "attempt.json"), attempt)
+        torn_text = teardown_stop_text(tag, d, torn, env.get("COMPOSE_PROJECT_NAME")) if torn else ""
         if interrupt is not None and not diff:
+            if torn_text:
+                print("  %s" % torn_text, flush=True)
             raise interrupt  # an interrupt: recorded, the source unchanged; it still ends the driver
         if check.get("attributed") == replayscore.ATTRIBUTED_OWNER:
             owner = [x for sp in check["spans"].values() for x in sp["other"] if sp.get("attributed")]
@@ -829,18 +911,35 @@ class Run:
             if interrupt is not None:
                 print("stopped: the source of %s changed during %s (%s); the run is held. Rule on it before the "
                       "next run: %s" % (case.id, tag, ", ".join(diff), rule_text(d)), flush=True)
+                if torn_text:
+                    print("  %s" % torn_text, flush=True)
                 raise interrupt
+            also = "".join(". Also: " + t for t in (wrapper_text, torn_text) if t)
             raise Stopped("the source of %s changed during %s (%s): the run is invalid (source-changed) and "
                           "nothing further starts. It is held: with the source check left out it would be %s. "
                           "Rule on it before the next run: %s%s"
                           % (case.id, tag, ", ".join(diff) or "see source-check.json",
                              "valid" if held.get("valid") else "invalid (%s)" % held.get("invalid_reason"),
-                             rule_text(d), ". Also: " + wrapper_text if wrapper_text else ""))
+                             rule_text(d), also))
         if interrupt is not None:
+            if torn_text:
+                print("  %s" % torn_text, flush=True)
             raise interrupt
-        if wrapper_text:
-            raise Stopped(wrapper_text)
+        if wrapper_text or torn_text:
+            raise Stopped(". Also: ".join(t for t in (wrapper_text, torn_text) if t))
         return metrics  # a failed judging leaves the slot awaiting: the run loop stops on it
+
+
+def teardown_failure(rc, timed_out, detail):
+    """attempt.json's teardown_failed for a teardown that failed (said in one line)."""
+    print("  teardown %s" % detail, flush=True)
+    return {"exit": rc, "timed_out": bool(timed_out), "detail": detail}
+
+
+def teardown_stop_text(tag, d, failed, project):
+    return ("teardown failed for %s (%s): something its setup started may still be running (its Compose project "
+            "is %s). The attempt is recorded in %s; nothing further starts now. Clean up what setup started, then "
+            "run again: a later run proceeds, taking it that you have" % (tag, failed.get("detail"), project, d))
 
 
 def judge_stop_text(d):
@@ -856,6 +955,7 @@ def cmd_run(args):
     r = replaycase.roots()
     abdriver.check_outside_work_trees(results)
     abdriver.check_outside_work_trees(r.copies)
+    check_under_private(results, r.private)
     name = os.path.basename(results)
     plugin_dir = os.path.join(r.copies, name + "-plugin")
     check_rulings(results)
@@ -1116,6 +1216,7 @@ def cmd_probe(args):
     r = replaycase.roots()
     abdriver.check_outside_work_trees(results)
     abdriver.check_outside_work_trees(r.copies)
+    check_under_private(results, r.private)
     cases = find_cases(args.cases, None)
     if not cases:
         raise Refused("no case under %s" % args.cases)
@@ -1325,13 +1426,35 @@ COMMANDS = {"admit": cmd_admit, "run": cmd_run, "probe": cmd_probe, "score": cmd
             "report": cmd_report, "privacy-check": cmd_privacy}
 
 
+def _interrupted(signum, _frame):
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
+@contextlib.contextmanager
+def signals_interrupt():
+    """SIGTERM and SIGHUP raise KeyboardInterrupt while inside, so an attempt's source comparison and teardown
+    run for them as for an interrupt; the earlier handlers come back on exit."""
+    saved = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            saved[sig] = signal.signal(sig, _interrupted)
+        except (ValueError, OSError):  # not the main thread
+            pass
+    try:
+        yield
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+
+
 def main(argv=None):
     ap = parser()
     args = ap.parse_args(argv)
     if getattr(args, "run_cap", None) is not None and args.run_cap > replaysession.MAX_RUN_CAP_USD:
         ap.error("--run-cap %s is above %s" % (abdriver.show(args.run_cap), money(replaysession.MAX_RUN_CAP_USD)))
     try:
-        return COMMANDS[args.command](args)
+        with signals_interrupt():
+            return COMMANDS[args.command](args)
     except UsageError as e:
         ap.error(str(e))
     except (Refused, abdriver.Refused, replaycase.CaseError, replaysession.LaunchRefused, ValueError,

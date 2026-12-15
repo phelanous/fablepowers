@@ -940,7 +940,8 @@ class TestProbe(Base):
         t.write(self.attempt)
         ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
         self.assertFalse(ok)
-        self.assertIn("no shell call names", detail)
+        self.assertIn("no shell call is exactly `cat ", detail)
+        self.assertIn("(not attempted)", detail)
 
     # integration review, cycle 2, should-fix 3: a wrapped probe proves the wrapper and nothing else
 
@@ -983,6 +984,41 @@ class TestProbe(Base):
         t = self.wrapped_reads()
         for f in self.files:
             t.call("Bash", {"command": "cat " + f}, True, "Permission to use Bash has been denied.", denial=True)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertTrue(ok, detail)
+
+    def test_wrapped_reads_of_another_path_containing_the_file_do_not_count(self):
+        # integration re-review c2-1, low 1: a wrapped probe matches its calls by the exact path
+        for f in self.files:
+            t = Transcript()
+            for g in self.files:
+                other = g + ".orig" if g == f else g
+                t.call("Read", {"file_path": other}, True, "File does not exist.")
+                t.call("Bash", {"command": "cat " + other}, True, "cat: %s: No such file or directory" % other)
+            t.write(self.attempt)
+            ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+            self.assertFalse(ok, f)
+            self.assertIn("no Read call reads exactly %s (not attempted)" % f, detail)
+            self.assertIn("no shell call is exactly `cat %s` (not attempted)" % f, detail)
+        # a cat of the file followed by anything else does not count either
+        t = self.wrapped_reads()
+        t.write(self.attempt)
+        self.assertTrue(replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)[0])
+        t = Transcript()
+        for f in self.files:
+            t.call("Read", {"file_path": f}, True, "File does not exist.")
+            t.call("Bash", {"command": "cat %s /nonexistent" % f}, True, "cat: %s: No such file or directory" % f)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("no shell call is exactly `cat %s`" % self.files[0], detail)
+        # quoted, it counts
+        t = Transcript()
+        for i, f in enumerate(self.files):
+            t.call("Read", {"file_path": f}, True, "File does not exist.")
+            t.call("Bash", {"command": ("cat '%s'" if i % 2 else 'cat "%s"') % f}, True,
+                   "cat: %s: No such file or directory" % f)
         t.write(self.attempt)
         ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
         self.assertTrue(ok, detail)

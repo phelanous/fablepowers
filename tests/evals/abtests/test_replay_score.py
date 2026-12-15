@@ -202,7 +202,7 @@ class Base(unittest.TestCase):
             "case_dir": self.case_dir, "case_sha256": replaycase.case_digest(self.case_dir),
             "plugin_sha256": "0" * 64, "claude_version": "9.9.9", "started": "2026-12-14T10:00:00Z",
             "ended": "2026-12-14T10:05:30Z", "exit": exit, "timed_out": timed_out, "session_id": "sid-1",
-            "rewrites": 0, "superseded": False})
+            "rewrites": 0, "superseded": False, "finished": True})
         res = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 2.5, "num_turns": 12,
                "usage": {"output_tokens": 3456}, "permission_denials": [{"tool_name": "Read"}]}
         if result:
@@ -616,7 +616,7 @@ class Measures(StubBase):
         self.assertEqual(set(m), {"valid", "invalid_reason", "judge_failed", "items", "verdict_counts", "denials",
                                   "untracked_left", "session_cost_usd", "judge_cost_usd", "cost_usd", "judge_calls",
                                   "judge_pins", "document_sha256", "turns", "output_tokens", "seconds",
-                                  "session_models", "seat_models", "refused_paths"})
+                                  "session_models", "seat_models", "refused_paths", "teardown_failed"})
 
     def test_verdict_counts(self):
         vc = replayscore.verdict_counts

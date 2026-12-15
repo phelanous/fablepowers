@@ -655,11 +655,53 @@ def _run(argv, cwd, env, seconds, wrap=None):
             pass
         out, _ = p.communicate()
         timed_out = True
+    except BaseException:  # an interrupt (or a signal turned into one): the step's process group goes with it
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait()
+        raise
     return (None if timed_out else p.returncode), out.decode("utf-8", "replace"), timed_out
 
 
-def _script(case, key):
-    return os.path.join(case.dir, getattr(case, key))
+def _script(case, key, case_dir=None):
+    return os.path.join(case_dir or case.dir, getattr(case, key))
+
+
+# What a staged teardown directory never holds: the files that describe the case's defects and its scoring
+# (and case.json, which names the source, the repair and the held-out tests), at the case directory's top.
+TEARDOWN_HIDDEN = ("case.json", "items.json", "defect.md", "notes.md", "admission.json", "held-out-check.json")
+TEARDOWN_HIDDEN_DIRS = ("refs",)
+
+
+def stage_teardown(case, dest):
+    """Copy the case directory into dest (made here; it must not exist) for a teardown run where the case
+    directory is hidden, and return dest: every regular file and directory, modes kept, but TEARDOWN_HIDDEN,
+    the case's report and ledger files, and anything under TEARDOWN_HIDDEN_DIRS; symbolic links are left out.
+    A script that finds the files beside it from its own location finds them there."""
+    hidden = set(TEARDOWN_HIDDEN)
+    for key in ("report", "ledger"):
+        rel = getattr(case, key, None)
+        if isinstance(rel, str) and rel:
+            hidden.add(os.path.normpath(rel).replace(os.sep, "/"))
+    os.mkdir(dest, 0o700)
+    for root, dirs, names in os.walk(case.dir):
+        rel_root = os.path.relpath(root, case.dir)
+        keep = []
+        for d in sorted(dirs):
+            if (rel_root == "." and d in TEARDOWN_HIDDEN_DIRS) or os.path.islink(os.path.join(root, d)):
+                continue
+            keep.append(d)
+            os.mkdir(os.path.join(dest, rel_root, d), 0o700)
+        dirs[:] = keep
+        for n in sorted(names):
+            src = os.path.join(root, n)
+            rel = os.path.normpath(os.path.join(rel_root, n)).replace(os.sep, "/")
+            if rel in hidden or os.path.islink(src) or not os.path.isfile(src):
+                continue
+            shutil.copy2(src, os.path.join(dest, rel), follow_symlinks=False)
+    return dest
 
 
 def run_setup(case, copy, env):
@@ -676,11 +718,14 @@ def run_setup(case, copy, env):
     return out
 
 
-def run_teardown(case, copy, env, wrap=None):
+def run_teardown(case, copy, env, wrap=None, case_dir=None):
     """Run the case's teardown in the copy (setup's time limit); returns (exit status or None on timeout, output).
 
-    wrap: as _run takes it (after a session, the driver runs teardown inside the wrapper)."""
-    rc, out, _ = _run([_script(case, "teardown")], copy, env, case.timeout_minutes["setup"] * 60, wrap=wrap)
+    wrap: as _run takes it (after a session, the driver runs teardown inside the wrapper); case_dir: where the
+    script is taken from (default the case directory; the driver's staged copy of it, stage_teardown, when the
+    case directory is hidden inside the wrapper). A script that cannot be started exits 127."""
+    rc, out, _ = _run([_script(case, "teardown", case_dir)], copy, env, case.timeout_minutes["setup"] * 60,
+                      wrap=wrap)
     return rc, out
 
 

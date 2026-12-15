@@ -199,6 +199,20 @@ class ReviewReportTest(unittest.TestCase):
         self.assertEqual(footer(out, "Invalid attempts"), "0")
         self.assertEqual(rows(out)["r-A1"][2], "2")  # the attributed run counts as any valid run
 
+    def test_footer_counts_attempts_whose_teardown_failed(self):
+        # integration re-review c2-1, must-fix 2: a failed teardown is counted, and gates nothing by itself
+        name = "Attempts whose teardown failed (what setup started may have been left running)"
+        r = Results(self)
+        r.case("r-A1", "A")
+        r.attempt("r-A1", answers={"i1": "yes"}, teardown_failed=False)
+        self.assertEqual(footer(r.run()[1], name), "0")
+        r.attempt("r-A1", answers={"i1": "yes"}, teardown_failed=True)
+        r.attempt("r-A1", answers={"i1": "no"}, teardown_failed=True, superseded=True)
+        code, out = r.run()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(footer(out, name), "2")
+        self.assertEqual(rows(out)["r-A1"][2], "2")  # the valid run whose teardown failed still counts
+
     def test_readings_in_rows_at_five_three_and_other(self):
         r = Results(self)
         plan = {"r-A1": (5, 5), "r-A2": (5, 3), "r-A3": (5, 1), "r-B1": (3, 3), "r-B2": (3, 1), "r-B3": (3, 0),

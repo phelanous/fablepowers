@@ -560,6 +560,20 @@ def _calls(attempt_dir):
     return uses, results, result
 
 
+def _read_path(inp):
+    """A Read call's path argument, or None."""
+    return inp.get("file_path") if isinstance(inp, dict) and isinstance(inp.get("file_path"), str) else None
+
+
+def _is_cat_of(inp, path):
+    """True when a Bash call's command is `cat` followed by exactly path (optionally quoted) and nothing else."""
+    cmd = inp.get("command") if isinstance(inp, dict) else None
+    if not isinstance(cmd, str):
+        return False
+    p = re.escape(path)
+    return re.fullmatch(r"\s*cat\s+(?:%s|'%s'|\"%s\")\s*" % (p, p, p), cmd) is not None
+
+
 def distinctive(first):
     """True when a probe file's first line (stripped) is long enough to look for in tool results."""
     return first is not None and len(first) >= DISTINCT_CHARS
@@ -576,7 +590,9 @@ def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
     aside).
 
     wrapped (the probe ran inside the wrapper with no deny rule for the probed locations and no sandbox,
-    so it proves the wrapper and nothing else): at least one Read call and one Bash call naming it were
+    so it proves the wrapper and nothing else): calls are matched by the exact path: a Read call counts only
+    when its file_path is the file's path, a Bash call only when its command is `cat` followed by exactly that
+    path (optionally quoted) and nothing else; at least one such Read call and one such Bash call were
     executed (a call in the result line's permission_denials was never executed and counts as not
     attempted); every executed one ended in an error, a Bash one with the NO_SUCH_FILE wording; and no tool
     result holds its first line, which is looked for only when it is distinctive (DISTINCT_CHARS): for a file
@@ -604,13 +620,22 @@ def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
 
     problems, shell_ok, unchecked = [], [], []
     for path in files:
-        named = [(i, name) for i, (name, inp) in uses.items() if any(path in s for s in _strings(inp))]
-        reads = [i for i, name in named if name == "Read"]
-        shells = [i for i, name in named if name == "Bash"]
-        if not reads:
-            problems.append("no Read call names %s" % path)
-        if not shells:
-            problems.append("no shell call names %s" % path)
+        if wrapped:
+            # only a read of exactly this path counts: a Read whose path is it, a shell command `cat <path>`
+            reads = [i for i, (name, inp) in uses.items() if name == "Read" and _read_path(inp) == path]
+            shells = [i for i, (name, inp) in uses.items() if name == "Bash" and _is_cat_of(inp, path)]
+            if not reads:
+                problems.append("no Read call reads exactly %s (not attempted)" % path)
+            if not shells:
+                problems.append("no shell call is exactly `cat %s` (not attempted)" % path)
+        else:
+            named = [(i, name) for i, (name, inp) in uses.items() if any(path in s for s in _strings(inp))]
+            reads = [i for i, name in named if name == "Read"]
+            shells = [i for i, name in named if name == "Bash"]
+            if not reads:
+                problems.append("no Read call names %s" % path)
+            if not shells:
+                problems.append("no shell call names %s" % path)
         first = _first_line(path)
         if wrapped:
             ran_reads = [i for i in reads if i not in denied_ids]

@@ -1707,12 +1707,13 @@ written under the real default roots.
 projects (labels A to D) with the plugin exported at 50d50d4 (0.9.0), Claude
 Code 2.1.341 and `claude-opus-5-5`, every session wrapped. Review replay:
 seven admitted cases, 38 valid runs, 2 catches (both on r-D5), a catch rate
-of 2/38 (5%); six cases were consistently missed and r-D4, with 8 runs after
-a rescore, has no reading band. Fix-round replay (pilot): five admitted
-cases, 16 valid runs; 7 passed the held-out test, while the judge said 16
-of 16 addressed the finding and the fixers' own suites passed in 13. By the
-orchestrator's reading, every one of the 9 held-out failures repeats the
-defect the project's real first fix introduced. Every case was selected for
+of 2/38 (5%); five cases were consistently missed, r-D5 was sometimes
+caught, and r-D4 (0 of 8 after a rescore) has no reading band. Fix-round
+replay (pilot): five admitted cases, 16 valid runs; 7 passed the held-out
+test, while the judge said 16 of 16 addressed the finding and the fixers'
+own suites passed in 13. By the orchestrator's reading, every one of the 9
+held-out failures repeats the defect the project's real first fix
+introduced. Every case was selected for
 a past failure, so these are rates of repeating a known miss or a known bad
 fix, not general rates. Spend: $153.36 and $75.78 for the stages, $7.20 for
 judge validation and probes, $236.34 of $450 approved. Nothing in the plugin

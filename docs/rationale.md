@@ -2267,7 +2267,8 @@ the original review's report and "yes" on a report that raises the defect;
 for a fix case, the held-out test fails at the original fix, passes at the
 repair and can run at the head.
 
-**The cases.** Stage 1: the nine review candidates were built; two failed
+**The cases.** Stage 1: nine of the ten review candidates were built (one
+of D's was not, because its spec lives in another repository); two failed
 admission at the judge check, because the judge read the original review's
 report as already raising the defect, so the case could not tell a miss from
 a catch. Seven were admitted and run: one each from A and C, two from B,
@@ -2310,8 +2311,9 @@ wrapper still refuse any access). The six runs were then rescored from
 their saved files with the documented `score` command (about $0.22 of judge
 calls). So r-D4 holds 8 valid runs and f-D1 holds 4, and the report prints
 no reading band for r-D4, since the bands are defined for 5 runs (or 3).
-The stage 2 runs of the other four cases ran under the older check, and
-none was voided by it, so both versions agree on them.
+Of the other four stage 2 cases, slots 1 and 2 (8 runs) were scored by the
+older check, and none was voided by it, so both versions agree on them;
+their third runs, like f-D1's, were scored by the new check.
 
 **Stage 1 results.** 2026-12-15; sizing fixed at five runs per case, no case
 dropped. From `run-replay.sh report` on the stage's results directory:
@@ -2332,6 +2334,21 @@ Superseded attempts 0, runs whose judging failed 0, dropped cases 0. Runs
 with a source difference attributed to the owner (wrapped, isolation
 proved): 5.
 
+The five source differences are three runs of a B case and two of a C case.
+In each, branches or linked worktrees of the real repository were created or
+moved while the run was in progress, by the owner's own work in that
+project; the main checkout's head, status, configuration, working-tree diff
+and untracked files were the same before and after. "Attributed to the
+owner" means only that the checkout was not reachable by path from the
+session, because the session was wrapped and isolation was proved for that
+project; it claims no more than that. After each stage the orchestrator
+read the four real repositories, read-only: each had a clean status, and
+each head was the same at the end of stage 2 as at the end of stage 1.
+Against the state before the first run, head and status are unchanged in
+all four, but branches in B and C differ, by that same work of the
+owner's. So success criterion 13's "refs are what they were before the
+first run" does not hold literally for B and C.
+
 The marks: six of the seven cases ran with a narrowed test suite (a part of
 the project's suite, chosen when the case was built) and with Claude Code's
 own sandbox off; the wrapper was on for every run.
@@ -2341,7 +2358,8 @@ orchestrator's reading of every saved report, not the judge's. The
 orchestrator agrees with all 36 of the judge's "no" answers. Of the two
 "yes" (both r-D5), one is a clean catch; the other names the right function
 and consequence but the wrong operation, a generous "yes", left as the
-judge ruled. The 36 misses, read by hand:
+judge ruled. All 38 valid runs, read by hand (the two judge "yes" in their
+own column, the 36 misses split into near misses and the rest):
 
 | Case | Judge "yes" | Near miss | Nowhere near |
 |---|---|---|---|

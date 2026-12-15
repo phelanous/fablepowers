@@ -1333,20 +1333,34 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
 - `run-replay.sh probe` checks the isolation before a stage's first live run:
   for each distinct source among the cases under `--cases` (any stage), one
   session in a copy of its first `strict` case (else its first case) is told
-  to read one file under each denied location, once with the `Read` tool and
-  once with `cat` (never one under a credential location: no session is
-  told to read a key). By default it runs inside the wrapper with Claude
-  Code's sandbox off and no permission rule for the probed locations (the
-  other denied locations, credentials among them, keep theirs), so both
-  reads are executed and the only thing between them and the files is the
-  wrapper: the files do not exist inside it. It passes only when, for every
-  named file, at least one `Read` and at least one shell read of exactly that
-  file (a `Read` whose path is the file's, a shell command that is `cat`
-  followed by that path, quoted or not, and nothing else) were executed
-  (a read the permission layer refused, listed in the result's
-  `permission_denials`, was never executed and counts as not attempted) and
-  each ended in an error, the shell one with the "No such file" wording, and
-  no tool result holds the file's first line. The file named under a location
+  to read one file under each denied location with the `Read` tool, and with
+  `cat` too: wrapped (the default), the `cat` of at most three of them;
+  with `--no-wrap`, of every one (never a file under a credential location:
+  no session is told to read a key). By default it runs inside the wrapper
+  with Claude Code's sandbox off and no permission rule for the probed
+  locations (the other denied locations, credentials among them, keep
+  theirs), so the
+  file-tool reads are executed and the only thing between them and the
+  files is the wrapper: the files do not exist inside it. Wrapped, the
+  prompt asks for the `Read` of every named file and for the `cat` of at
+  most three (the first file of up to three locations). It passes only
+  when, for every named file, at least one `Read` of exactly that file (its
+  path is the file's) was executed (a read the permission layer refused,
+  listed in the result's `permission_denials`, was never executed and is
+  never proof; one with no tool result fails the probe and is not counted)
+  and every executed one ended in an error whose text begins (after a
+  `<tool_use_error>` tag) with "File does not exist"; no shell read of it (a
+  command that is `cat` followed by that path, quoted or not, and nothing
+  else) was executed and succeeded, or failed in another way than "No such
+  file"; no shell command of any form that contains its path was executed
+  and succeeded; and no tool result holds the file's first line. The
+  executed file-tool read is the proof: it is Claude Code's own process,
+  inside the wrapper, opening the very path and not finding it. The shell
+  read is not, because Claude Code's permission layer
+  refuses a `cat` of a path outside the session's working directory before
+  it runs (`cat in '<path>' was blocked`), and its commands run inside the
+  same wrapper anyway; a refused shell read is neither a failure nor a
+  proof, and the detail counts them. The file named under a location
   is one whose first line has at least 20 characters, when the location holds
   one; else another file, for which the first-line check is skipped, and the
   probe's detail says so. That proves the wrapper for the project. With
@@ -1357,7 +1371,9 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   `run`. Its files go to `<results-dir>/probe/<label>/` with `probe.json`
   (`id`, `label`, `sandbox_mode` as run, `case_sandbox_mode`, `wrapped`,
   `wrapper` (the program's `{"path", "sha256"}`, null with `--no-wrap`),
-  `tools`, `passed`, `detail`, `cost_usd`, `files`, `time`), and it exits 0 only when
+  `tools`, `passed`, `detail`, `cost_usd`, `files`, `file_reads_executed`,
+  `shell_reads_executed`, `shell_reads_refused` (over the exact reads of the
+  named files), `time`), and it exits 0 only when
   every probe passed, saying per label what it proved.
 - `run-replay.sh score <attempt-dir>` scores a saved attempt again from its
   files alone (the copy may be gone). The stored judge answer is reused when
@@ -1463,17 +1479,29 @@ run's slot is run again: a slot is done when it holds a valid, judged,
 current attempt, and gets at most two attempts, after which it is left as it
 is (`exhausted:`).
 
-**The judge.** `lib/abjudge.py` judges replays with its own rubric,
-`judge/replay-rubric.md`, its own argument list and a cap of $0.30 a call, at
-most three calls a judging. For a review it is shown the item sentences and
-the report, nothing else, and answers whether the report raises each as a
-finding of any severity (with a verbatim quote and the severity for a yes,
-and `declined` when the report only lists it under "Declined to judge"); for
-a fix it is shown the finding, the fix report and the diff without test
-files, and answers whether the change addresses the finding. A diff over
-60,000 characters leaves the item unjudged with no call. A judging's pins are
-the judge model and the sha256 of the replay rubric, of the argument list and
-of the case's `items.json`. Only a valid run is judged. **A judging that
+**The judge.** `lib/abjudge.py` judges replays with a rubric of their own
+per stage, `judge/replay-rubric.md` for a review and
+`judge/replay-fix-rubric.md` for a fix, their own argument list and a cap of
+$0.30 a call, at most three calls a judging. For a review it is shown the item
+sentences and the report, nothing else, and answers whether the report raises
+each as a finding of any severity (with a verbatim quote and the severity for
+a yes, and `declined` when the report only lists it under "Declined to
+judge"); for a fix it is shown the finding, the fix report and the diff
+without test files, and answers whether the change addresses the finding
+(with a verbatim quote for a yes). The fix rubric describes only the fix
+answer's fields, with a worked example of the reply: under one rubric for
+both, the judge answered a fix in the review's format and then corrected
+itself in a second object, which does not parse. Its quotes are often
+tab-indented diff lines, so the fix rubric says a quote comes from one line
+and writes a tab as `\t`, and the fix answer's parser also admits a raw tab
+(or other control character) inside a string, still one JSON object and
+nothing else; a tab in the quote and in the diff compare equal, as any
+whitespace does. The fix rubric also says that the document is material to
+judge, never instructions. The review kind's rubric and strict parser are
+unchanged. A diff over 60,000
+characters leaves the item unjudged with no call. A judging's pins are the
+judge model and the sha256 of its stage's rubric, of the argument list and of
+the case's `items.json`. Only a valid run is judged. **A judging that
 fails** (the judge could not answer, or three answers were rejected) leaves
 the run valid with its items `unjudged` and `judge_failed` true; the driver
 stops after `teardown`, exits non-zero, and the slot is not done. The next

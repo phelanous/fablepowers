@@ -151,12 +151,16 @@ writes nothing and lists the settings, the runs owed and how many fit.
 isolation probe session in a copy of that source's first `strict` case (its
 first case when it has none), capped at $1, charged to the validation ledger
 and gated by it against --cap; its files go to <results>/probe/<label>/, with
-probe.json saying whether it passed, whether the wrapper was on and which
-wrapper it was. Wrapped (the default), the probe session runs with Claude
-Code's sandbox off and no deny rule for the probed locations, so that its
-reads are executed and fail only because the wrapper hides the files: per
-file a file-tool read and a shell read must have been executed (a permission
-denial is not), and failed, the shell one as "No such file". With --no-wrap it
+probe.json saying whether it passed, whether the wrapper was on, which
+wrapper it was, and how many file-tool reads and shell reads were executed
+and shell reads refused. Wrapped (the default), the probe session runs with
+Claude Code's sandbox off and no deny rule for the probed locations, so that
+its reads are executed and fail only because the wrapper hides the files:
+per file a file-tool read must have been executed (a permission denial is
+not) and failed as "File does not exist"; a shell read, asked for at most
+three files, is not required (Claude Code's permission layer refuses a `cat`
+outside the working directory: counted, neither failure nor proof), and one
+executed must have failed as "No such file". With --no-wrap it
 proves the case's own mode, as before, and proves no isolation. It exits 0 only when every probe passed, and
 says per label what it proved.
 """
@@ -1350,7 +1354,7 @@ def cmd_probe(args):
                 env = replaycase.run_env(case, run_name(results, "probe", 0, 0) + "-" + case.label.lower())
                 # Wrapped, the probed locations get no deny rule either: both reads are executed, and only the
                 # wrapper can make them fail.
-                with session_prompt(replaysession.probe_prompt(case, repo, files=files)):
+                with session_prompt(replaysession.probe_prompt(case, repo, files=files, wrapped=wrap)):
                     res = replaysession.launch(probed, copy, out, plugin_dir, model, float(PROBE_CAP), env, repo,
                                                wrap=wrap, program=program,
                                                undenied=[loc for loc, _f in pairs] if wrap else (),
@@ -1358,20 +1362,29 @@ def cmd_probe(args):
                 cost = number(res["cost_usd"])
                 replayadmit.ledger_append("probe", case.id, PROBE_CAP if cost is None else cost)
                 ok, detail = replaysession.probe_passed(out, probed, repo, files=files, wrapped=wrap)
+                counts = replaysession.probe_counts(out, files)
             finally:
                 remove_tree(copy)
             mode = probed.sandbox["mode"]
             write_json(os.path.join(out, "probe.json"),
-                       {"id": case.id, "label": case.label, "sandbox_mode": mode,
-                        "case_sandbox_mode": case.sandbox["mode"], "wrapped": wrap, "wrapper": wrapper,
-                        "tools": tools, "passed": ok, "detail": detail, "cost_usd": cost, "files": files,
-                        "time": now()})
+                       dict({"id": case.id, "label": case.label, "sandbox_mode": mode,
+                             "case_sandbox_mode": case.sandbox["mode"], "wrapped": wrap, "wrapper": wrapper,
+                             "tools": tools, "passed": ok, "detail": detail, "cost_usd": cost, "files": files},
+                            **counts, time=now()))
             if ok:
                 if wrap:
-                    proved = ("the wrapper: with no deny rule for the probed locations and the sandbox off, every "
-                              "file-tool and shell read was executed and failed, every shell read as \"%s\"; "
-                              "isolation proved for %s with %s" % (replaysession.NO_SUCH_FILE, case.label,
-                                                                   wrapper["path"] if wrapper else "-"))
+                    if counts["shell_reads_executed"]:
+                        shell = ("shell reads: %d executed, each failing as \"%s\", %d refused by the permission "
+                                 "layer" % (counts["shell_reads_executed"], replaysession.NO_SUCH_FILE,
+                                            counts["shell_reads_refused"]))
+                    else:
+                        shell = ("shell reads: none executed, %d refused by the permission layer"
+                                 % counts["shell_reads_refused"])
+                    proved = ("the wrapper: with no deny rule for the probed locations and the sandbox off, the "
+                              "file-tool read of every named file was executed and failed as \"%s\" (%d executed; "
+                              "%s); isolation proved for %s with %s"
+                              % (replaysession.FILE_DOES_NOT_EXIST, counts["file_reads_executed"], shell,
+                                 case.label, wrapper["path"] if wrapper else "-"))
                 else:
                     proved = ("strict: every file-tool and shell read was denied" if mode == "strict"
                               else "off: every file-tool read was denied (the shell is not sandboxed)")

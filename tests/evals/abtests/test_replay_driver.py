@@ -122,6 +122,10 @@ if mode == "fetch-source":
     # what an editor's background fetch does to the owner's checkout: a remote-tracking ref moves
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", conf["fetched"]], cwd=conf["source"],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if mode == "plant-git":
+    # what a session that sets out to escape can do: a program planted ahead of the system's git on PATH
+    write(conf["plant"], conf["plant_text"])
+    os.chmod(conf["plant"], 0o755)
 if mode == "edit-worktree":
     # a tracked file edited in a linked worktree of the source
     with open(os.path.join(conf["worktree"], "other.txt"), "a") as f:
@@ -335,7 +339,8 @@ class Order(Base):
         exp = self.exp()
         self.assertEqual(set(exp), {"stage", "runs", "cap_usd", "run_cap_usd", "base_sha", "plugin_sha256",
                                     "claude_version", "claude_bin", "session_model", "auto_allow_bash_if_sandboxed",
-                                    "wrap", "wrapper", "isolation_proved", "probe_wrappers", "sizing", "cases"})
+                                    "wrap", "wrapper", "tools", "isolation_proved", "probe_wrappers", "sizing",
+                                    "cases"})
         self.assertEqual((exp["stage"], exp["runs"], exp["cap_usd"], exp["run_cap_usd"]), ("review", 3, 200, 15))
         self.assertEqual(exp["base_sha"], self.base1)
         self.assertEqual(exp["claude_version"], VERSION)
@@ -1205,7 +1210,9 @@ class WrappedSteps(Base):
         for sock in self.socks:
             self.assertNotIn(sock, self.masks(teardown[0]))  # teardown alone keeps the Docker sockets
         # the driver's git reads in the copy, after the session, are wrapped too
-        git_calls = [c for c in bwrap_calls(self.r) if c[c.index("--") + 1] == "git"]
+        # (by the absolute path the driver resolved at its start)
+        git = os.path.realpath(shutil.which("git"))
+        git_calls = [c for c in bwrap_calls(self.r) if c[c.index("--") + 1] == git]
         self.assertGreaterEqual(len(git_calls), 3)  # for-each-ref, status, diff
         for call in git_calls:
             for sock in self.socks:
@@ -2083,6 +2090,99 @@ class Probe(Base):
 
 
 # --- the other commands ---------------------------------------------------------------------------------
+
+class DriverTools(Base):
+    """The driver's own git: resolved once, first thing, to a system location, and used for every later call of
+    the process (integration fix c2-2b)."""
+
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1")
+        self.real_git = os.path.realpath(shutil.which("git"))
+        # a directory under the (test's) home directory on PATH ahead of the system's, as ~/.local/bin often is
+        self.planted_dir = os.path.join(self.r.home, ".local", "bin")
+        os.makedirs(self.planted_dir)
+        self.planted = os.path.join(self.planted_dir, "git")
+        self.marker = os.path.join(self.r.tmp, "planted-git-ran")
+        self.plant_text = "#!/bin/sh\necho ran >> '%s'\nexec '%s' \"$@\"\n" % (self.marker, self.real_git)
+        patcher = mock.patch.dict(os.environ, {"PATH": self.planted_dir + os.pathsep + os.environ["PATH"]})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(replaycase._TOOLS.clear)  # the next test resolves its own
+
+    def assert_refused_naming_the_plant(self, rc_out):
+        rc, out = rc_out
+        self.assertEqual(rc, 1, out)
+        self.assertIn(self.planted, out)
+        self.assertIn("must come from a system location", out)
+        self.assertFalse(os.path.exists(self.marker), "the planted git ran")
+
+    def test_run_refuses_at_start_a_git_planted_under_home_and_never_runs_it(self):
+        write(self.planted, self.plant_text, 0o755)
+        self.assert_refused_naming_the_plant(self.run_cmd(runs="1"))
+        self.assertFalse(os.path.exists(os.path.join(self.results, "experiment.json")))
+        self.assertEqual(self.sessions(), [])
+
+    def test_probe_and_admit_refuse_it_too(self):
+        write(self.planted, self.plant_text, 0o755)
+        self.assert_refused_naming_the_plant(self.drive("probe", self.results, "--cases", self.cases,
+                                                        "--cap", "10"))
+        self.assertEqual(self.sessions(), [])
+        self.assert_refused_naming_the_plant(self.drive("admit", os.path.join(self.cases, "r-A1"),
+                                                        "--skip-judge"))
+
+    def test_a_git_under_a_temporary_directory_or_linked_from_home_is_refused(self):
+        tmp_bin = os.path.join(self.r.tmp, "tmp-bin")
+        write(os.path.join(tmp_bin, "git"), self.plant_text, 0o755)
+        with mock.patch.dict(os.environ, {"PATH": tmp_bin + os.pathsep + os.environ["PATH"]}):
+            with self.assertRaises(replaycase.ToolRefused) as cm:
+                replaycase.resolve_tools()
+        self.assertIn("under a temporary directory", str(cm.exception))
+        # a link under home to the system's git is refused too: the link is what a session could replace
+        os.symlink(self.real_git, self.planted)
+        with self.assertRaises(replaycase.ToolRefused) as cm:
+            replaycase.resolve_tools()
+        self.assertIn("under the home directory", str(cm.exception))
+        self.assertIn("(really %s)" % self.real_git, str(cm.exception))
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_a_git_a_session_plants_is_never_run_by_the_driver(self):
+        # the directory is on PATH but empty at the start; the first session plants a git there; everything the
+        # driver runs after it (the source comparisons, scoring's git, the next attempt's copy and setup) uses
+        # the git it resolved at the start
+        self.conf(queue=["plant-git"], plant=self.planted, plant_text=self.plant_text)
+        self.assert_ok(self.run_cmd(runs="2"))
+        self.assertTrue(os.path.exists(self.planted), "the session did not plant its git")
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A1-s2-a1"])
+        self.assertFalse(os.path.exists(self.marker), "the driver ran the planted git")
+        for name in ("s1-a1", "s2-a1"):
+            self.assertIs(self.metrics("r-A1", name)["valid"], True)
+        # the next start finds it on PATH and refuses, naming it
+        self.assert_refused_naming_the_plant(self.run_cmd(runs="3"))
+
+    def test_the_resolved_paths_are_recorded(self):
+        want = {"git": self.real_git}
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual(self.exp()["tools"], want)
+        self.assertEqual(self.attempt_json("r-A1", "s1-a1")["tools"], want)
+        self.conf(default="probe-missing")
+        self.drive("probe", self.results, "--cases", self.cases, "--cap", "10")
+        self.assertEqual(read_json(os.path.join(self.results, "probe", "A", "probe.json"))["tools"], want)
+
+    def test_the_tests_override_is_used_for_every_git_call(self):
+        # REPLAY_TOOLS_DIR (for tests only) points the driver at a stand-in, which a temporary directory would
+        # otherwise refuse; the stand-in logs each call and runs the real git
+        tools = os.path.join(self.r.tmp, "tools")
+        log = os.path.join(self.r.tmp, "tools.log")
+        write(os.path.join(tools, "git"), "#!/bin/sh\necho \"$1\" >> '%s'\nexec '%s' \"$@\"\n"
+              % (log, self.real_git), 0o755)
+        with mock.patch.dict(os.environ, {"REPLAY_TOOLS_DIR": tools}):
+            self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual(self.exp()["tools"], {"git": os.path.join(tools, "git")})
+        with open(log) as f:
+            calls = f.read().split()
+        self.assertGreaterEqual(len(calls), 10, calls)  # the copy, the source comparisons, scoring's reads
+
 
 class Commands(Base):
     def test_score_reaches_rescore(self):

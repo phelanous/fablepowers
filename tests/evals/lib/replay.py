@@ -89,9 +89,13 @@ attempt.json records `wrapped`, `wrapper` (the identity the session ran
 under: replaysession.wrapper_identity, its real path and sha256), `steps`
 ({step: whether it ran wrapped}: session, git, suite, held_out, teardown) and
 `docker_kept` ({step: true} for a step run with the Docker sockets usable).
-Each start records experiment.json's `wrapper` (the program it resolved),
-isolation_proved ({label: bool}) and probe_wrappers ({label: the probe's
-wrapper}) from <results>/probe/<label>/probe.json: true when that label's
+`run`, `probe` and `admit` first resolve the programs the driver runs itself
+(replaycase.resolve_tools: git, to its absolute real path, refused when it
+lies under the home directory or a temporary directory); every later git call
+of the process uses that path, and experiment.json, attempt.json and
+probe.json record it as `tools`. Each start records experiment.json's
+`wrapper` (the program it resolved), isolation_proved ({label: bool}) and
+probe_wrappers ({label: the probe's wrapper}) from <results>/probe/<label>/probe.json: true when that label's
 probe in this results directory passed with the wrapper on, run with this
 very wrapper. source-check.json records two comparisons
 (replayscore.source_check_spans): from the attempt's start to immediately
@@ -100,10 +104,11 @@ difference in the first is attributed to the owner (recorded with same false
 and attributed "owner"; the run is neither invalid nor held for it, and the
 driver goes on) when the label's isolation is proved and the session and
 every step run so far ran wrapped (replayscore.isolation_proved): those
-processes had no file access to the source and none of the hidden control
-sockets. A difference in the second is attributed only when teardown also
-ran wrapped with the Docker sockets masked; teardown keeps them, so such a
-difference is held and the driver stops, whatever the proof. Any other
+processes could not reach the source, or the hidden control sockets, by path
+(no more than that: the README's "What these safeguards are for"). A
+difference in the second is attributed only when teardown also ran wrapped
+with the Docker sockets masked; teardown keeps them, so such a difference is
+held and the driver stops, whatever the proof. Any other
 difference keeps the rule above (held, the driver stops), even in an attempt
 whose session was wrapped. With --no-wrap nothing is wrapped and nothing is
 attributed.
@@ -781,7 +786,8 @@ class Run:
                        "claude_version": self.exp["claude_version"], "started": now(), "ended": None,
                        "exit": None, "timed_out": None, "session_id": None, "rewrites": rewrites,
                        "superseded": False, "wrapped": self.wrap, "wrapper": self.wrapper,
-                       "steps": {"session": self.wrap}, "teardown_failed": None, "finished": False}
+                       "steps": {"session": self.wrap}, "tools": replaycase.resolved_tools(),
+                       "teardown_failed": None, "finished": False}
             write_json(os.path.join(d, "attempt.json"), attempt)
             write_json(os.path.join(d, "snapshot.json"), {"post_setup": post})
             launched = True
@@ -952,6 +958,7 @@ def judge_stop_text(d):
 def cmd_run(args):
     repo = os.path.abspath(args.repo)
     results = os.path.abspath(args.results).rstrip(os.sep) or os.sep
+    tools = replaycase.resolve_tools()  # first: every later git call of this process uses these
     r = replaycase.roots()
     abdriver.check_outside_work_trees(results)
     abdriver.check_outside_work_trees(r.copies)
@@ -1044,6 +1051,7 @@ def cmd_run(args):
     for cid in dropped:
         exp["cases"][cid]["dropped"] = True
     exp["wrapper"] = wrapper
+    exp["tools"] = tools
     exp["isolation_proved"], exp["probe_wrappers"] = isolation_proved(
         results, [e["label"] for e in exp["cases"].values()], wrapper)
     os.makedirs(results, exist_ok=True)
@@ -1213,6 +1221,7 @@ def cmd_probe(args):
     repo = os.path.abspath(args.repo)
     wrap = not args.no_wrap
     results = os.path.abspath(args.results).rstrip(os.sep) or os.sep
+    tools = replaycase.resolve_tools()  # first: every later git call of this process uses these
     r = replaycase.roots()
     abdriver.check_outside_work_trees(results)
     abdriver.check_outside_work_trees(r.copies)
@@ -1268,7 +1277,8 @@ def cmd_probe(args):
             write_json(os.path.join(out, "probe.json"),
                        {"id": case.id, "label": case.label, "sandbox_mode": mode,
                         "case_sandbox_mode": case.sandbox["mode"], "wrapped": wrap, "wrapper": wrapper,
-                        "passed": ok, "detail": detail, "cost_usd": cost, "files": files, "time": now()})
+                        "tools": tools, "passed": ok, "detail": detail, "cost_usd": cost, "files": files,
+                        "time": now()})
             if ok:
                 if wrap:
                     proved = ("the wrapper: with no deny rule for the probed locations and the sandbox off, every "
@@ -1293,6 +1303,7 @@ def cmd_probe(args):
 # --- the other commands ------------------------------------------------------------------------------
 
 def cmd_admit(args):
+    replaycase.resolve_tools()  # first: every later git call of this process uses these
     rec = replayadmit.admit(args.case_dir, os.path.abspath(args.repo), skip_judge=args.skip_judge,
                             held_out_only=args.held_out_only, cap=args.cap)
     for ch in rec.get("checks", []):

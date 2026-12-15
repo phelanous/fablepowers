@@ -161,11 +161,12 @@ def _experiment(attempt_dir):
 # --- outside paths ---------------------------------------------------------------------------------
 
 def isolation_proved(attempt_dir, label):
-    """True when everything that ran session-influenced code in the attempt so far ran inside the wrapper the
-    label's probe proved: attempt.json's wrapped is true, its steps (the session and every later command the
-    driver ran in the copy: {step: wrapped}) hold the session and are all true, and its wrapper (the wrapper
-    program's identity) is the one the results directory's experiment.json recorded the label's passed
-    wrapped probe with (isolation_proved[label] true and probe_wrappers[label] equal to it)."""
+    """True when the session and every command the driver ran in its copy so far ran inside the wrapper the
+    label's probe proved (what it means: none of them could reach the source by path; no more): attempt.json's
+    wrapped is true, its steps (the session and every later command the driver ran in the copy: {step: wrapped})
+    hold the session and are all true, and its wrapper (the wrapper program's identity) is the one the results
+    directory's experiment.json recorded the label's passed wrapped probe with
+    (isolation_proved[label] true and probe_wrappers[label] equal to it)."""
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
     exp = _experiment(attempt_dir)
     proved = exp.get("isolation_proved")
@@ -180,8 +181,8 @@ def isolation_proved(attempt_dir, label):
 
 def source_check_record(before, after, isolated):
     """source-check.json's object for two source states. Not isolated: same unless replaycase.source_diff
-    finds an `other` difference. Isolated (the session could not reach the source): any difference, remote
-    refs included, makes same false with attributed "owner", which does not make the run invalid."""
+    finds an `other` difference. Isolated (the session could not reach the source by path): any difference,
+    remote refs included, makes same false with attributed "owner", which does not make the run invalid."""
     diff = replaycase.source_diff(before, after)
     check = {"before": before, "after": after, "same": not diff["other"], "remote_refs_moved": diff["remote_refs"]}
     if isolated:
@@ -748,7 +749,8 @@ def fix_diff(case, copy, tip, wrap=None):
     if not tip or tip == case.head:
         return ""
     specs = [":(glob,exclude)" + g for g in case.test_globs]
-    argv = ["git", "diff", "--no-renames", "--no-color", "--no-ext-diff", case.head, tip, "--"] + specs
+    argv = [replaycase.tool("git"), "diff", "--no-renames", "--no-color", "--no-ext-diff", case.head, tip,
+            "--"] + specs
     if wrap is not None:
         argv = wrap(argv)
     p = subprocess.run(argv, cwd=copy, env=replaycase.git_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

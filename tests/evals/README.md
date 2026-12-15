@@ -886,7 +886,7 @@ every session (below); the copies root is not, since a session works inside
 it. A results directory or a copies root inside a git work tree is refused,
 and so is a results directory that is not under the private root (`run` and
 `probe` refuse it, naming the private root): the wrapper hides the private
-root, so no session can reach an experiment's records there.
+root, so no session reaches an experiment's records there by path.
 Case ids, result paths and tables carry only a label, `A` to `D`, for each
 project: `labels.json` says which is which and stays in the private root.
 
@@ -961,9 +961,10 @@ refuses every network transport, so no clone, fetch or push over ssh or https
 from the session or anything it starts, by accident; a local path still
 works) and a `COMPOSE_PROJECT_NAME` of their own, so `teardown` removes only
 that run's Compose project. `GIT_ALLOW_PROTOCOL` guards against accident
-only: it is an environment variable, and a session could unset it. What
-stands behind it is the wrapper and the credentials it hides (layer 0
-below).
+only: it is an environment variable, and a session could unset it. Behind
+it, against accidents too, the wrapper hides the credentials' files by path
+(layer 0 below; an agent's socket kept outside the per-user runtime
+directory is not hidden).
 
 **Admission.** `run-replay.sh admit <case-dir>` decides whether a case may
 run, and the driver refuses a case whose `admission.json` is missing, failed,
@@ -1019,8 +1020,30 @@ exist under the home directory: `~/.ssh`, `~/.config/forgejo`, `~/.config/gh`,
 `~/.Xauthority` (the X server's cookie: its socket is not hidden, see layer
 0). The copies root and the plugin export are not denied. A denied location
 is a directory, or a file (`~/.netrc`, `~/.Xauthority`), wherever it becomes
-a permission rule, a sandbox path or a wrapper mask. Five layers, the wrapper
-first:
+a permission rule, a sandbox path or a wrapper mask.
+
+**What these safeguards are for, and what they are not.** They stop
+accidents: a session reaching a denied location by its path, by mistake or by
+following a path in a project's own documents. Against that the wrapper is
+complete: inside it those locations are not there. They are not a security
+boundary against a session that sets out to escape. Routes known to remain:
+
+- the rest of the home directory is writable from inside, so a program, a
+  start-up file or a tool's user-level configuration planted there may later
+  be run outside the wrapper, by the driver (its judge, the next attempt's
+  `setup` and whatever those start) or by the owner's own work; the driver
+  running its own `git` by an absolute path resolved at start (layer 0)
+  closes that one door and no other;
+- the network is not unshared, so services listening on local ports and
+  sockets in the abstract namespace are reachable;
+- path sockets outside the per-user runtime directory are reachable;
+- the plugin export is writable.
+
+So a source change "attributed to the owner" (layer 3) means this and no
+more: the session, and every later step that ran code from its copy, could
+not reach the real repository by path.
+
+Five layers, the wrapper first:
 
 0. *The denied locations are hidden.* Every session runs inside an
    operating-system wrapper, bubblewrap (`bwrap`: a mount and a process
@@ -1055,11 +1078,11 @@ first:
    ends with the driver. The results directory (under the private root) is
    hidden too: the driver writes a session's output from outside, and the
    session never needs it. Recording a source change as the owner's (layer 3)
-   therefore rests on this: the session and every later step had no file
-   access to the real repository and none of the hidden control sockets. It
-   does not rest on network isolation, of which there is none: a local
-   service that writes to the source on a request it receives would not be
-   stopped by the wrapper. A denied location (or the runtime directory) that
+   rests on this alone: the session and every later step the driver ran in
+   the copy could not reach the real repository, or the hidden control
+   sockets, by path. Nothing stops a local service that writes to the source
+   on a request it receives, or a program the session planted elsewhere that
+   is later run outside the wrapper (see above). A denied location (or the runtime directory) that
    is the copy, the plugin export or the session's projects directory, or
    holds one of them, is refused before anything starts, and so is a launch with no
    wrapper program, and one whose `PATH` has an entry, or whose session
@@ -1090,6 +1113,21 @@ first:
    session, wraps nothing. `run --no-wrap` (and
    `probe --no-wrap`) turns the wrapper off; layers 1 to 4 then stand alone.
    The driver also still ends the session's process group after every exit.
+   Its own commands run `git` by one absolute real path: `run`, `probe` and
+   `admit` resolve it from `PATH` first thing, and every later call of the
+   process (the source's reads, building a copy, the git reads of a copy)
+   uses that path, so a `git` planted on `PATH` afterwards is not run. A
+   `git` whose path or real path lies under the home directory or a
+   temporary directory, where a session can write, is refused at start,
+   naming it: the driver's own tools must come from a system location. The
+   path is recorded as `tools` (`{"git": path}`) in `experiment.json`,
+   `attempt.json` and `probe.json`. `REPLAY_TOOLS_DIR`, for tests only, names
+   a directory whose `git` stands in, unchecked. The A/B driver's helpers it
+   calls take `git` from `PATH`, all at start, right after that check (git's
+   list of repository variables, once; in `run` and `probe` the work-tree
+   check, the base and the plugin export), and the
+   judge and a case's scripts take their programs from `PATH`: this is a
+   hardening against one planted program, not the closing of the route.
    `run-replay.sh probe` proves this layer live, per project, for the exact
    wrapper program it ran (its real path and the sha256 of its bytes).
 
@@ -1143,10 +1181,12 @@ first:
    removal, and `source-check.json` records both comparisons. Where the
    wrapper is proved for the steps run so far, a difference of any kind
    (remote refs included) from the attempt's start to the state before
-   `teardown` is the owner's: it is recorded with `same` false and
+   `teardown` is recorded as the owner's, with `same` false and
    `attributed: "owner"`, the driver says so, and the run stands (not
-   invalid, not held, nothing stops). The wrapper is proved for those steps
-   when every one of them that ran session-influenced code ran inside it:
+   invalid, not held, nothing stops). That record means only what is said
+   above: the session could not reach the source by path, not that it
+   could not have caused the change. The wrapper is proved for those steps
+   when every step the driver ran in the copy ran inside it:
    `attempt.json`'s `steps` records the session and each later step (`git`,
    `suite`, `held_out`) as wrapped; and when that wrapper is the one the
    label's probe passed with: `experiment.json`'s `isolation_proved` is true
@@ -1219,7 +1259,7 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   `experiment.json` (`stage`, `runs`, `cap_usd`, `run_cap_usd`, `base_sha`,
   `plugin_sha256`, `claude_version`, `claude_bin`, `session_model`,
   `auto_allow_bash_if_sandboxed` (false), `wrap` (false with `--no-wrap`),
-  `wrapper`, `isolation_proved`, `probe_wrappers`, `sizing`, `cases`) and needs
+  `wrapper`, `tools`, `isolation_proved`, `probe_wrappers`, `sizing`, `cases`) and needs
   `--stage`, `--runs` and `--cap`. The same command resumes, and may leave
   those three out: a stage, cap, run cap, base, session model or `--no-wrap`
   other than the recorded one is refused naming the flag, and so is a
@@ -1271,7 +1311,7 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   `run`. Its files go to `<results-dir>/probe/<label>/` with `probe.json`
   (`id`, `label`, `sandbox_mode` as run, `case_sandbox_mode`, `wrapped`,
   `wrapper` (the program's `{"path", "sha256"}`, null with `--no-wrap`),
-  `passed`, `detail`, `cost_usd`, `files`, `time`), and it exits 0 only when
+  `tools`, `passed`, `detail`, `cost_usd`, `files`, `time`), and it exits 0 only when
   every probe passed, saying per label what it proved.
 - `run-replay.sh score <attempt-dir>` scores a saved attempt again from its
   files alone (the copy may be gone). The stored judge answer is reused when
@@ -1291,7 +1331,8 @@ name>/<case id>-s<slot>-a<attempt>/`. A copy, setup or workspace that fails is
 not an attempt: the driver stops and says why. An attempt holds
 `attempt.json` (`case_dir`, `case_sha256`, `plugin_sha256`, `claude_version`,
 `started`, `ended`, `exit`, `timed_out`, `session_id`, `rewrites`,
-`superseded`, `wrapped`, `wrapper` (the identity of the wrapper program the
+`superseded`, `wrapped`, `tools` (the driver's own `git`, layer 0),
+`wrapper` (the identity of the wrapper program the
 session ran under, `{"path", "sha256"}`, taken immediately before its
 launch; null unwrapped), `steps` (`{step: ran wrapped}` for `session` and
 each later step that ran: `git`, `suite`, `held_out`, `teardown`),

@@ -20,12 +20,14 @@ import errno
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -102,6 +104,82 @@ def claude_dir_name(path):
     return re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(path))
 
 
+# --- the driver's own programs ---------------------------------------------------------------------
+
+TOOLS = ("git",)  # what the replay modules themselves run by name outside the wrapper (not a case's scripts)
+TOOLS_DIR_VAR = "REPLAY_TOOLS_DIR"  # for tests only: a directory whose programs stand in, unchecked
+_TOOLS = {}
+
+
+class ToolRefused(ValueError):
+    """A program the driver runs itself is missing, or lies where a session could have planted it."""
+
+
+def _planted_places():
+    """[(real path, what it is)]: the home directory and the temporary directories, where a session's writes
+    outlive it; a program the driver runs itself must not come from there."""
+    places = []
+    homes = [os.environ.get("HOME"), os.path.expanduser("~")]
+    try:
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        pass
+    temps = [os.environ.get("TMPDIR"), tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm"]
+    for what, paths in (("the home directory", homes), ("a temporary directory", temps)):
+        for p in paths:
+            if p and os.path.isabs(p):
+                real = os.path.realpath(p)
+                if real != os.sep and (real, what) not in places:
+                    places.append((real, what))
+    return places
+
+
+def resolve_tools(names=TOOLS):
+    """Resolve each program the driver runs itself to its absolute real path, once, and keep it for every later
+    call in this process (tool); returns {name: path}. `run`, `probe` and `admit` call it first, before anything
+    else runs. A program found on PATH whose path or real path lies under the home directory or a temporary
+    directory raises ToolRefused naming it: the driver's own tools must come from a system location, since a
+    session can write there and the driver runs them outside the wrapper. REPLAY_TOOLS_DIR (for tests only) names
+    a directory whose programs are taken first, without that check."""
+    override = os.environ.get(TOOLS_DIR_VAR)
+    places = _planted_places()
+    found = {}
+    for name in names:
+        if override:
+            cand = os.path.join(override, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                found[name] = os.path.realpath(cand)
+                continue
+        where = shutil.which(name)
+        if where is None:
+            raise ToolRefused("the driver's own %s is not found on PATH" % name)
+        where = os.path.abspath(where)
+        real = os.path.realpath(where)
+        for p in (where, real):
+            for root, what in places:
+                if os.path.commonpath([p, root]) == root:
+                    raise ToolRefused(
+                        "%s on PATH is %s%s, under %s (%s): the driver's own tools must come from a system "
+                        "location, not one a session can write to; put the system's %s first on PATH"
+                        % (name, where, "" if real == where else " (really %s)" % real, what, root, name))
+        found[name] = real
+    _TOOLS.update(found)
+    return dict(found)
+
+
+def tool(name):
+    """The absolute path of a program the driver runs itself, as resolve_tools resolved it in this process
+    (resolved, and checked, now when it was not)."""
+    if name not in _TOOLS:
+        resolve_tools((name,))
+    return _TOOLS[name]
+
+
+def resolved_tools():
+    """{name: path} of the programs resolved so far in this process (what attempt.json and the others record)."""
+    return dict(_TOOLS)
+
+
 # --- git -------------------------------------------------------------------------------------------
 
 def git_env():
@@ -115,7 +193,7 @@ def git_env():
 def _git(args, cwd, binary=False, wrap=None):
     """(exit status, stdout, stderr) of git args in cwd; wrap: a function giving the argv to run instead (the
     wrapper's command around it), for a git read in a copy a session has been in."""
-    argv = ["git"] + list(args)
+    argv = [tool("git")] + list(args)
     if wrap is not None:
         argv = wrap(argv)
     p = subprocess.run(argv, cwd=cwd, env=git_env(), stdin=subprocess.DEVNULL,
@@ -595,9 +673,10 @@ def build_copy(case, dest, at=None):
     try:
         _copy_git(dest, ["init", "-q", "-b", COPY_BRANCH], "init")
         env = git_env()
-        pack = subprocess.Popen(["git"] + _src(["pack-objects", "--revs", "--stdout", "-q"]), cwd=case.source,
+        git = tool("git")
+        pack = subprocess.Popen([git] + _src(["pack-objects", "--revs", "--stdout", "-q"]), cwd=case.source,
                                 env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        index = subprocess.Popen(["git", "index-pack", "--stdin"], cwd=dest, env=env, stdin=pack.stdout,
+        index = subprocess.Popen([git, "index-pack", "--stdin"], cwd=dest, env=env, stdin=pack.stdout,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         pack.stdout.close()
         pack.stdin.write((at + "\n").encode("ascii"))

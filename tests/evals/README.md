@@ -1250,9 +1250,15 @@ Five layers, the wrapper first:
    subagent's, holds a denied location, as an absolute path or in its `~/`
    form; the strings are also split into path-like tokens, with `$HOME` and
    `~` expanded, a `..` path resolved against the copy and globs matched, so
-   `"$HOME"/x` or `../../src` count. Tool results are not searched, and a path
-   a command computes at run time is not seen: this is a backup to layers 0
-   and 2, not the barrier.
+   `"$HOME"/x` or `../../src` count. Tool results are not searched, nor is
+   the text a file-writing tool puts into a file (`content` of `Write`,
+   `old_string` and `new_string` of `Edit` and of each of a `MultiEdit`'s
+   edits, `new_source` of `NotebookEdit`): prose in a written file is not an
+   access. The file's path is searched, and so is every other tool's input, a
+   shell here-document or a subagent's dispatch prompt included. A path a
+   command computes at run time is not seen, nor is one inside a script the
+   session writes and then runs: this is a backup to layers 0 and 2, not the
+   barrier.
 
 **A session** is the program `REPLAY_CLAUDE` names, else `CLAUDE_BIN`, else
 `claude` (resolved at start and accepted only when system-owned: layer 0), run as `claude -p <the stage's prompt>` in the copy, in its own

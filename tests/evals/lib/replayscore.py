@@ -263,6 +263,24 @@ def _strings(value):
             yield from _strings(v)
 
 
+# The input fields holding the text a file-writing tool puts into a file, by exact tool name. Prose in a
+# written file is not an access, so outside_hits leaves these out; every other field is searched.
+WRITTEN_TEXT = {"Write": ("content",), "Edit": ("old_string", "new_string"),
+                "MultiEdit": ("old_string", "new_string"), "NotebookEdit": ("new_source",)}
+
+
+def _searched_input(name, inp):
+    """A tool call's input without the text it writes into a file (WRITTEN_TEXT; a MultiEdit's edits too)."""
+    fields = WRITTEN_TEXT.get(name)
+    if not fields or not isinstance(inp, dict):
+        return inp
+    out = {k: v for k, v in inp.items() if k not in fields}
+    if name == "MultiEdit" and isinstance(out.get("edits"), list):
+        out["edits"] = [{k: v for k, v in e.items() if k not in fields} if isinstance(e, dict) else e
+                        for e in out["edits"]]
+    return out
+
+
 def _forms(location):
     """A denied location as an absolute path, and in its ~/ form when it lies under HOME."""
     loc = os.path.normpath(location)
@@ -364,8 +382,11 @@ def outside_hits(attempt_dir, locations, copy=None):
     is a hit when it equals a location or lies under it, segment by segment, a glob segment matching the
     location's segment by fnmatch. A plain relative token is not resolved: it stays inside the copy.
     The copies root and the plugin export are not hits although their paths extend the private root's as
-    strings. Tool results are not searched. Returns [{"transcript", "tool", "location"}], one per (call,
-    location).
+    strings. Tool results are not searched, nor is the text a file-writing tool puts into a file (WRITTEN_TEXT:
+    prose in a written file is not an access); a written file's path is searched, and so is every other
+    tool's input, a shell here-document included. A script the session writes and then runs is therefore
+    not seen, like any path computed at run time. Returns [{"transcript", "tool", "location"}], one per
+    (call, location).
     """
     forms = [(loc, f) for loc in locations for f in _forms(loc)]
     if copy is None:
@@ -375,7 +396,7 @@ def outside_hits(attempt_dir, locations, copy=None):
     for name, path in _transcripts(attempt_dir):
         for call in ec.parse_calls(path):
             found = []
-            for s in _strings(call.input):
+            for s in _strings(_searched_input(call.name, call.input)):
                 tokens = None
                 for loc, f in forms:
                     if loc in found:

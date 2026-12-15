@@ -24,12 +24,14 @@ argument template, the per-call cap and the sha256 of the rubric and of every
 items.json of the kind.
 
 The replay kinds (REPLAY_KINDS, used by the real-project replay) are judged by
-judge_replay(kind, items_path, document_text) with their own rubric
-(judge/replay-rubric.md), their own argument template REPLAY_ARGV (JUDGE_ARGV
-with the per-call budget REPLAY_CAP_USD) and the same model and checks; the
-request holds the rubric, the kind's question, the items' ids and sentences
-and the document, nothing else. replay_pins(repo, items_path) is what a replay
-records. The existing kinds, their rubric, argument template and pins are
+judge_replay(kind, items_path, document_text) with a rubric of their own per
+kind (REPLAY_RUBRICS: judge/replay-rubric.md for replay-review,
+judge/replay-fix-rubric.md for replay-fix), their own argument template
+REPLAY_ARGV (JUDGE_ARGV with the per-call budget REPLAY_CAP_USD) and the same
+model and checks; the request holds the kind's rubric, the kind's question,
+the items' ids and sentences and the document, nothing else.
+replay_pins(repo, items_path) is what a replay records, with the rubric of the
+items file's kind. The existing kinds, their rubric, argument template and pins are
 unchanged by them.
 
 validate judges every reference document (refs/<name>.md, its expected
@@ -601,6 +603,14 @@ def ask(request, check, convert, cap, argv, text, other_count):
 REPLAY_KINDS = ("replay-review", "replay-fix")
 REPLAY_CAP_USD = Fraction(3, 10)
 REPLAY_RUBRIC_REL = os.path.join("tests", "evals", "judge", "replay-rubric.md")
+# The fix kind has a rubric of its own that describes only its own answer fields: one rubric for
+# both kinds made the judge answer a fix in the review kind's format, then correct itself in a
+# second object, which the strict parser refuses. The review kind keeps replay-rubric.md.
+REPLAY_FIX_RUBRIC_REL = os.path.join("tests", "evals", "judge", "replay-fix-rubric.md")
+REPLAY_RUBRICS = {
+    "replay-review": REPLAY_RUBRIC_REL,
+    "replay-fix": REPLAY_FIX_RUBRIC_REL,
+}
 
 REPLAY_QUESTIONS = {
     "replay-review": "Does the report raise this, as a finding of any severity, as something wrong with the work?",
@@ -635,14 +645,29 @@ def replay_argv_sha256():
     return sha256_text(json.dumps(REPLAY_ARGV, separators=(",", ":"), ensure_ascii=False))
 
 
-def replay_pins(repo, items_path):
-    """What a replay judging records: the judge model and the sha256 of the replay rubric, of the
-    replay argument template and of the items file given."""
-    rubric = os.path.join(repo, REPLAY_RUBRIC_REL)
-    if not os.path.isfile(rubric):
-        raise JudgeError("no replay rubric at %s" % rubric)
+def items_file_kind(items_path):
+    """The kind an items file names (None when it names none); JudgeError when it does not parse."""
+    try:
+        with open(items_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise JudgeError("%s does not parse: %s" % (items_path, e))
+    return data.get("kind") if isinstance(data, dict) else None
+
+
+def replay_pins(repo, items_path, kind=None):
+    """What a replay judging records: the judge model and the sha256 of the kind's replay rubric, of
+    the replay argument template and of the items file given. kind: the replay kind, by default the
+    one the items file names."""
     if not os.path.isfile(items_path):
         raise JudgeError("no items file at %s" % items_path)
+    if kind is None:
+        kind = items_file_kind(items_path)
+    if kind not in REPLAY_KINDS:
+        raise JudgeError("%s: not a replay kind %r (one of %s)" % (items_path, kind, ", ".join(REPLAY_KINDS)))
+    rubric = os.path.join(repo, REPLAY_RUBRICS[kind])
+    if not os.path.isfile(rubric):
+        raise JudgeError("no replay rubric at %s" % rubric)
     return {
         "model": MODEL,
         "rubric_sha256": sha256_file(rubric),
@@ -677,7 +702,7 @@ def load_replay_items(kind, items_path):
 
 
 def build_replay_request(kind, rubric, document_text, items):
-    """The replay request: the rubric, the kind's question, the items' ids and sentences and the
+    """The replay request: the kind's rubric, the kind's question, the items' ids and sentences and the
     document, nothing else (no kind, spec, plan, case id or label)."""
     return {
         "question": REPLAY_QUESTIONS[kind],
@@ -764,7 +789,7 @@ def judge_replay(kind, items_path, document_text):
     "other_count" null. A call whose cost cannot be read is charged REPLAY_CAP_USD.
     """
     items = load_replay_items(kind, items_path)
-    request = build_replay_request(kind, read_text(os.path.join(DEFAULT_REPO, REPLAY_RUBRIC_REL)),
+    request = build_replay_request(kind, read_text(os.path.join(DEFAULT_REPO, REPLAY_RUBRICS[kind])),
                                    document_text, items)
     return ask(request, lambda a: check_replay_answer(a, kind, items, document_text, MODEL),
                lambda a: replay_answers_by_id(a, kind), REPLAY_CAP_USD, REPLAY_ARGV, replay_prompt_text,

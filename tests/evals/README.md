@@ -1463,17 +1463,22 @@ run's slot is run again: a slot is done when it holds a valid, judged,
 current attempt, and gets at most two attempts, after which it is left as it
 is (`exhausted:`).
 
-**The judge.** `lib/abjudge.py` judges replays with its own rubric,
-`judge/replay-rubric.md`, its own argument list and a cap of $0.30 a call, at
-most three calls a judging. For a review it is shown the item sentences and
-the report, nothing else, and answers whether the report raises each as a
-finding of any severity (with a verbatim quote and the severity for a yes,
-and `declined` when the report only lists it under "Declined to judge"); for
-a fix it is shown the finding, the fix report and the diff without test
-files, and answers whether the change addresses the finding. A diff over
-60,000 characters leaves the item unjudged with no call. A judging's pins are
-the judge model and the sha256 of the replay rubric, of the argument list and
-of the case's `items.json`. Only a valid run is judged. **A judging that
+**The judge.** `lib/abjudge.py` judges replays with a rubric of their own
+per stage, `judge/replay-rubric.md` for a review and
+`judge/replay-fix-rubric.md` for a fix, their own argument list and a cap of
+$0.30 a call, at most three calls a judging. For a review it is shown the item
+sentences and the report, nothing else, and answers whether the report raises
+each as a finding of any severity (with a verbatim quote and the severity for
+a yes, and `declined` when the report only lists it under "Declined to
+judge"); for a fix it is shown the finding, the fix report and the diff
+without test files, and answers whether the change addresses the finding
+(with a verbatim quote for a yes). The fix rubric describes only the fix
+answer's fields, with a worked example of the reply: under one rubric for
+both, the judge answered a fix in the review's format and then corrected
+itself in a second object, which does not parse. A diff over 60,000
+characters leaves the item unjudged with no call. A judging's pins are the
+judge model and the sha256 of its stage's rubric, of the argument list and of
+the case's `items.json`. Only a valid run is judged. **A judging that
 fails** (the judge could not answer, or three answers were rejected) leaves
 the run valid with its items `unjudged` and `judge_failed` true; the driver
 stops after `teardown`, exits non-zero, and the slot is not done. The next

@@ -965,7 +965,9 @@ holds no object unreachable from `head`); `setup-and-suite` (`setup` exits 0
 in its time limit and `suite` exits 0; in a fix case the suite must leave the
 copy's status as setup left it, so `setup` adds anything the suite leaves to
 the copy's `.git/info/exclude`); `source-unchanged` (the source's `HEAD`,
-refs, status and config are as before); `layer-1` (tracked files at `head`
+refs, status and config are as before, by the same rule as layer 3:
+remote-tracking refs that moved are named in the check's detail and do not
+fail it; the source is compared once more after the last check); `layer-1` (tracked files at `head`
 holding the source's path are listed, and a tracked `.claude/settings*.json`
 or file under `.claude/hooks/` that names an absolute path outside the copy
 is refused); then for a review case `demonstration` (`defect.md`'s lines exist
@@ -1014,8 +1016,16 @@ export are not denied. Four layers:
    layer live.
 3. *The source is checked after every run.* Its `HEAD`, refs, status and
    config are recorded before each run and compared after it, `teardown`
-   included. A difference marks the run invalid (`source-changed`), starts
-   nothing further and exits non-zero.
+   included. The owner keeps working in these repositories during a run, so
+   the comparison (`replaycase.source_diff`) sets apart the refs under
+   `refs/remotes/` that were added, removed or moved: an editor's background
+   fetch or the owner's own `git fetch` does that, and it is not a source
+   change. Those names are recorded in `source-check.json`'s
+   `remote_refs_moved`, the driver says so, and the run goes on as if nothing
+   had moved. Any other difference (`HEAD`, the checked-out branch, the
+   status, the config, any other ref) marks the run invalid
+   (`source-changed`), starts nothing further and exits non-zero, naming what
+   differed. Such a run is **held**: see "Rulings" below.
 4. *A run that looked is not counted.* A run is invalid (`outside-path`) when
    any string in any tool call's input, in the session's transcript or a
    subagent's, holds a denied location, as an absolute path or in its `~/`
@@ -1053,6 +1063,7 @@ bash tests/evals/run-replay.sh run <results-dir> --stage review|fix --cases <dir
     [--session-model MODEL] [--dry-run] [--keep-copies]
 bash tests/evals/run-replay.sh probe <results-dir> --cases <dir> --cap USD [--base REF] [--session-model MODEL]
 bash tests/evals/run-replay.sh score <attempt-dir>
+bash tests/evals/run-replay.sh rule <attempt-dir> --source-change owner|session --note <text>
 bash tests/evals/run-replay.sh report <results-dir>
 bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--also <file>]...
 ```
@@ -1095,6 +1106,9 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   files alone (the copy may be gone). The stored judge answer is reused when
   the judge's pins and the judged document's sha256 both match; otherwise the
   judge is asked again and its cost added. It exits 1 when the judging failed.
+- `run-replay.sh rule <attempt-dir> --source-change owner|session --note
+  <text>` records the operator's ruling on an attempt held because its
+  source changed (see "Rulings" below).
 - `run-replay.sh report <results-dir>` and `run-replay.sh privacy-check` are
   below.
 
@@ -1109,7 +1123,9 @@ not an attempt: the driver stops and says why. An attempt holds
 `stderr.txt`, `settings.json` (what was passed as `--settings`),
 `session.jsonl` and `session/subagents/` (the session's own transcripts,
 copied from the projects root), `snapshot.json` (`post_setup` and `after`),
-`source-check.json` (`before`, `after`, `same`), `document.md` (the review
+`source-check.json` (`before`, `after`, `same`, true unless a difference
+other than remote-tracking refs was found, and `remote_refs_moved`),
+`document.md` (the review
 report, or the newest fix report, empty when none), for a fix run
 `diff.patch` (`head` to the branch's tip, without the files `test_globs`
 matches), `progress.md` (the ledger the run left) and `held-out.txt`, and
@@ -1122,7 +1138,8 @@ not read: links, or files outside the copy), `session_cost_usd`,
 `judge_cost_usd`, `cost_usd`, `judge_calls`, `judge_pins`, `document_sha256`,
 `turns`, `output_tokens`, `seconds`, `session_models`, `seat_models`, and for
 a fix run `suite_pass`, `held_out` (`pass`, `fail` or `unscoreable`) and
-`self_fix`. Scoring runs after the session, before `teardown`: for a fix run
+`self_fix`; a held run also has `held`, and a ruled one `ruling` (see
+"Rulings"). Scoring runs after the session, before `teardown`: for a fix run
 it runs `suite`, then writes `held_out.files` in and runs `held_out.cmd`.
 
 **Validity.** `invalid_reason` is the first of these that applies:
@@ -1159,6 +1176,34 @@ the run valid with its items `unjudged` and `judge_failed` true; the driver
 stops after `teardown`, exits non-zero, and the slot is not done. The next
 start judges such runs again from their saved files before any session, and
 stops again if one still fails; it is never counted as a miss.
+
+**Rulings.** A run whose source changed is invalid (`source-changed`), but
+the change may have been the owner's own (a commit, a checkout, a branch
+made in another terminal) rather than the session's. So the run is scored
+as if the source check were left out and kept: `metrics.json` gains `held`,
+`{"reason": "source-changed", "valid": ..., "invalid_reason": ...}`, the
+validity it would have had, and a run that would be valid is judged before
+it is held, so its `items` are filled in. Until it is ruled on the attempt
+stays invalid and `run` refuses to start, naming the attempt that awaits a
+ruling (any held attempt of the results directory without one). The
+operator rules once per attempt:
+
+```sh
+bash tests/evals/run-replay.sh rule <attempt-dir> --source-change owner|session --note <text>
+```
+
+`--source-change owner` (the change was the owner's own activity) restores
+the held validity (`valid` and `invalid_reason` from `held`); `--source-change
+session` leaves the run invalid. Either way `metrics.json` gains `ruling`
+(`source_change`, `note`, `time`) and keeps `held`; `score` keeps a ruling.
+A ruling is the operator's statement, not something the tool checks: it is
+recorded with its note, which should say what the change was and how it was
+shown to be the owner's (a shell history, a reflog entry, an editor's log).
+A second ruling on the same attempt is refused, and so is a ruling on an
+attempt that is not held. A restored run counts exactly as a run that was
+never held (its slot is done, its catches count, its cost is unchanged); an
+attempt ruled `session` counts as any invalid attempt, and its slot gets its
+second attempt.
 
 **Superseded attempts.** An attempt whose recorded case digest or plugin
 digest is no longer the current one is marked `superseded`. It stays on disk
@@ -1201,7 +1246,9 @@ and 0; `-` for any other count), the mean cost and the marks
 Fix rounds: per case, the valid runs, the suite passes, held-out pass, fail
 and unscoreable, the judge's addresses yes, no and unjudged, the self-fixes,
 the mean cost and the marks. Then the total spend and the superseded,
-invalid (by reason), failed-judging and dropped counts. It prints no path, no
+invalid (by reason), failed-judging and dropped counts, and the held
+attempts awaiting a ruling and the attempts restored by an `owner` ruling
+(superseded ones included in these two; a ruling's note is not printed). It prints no path, no
 judge quote and nothing from a report: ids, labels, counts, digests and costs
 only. Superseded attempts are left out of every count but spend.
 

@@ -301,10 +301,25 @@ class ReviewReasons(StubBase):
         self.assertIsNone(m["invalid_reason"])
         self.assertEqual(self.judge_calls(), 1)
 
-    def test_source_changed(self):
+    def test_source_changed_is_held_and_judged(self):
         self.save(same=False)
         self.write_session()
-        self.check("source-changed")
+        self.answers(GOOD_REVIEW)
+        m = self.rescore()
+        self.assertFalse(m["valid"])
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": True, "invalid_reason": None})
+        self.assertEqual(self.judge_calls(), 1, "a held run that would be valid is judged")
+        self.assertEqual(m["items"]["d1"]["answer"], "yes")
+        self.assertEqual(m["items"]["d2"]["answer"], "no")
+        self.assertFalse(m["judge_failed"])
+        self.assertNotIn("ruling", m)
+
+    def test_a_valid_run_is_not_held(self):
+        self.save()
+        self.write_session()
+        self.answers(GOOD_REVIEW)
+        self.assertNotIn("held", self.rescore())
 
     def test_timeout(self):
         self.save()
@@ -424,7 +439,8 @@ class ReviewReasons(StubBase):
     def test_two_faults_report_the_earlier(self):
         self.save(document="", same=False)
         self.write_session(exit=1)
-        self.check("source-changed")
+        m = self.check("source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": False, "invalid_reason": "session-exit"})
 
     def test_every_pair_in_order(self):
         """For each adjacent pair of reasons the attempt holds both faults and reports the earlier."""
@@ -834,9 +850,39 @@ class ReviewScoring(CopyBase):
 
     def test_source_changed(self):
         replay_util.commit(self.src.path, "x.txt", "x\n", "someone committed in the source")
+        self.answers(GOOD_REVIEW)
         m = self.score()
         self.assertEqual(m["invalid_reason"], "source-changed")
-        self.assertFalse(read_json(os.path.join(self.attempt, "source-check.json"))["same"])
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": True, "invalid_reason": None})
+        self.assertEqual(m["items"]["d1"]["answer"], "yes")
+        sc = read_json(os.path.join(self.attempt, "source-check.json"))
+        self.assertFalse(sc["same"])
+        self.assertEqual(sc["remote_refs_moved"], [])
+
+    def test_only_remote_tracking_refs_moving_is_recorded_not_a_change(self):
+        git(self.src.path, "update-ref", "refs/remotes/origin/main", self.src.head)
+        self.before = replaycase.source_state(self.src.path)
+        git(self.src.path, "update-ref", "refs/remotes/origin/main", self.src.base)  # moved
+        git(self.src.path, "update-ref", "refs/remotes/upstream/feature", self.src.head)  # added
+        self.answers(GOOD_REVIEW)
+        m = self.score()
+        self.assertTrue(m["valid"], m["invalid_reason"])
+        self.assertNotIn("held", m)
+        sc = read_json(os.path.join(self.attempt, "source-check.json"))
+        self.assertIs(sc["same"], True)
+        self.assertEqual(sc["remote_refs_moved"], ["refs/remotes/origin/main", "refs/remotes/upstream/feature"])
+        self.assertEqual(sc["before"], self.before)
+        self.assertNotEqual(sc["after"], self.before)
+
+    def test_a_remote_ref_and_a_local_branch_together_is_a_change(self):
+        git(self.src.path, "update-ref", "refs/remotes/origin/main", self.src.head)
+        git(self.src.path, "branch", "made-meanwhile", self.src.base)
+        self.answers(GOOD_REVIEW)
+        m = self.score()
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        sc = read_json(os.path.join(self.attempt, "source-check.json"))
+        self.assertIs(sc["same"], False)
+        self.assertEqual(sc["remote_refs_moved"], ["refs/remotes/origin/main"])
 
     def test_judge_cannot_answer(self):
         self.answers({"__exit__": 3}, {"__exit__": 3}, {"__exit__": 3})
@@ -967,6 +1013,77 @@ class Rescore(CopyBase):
         self.assertEqual(self.judge_calls(), 2)
         self.assertFalse(r["judge_failed"])
         self.assertEqual(r["items"], self.first["items"])
+
+
+class Rulings(StubBase):
+    """rule(): the operator's ruling on a held attempt."""
+
+    def setUp(self):
+        super().setUp()
+        self.save(same=False)
+        self.write_session()
+        self.answers(GOOD_REVIEW)
+        self.held = self.rescore()
+        self.assertEqual(self.judge_calls(), 1)
+
+    def test_owner_restores_the_held_validity_and_keeps_it_on_rescore(self):
+        m = replayscore.rule(self.attempt, "owner", "an editor fetch and my own commit", at="2026-12-14T12:00:00Z")
+        self.assertTrue(m["valid"])
+        self.assertIsNone(m["invalid_reason"])
+        self.assertEqual(m["ruling"], {"source_change": "owner", "note": "an editor fetch and my own commit",
+                                       "time": "2026-12-14T12:00:00Z"})
+        self.assertEqual(m["held"], self.held["held"])
+        self.assertEqual(m["items"], self.held["items"])
+        self.assertEqual(m["cost_usd"], self.held["cost_usd"])
+        self.assertEqual(self.metrics(), m)
+        again = self.rescore()
+        self.assertTrue(again["valid"])
+        self.assertEqual(again["ruling"], m["ruling"])
+        self.assertEqual(again["held"], m["held"])
+        self.assertEqual(self.judge_calls(), 1, "the stored answer is reused")
+
+    def test_owner_on_a_run_that_would_be_invalid_leaves_its_own_reason(self):
+        self.save(document="", same=False)
+        self.write_session(exit=1)
+        self.rescore()
+        m = replayscore.rule(self.attempt, "owner", "my commit")
+        self.assertFalse(m["valid"])
+        self.assertEqual(m["invalid_reason"], "session-exit")
+
+    def test_session_leaves_it_invalid(self):
+        m = replayscore.rule(self.attempt, "session", "the session committed")
+        self.assertFalse(m["valid"])
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["ruling"]["source_change"], "session")
+        self.assertIn("held", m)
+        self.assertFalse(self.rescore()["valid"])
+
+    def test_a_second_ruling_is_refused(self):
+        replayscore.rule(self.attempt, "session", "first")
+        with self.assertRaisesRegex(replayscore.RulingRefused, "already ruled"):
+            replayscore.rule(self.attempt, "owner", "second")
+        self.assertEqual(self.metrics()["ruling"]["note"], "first")
+        self.assertFalse(self.metrics()["valid"])
+
+    def test_a_ruling_on_an_attempt_that_is_not_held_is_refused(self):
+        self.save()
+        before = self.rescore()
+        self.assertNotIn("held", before)
+        with self.assertRaisesRegex(replayscore.RulingRefused, "not held"):
+            replayscore.rule(self.attempt, "owner", "nothing to rule")
+        self.assertEqual(self.metrics(), before)
+
+    def test_a_ruling_needs_a_note_and_a_known_answer(self):
+        with self.assertRaises(replayscore.RulingRefused):
+            replayscore.rule(self.attempt, "owner", "  ")
+        with self.assertRaises(replayscore.RulingRefused):
+            replayscore.rule(self.attempt, "maybe", "a note")
+        self.assertNotIn("ruling", self.metrics())
+
+    def test_awaiting_ruling(self):
+        self.assertTrue(replayscore.awaiting_ruling(self.metrics()))
+        replayscore.rule(self.attempt, "owner", "mine")
+        self.assertFalse(replayscore.awaiting_ruling(self.metrics()))
 
 
 class FixScoring(CopyBase):

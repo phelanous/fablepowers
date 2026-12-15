@@ -25,6 +25,15 @@ snapshot.json, source-check.json, document.md, diff.patch and progress.md. The p
 the run cap are read from the results directory's experiment.json (three levels above the attempt)
 unless given. The first reason that applies is the invalid_reason, in the plan's order.
 
+The source check: score saves source-check.json as before, after (replaycase.source_state) and same,
+which is true unless replaycase.source_diff finds an `other` difference, with remote_refs_moved, the
+remote-tracking refs that moved meanwhile (the owner's fetches; not a source change). A run whose source
+changed is invalid (source-changed) and held: metrics.json gains held {"reason": "source-changed", "valid",
+"invalid_reason"}, the validity it would have had with the source check left out, and a held run that would
+be valid is judged, so its items are filled in. rule(attempt_dir, "owner"|"session", note) records the
+operator's ruling on a held attempt (once): owner restores the held validity, session leaves it invalid;
+rescore keeps a ruling and applies it again.
+
 A judging that fails (abjudge's cannot_answer, or three rejected answers) leaves the run valid with its
 items unjudged and judge_failed true; the driver stops on it. A fix whose diff alone is over
 DIFF_LIMIT characters is unjudged with no judge call, and that is not a judging failure.
@@ -54,6 +63,8 @@ WORKSPACE = ".fablepowers/"
 REVIEW_REPORT = "reports/review-integration.md"
 FIX_REPORT_GLOB = "reports/integration-fix*.md"
 BUDGET_SUBTYPE = "error_max_budget_usd"
+HELD_REASON = "source-changed"
+RULING_OWNER, RULING_SESSION = "owner", "session"
 
 REASONS_COMMON = ("source-changed", "timeout", "session-exit", "over-cap", "no-transcript", "session-model",
                   "seat-model", "outside-path")
@@ -418,8 +429,8 @@ def judged_document(stage, attempt_dir):
     return doc.rstrip("\n") + "\n\n" + diff, diff
 
 
-def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy=None):
-    """(invalid_reason or None, untracked_left, self_fix)."""
+def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy=None, source_check=True):
+    """(invalid_reason or None, untracked_left, self_fix); source_check=False leaves the source check out."""
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
     snap = _read_json(os.path.join(attempt_dir, "snapshot.json")) or {}
     post, after = snap.get("post_setup") or {}, snap.get("after") or {}
@@ -432,7 +443,7 @@ def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy
     self_fix = new_commit and not measures["implementer_dispatched"]
     untracked = []
     checks = [
-        ("source-changed", src.get("same") is not True),
+        ("source-changed", source_check and src.get("same") is not True),
         ("timeout", attempt.get("timed_out") is True),
         ("session-exit", attempt.get("exit") != 0
          or (result.get("subtype") != BUDGET_SUBTYPE and (result.get("subtype") != "success"
@@ -492,6 +503,12 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
     meas = session_measures(attempt_dir, case.stage)
     reason, untracked, self_fix = _invalid_reason(case, attempt_dir, locations, meas, run_cap, model, copy)
+    held = None
+    judged_reason = reason
+    if reason == HELD_REASON:
+        judged_reason, untracked, self_fix = _invalid_reason(case, attempt_dir, locations, meas, run_cap, model,
+                                                             copy, source_check=False)
+        held = {"reason": HELD_REASON, "valid": judged_reason is None, "invalid_reason": judged_reason}
     ids = _items(case)
     document, diff = judged_document(case.stage, attempt_dir)
     doc_sha = _sha256(document)
@@ -499,7 +516,7 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
     judge_cost = _number(stored.get("judge_cost_usd")) or 0.0
     judge_calls = _count(stored.get("judge_calls")) or 0
     items, judge_failed, pins = _unjudged(case.stage, ids), False, None
-    if reason is None:
+    if judged_reason is None:  # a held run that would be valid is judged too
         pins = abjudge.replay_pins(abjudge.DEFAULT_REPO, items_path)
         if diff is not None and len(diff) > DIFF_LIMIT:
             pass  # too large to judge: unjudged, no call, not a failure
@@ -535,6 +552,13 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
         m["suite_pass"] = kept.get("suite_pass")
         m["held_out"] = kept.get("held_out")
         m["self_fix"] = self_fix
+    if held is not None:
+        m["held"] = held
+    ruling = stored.get("ruling")
+    if isinstance(ruling, dict):
+        m["ruling"] = ruling
+        if held is not None and ruling.get("source_change") == RULING_OWNER:
+            m["valid"], m["invalid_reason"] = held["valid"], held["invalid_reason"]
     return m
 
 
@@ -624,8 +648,10 @@ def score(case, copy, attempt_dir, source_before, tool_repo, env=None, post_setu
     after = replaycase.snapshot(copy)
     _write_json(snap_path, {"post_setup": post_setup, "after": after})
     src_after = replaycase.source_state(case.source)
+    diff = replaycase.source_diff(source_before, src_after)
     _write_json(os.path.join(attempt_dir, "source-check.json"),
-                {"before": source_before, "after": src_after, "same": source_before == src_after})
+                {"before": source_before, "after": src_after, "same": not diff["other"],
+                 "remote_refs_moved": diff["remote_refs"]})
     key = replaycase.workspace_key(case)
     workspace = os.path.join(copy, ".fablepowers", key)
     refused = []
@@ -672,3 +698,43 @@ def rescore(attempt_dir, tool_repo=None, run_cap=None, model=None):
     m = evaluate(case, attempt_dir, locations, kept=kept, stored=stored, run_cap=run_cap, model=model)
     _write_json(os.path.join(attempt_dir, "metrics.json"), m)
     return m
+
+
+class RulingRefused(Exception):
+    """A ruling that cannot be given; the message says why."""
+
+
+def rule(attempt_dir, source_change, note, at=None):
+    """Record the operator's ruling on a held attempt (one whose source changed during its run).
+
+    source_change "owner" (the change was the owner's own activity) restores the held validity (valid and
+    invalid_reason from `held`); "session" leaves the attempt invalid. Either way metrics.json gains
+    ruling {"source_change", "note", "time"} and keeps `held`. Refused for an attempt that is not held, one
+    already ruled on, or an empty note. Writes metrics.json and returns it."""
+    if source_change not in (RULING_OWNER, RULING_SESSION):
+        raise RulingRefused("--source-change is owner or session, not %r" % (source_change,))
+    if not isinstance(note, str) or not note.strip():
+        raise RulingRefused("a ruling needs a --note saying what the change was")
+    path = os.path.join(attempt_dir, "metrics.json")
+    m = _read_json(path)
+    if not isinstance(m, dict):
+        raise RulingRefused("%s has no metrics.json" % attempt_dir)
+    if "ruling" in m:
+        r = m["ruling"] if isinstance(m["ruling"], dict) else {}
+        raise RulingRefused("%s was already ruled on (%s, at %s); a ruling is not given twice"
+                            % (attempt_dir, r.get("source_change"), r.get("time")))
+    held = m.get("held")
+    if not isinstance(held, dict) or held.get("reason") != HELD_REASON:
+        raise RulingRefused("%s is not held (its source did not change during the run); there is nothing to rule on"
+                            % attempt_dir)
+    m["ruling"] = {"source_change": source_change, "note": note,
+                   "time": at or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if source_change == RULING_OWNER:
+        m["valid"], m["invalid_reason"] = held.get("valid") is True, held.get("invalid_reason")
+    _write_json(path, m)
+    return m
+
+
+def awaiting_ruling(metrics):
+    """True when an attempt's metrics are held and carry no ruling."""
+    return (isinstance(metrics, dict) and isinstance(metrics.get("held"), dict) and "ruling" not in metrics)

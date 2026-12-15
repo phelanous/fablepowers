@@ -544,6 +544,33 @@ class SourceChange(Base):
         self.assertEqual(self.failed(r), "source-unchanged")
         self.assertIn("refs/tags/planted-by-demo", r["checks"][-1]["detail"])
 
+    def test_only_a_remote_tracking_ref_moving_passes_the_source_checks(self):
+        # a fetch by the owner in another worktree, during the suite and again during the demonstration
+        setup = "git -C %s update-ref refs/remotes/origin/main %s" % (self.src.path, self.src.head)
+        demo = ('Demo: ["sh", "-c", "git -C %s update-ref refs/remotes/origin/other %s; exit 3"]\nExpect-exit: 3'
+                % (self.src.path, self.src.base))
+        r = self.admit(self.make_case(setup=setup, demo=demo))
+        self.assertTrue(r["admitted"], r)
+        source = [c for c in r["checks"] if c["name"] == "source-unchanged"]
+        self.assertEqual(len(source), 1, r["checks"])
+        self.assertTrue(source[0]["ok"])
+        self.assertIn("refs/remotes/origin/main", source[0]["detail"])
+
+    def test_a_local_branch_added_during_admission_fails_check_4(self):
+        r = self.admit(self.make_case(setup="git -C %s update-ref refs/remotes/origin/main %s; git -C %s branch "
+                                            "added-by-setup %s" % (self.src.path, self.src.head, self.src.path,
+                                                                   self.src.base)))
+        self.assert_refused(r, "source-unchanged", "refs/heads/added-by-setup added")
+        self.assertNotIn("refs/remotes/origin/main", r["checks"][-1]["detail"])
+
+    def test_a_local_branch_added_after_check_4_is_caught_at_the_end(self):
+        demo = ('Demo: ["sh", "-c", "git -C %s branch added-by-demo %s; exit 3"]\nExpect-exit: 3'
+                % (self.src.path, self.src.base))
+        r = self.admit(self.make_case(demo=demo))
+        self.assertFalse(r["admitted"])
+        self.assertEqual(self.failed(r), "source-unchanged")
+        self.assertIn("refs/heads/added-by-demo added", r["checks"][-1]["detail"])
+
 
 class ReadAdmission(Base):
     def test_a_changed_case_file_is_not_admitted(self):

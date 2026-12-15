@@ -193,6 +193,57 @@ class CopyTests(Base):
         self.assertIn("?? x.txt", replaycase.snapshot(dest)["status"])
 
 
+class SourceDiffTests(Base):
+    """source_diff: refs under refs/remotes/ apart (the owner's fetches), every other difference in `other`."""
+
+    def setUp(self):
+        super().setUp()
+        s = self.src
+        git(s.path, "update-ref", "refs/remotes/origin/main", s.base)
+        git(s.path, "update-ref", "refs/remotes/origin/feature", s.head)
+        self.before = replaycase.source_state(s.path)
+
+    def diff(self):
+        return replaycase.source_diff(self.before, replaycase.source_state(self.src.path))
+
+    def test_unchanged_is_both_empty(self):
+        self.assertEqual(self.diff(), {"remote_refs": [], "other": []})
+
+    def test_remote_refs_moved_added_and_removed(self):
+        s = self.src
+        git(s.path, "update-ref", "refs/remotes/origin/main", s.later[0])  # moved
+        git(s.path, "update-ref", "refs/remotes/origin/new", s.second)  # added
+        git(s.path, "update-ref", "-d", "refs/remotes/origin/feature")  # removed
+        self.assertEqual(self.diff(), {"remote_refs": ["refs/remotes/origin/feature", "refs/remotes/origin/main",
+                                                       "refs/remotes/origin/new"], "other": []})
+
+    def test_each_other_change_goes_to_other(self):
+        s = self.src
+        cases = {
+            "a new local branch": (lambda: git(s.path, "branch", "extra", s.base), ["refs/heads/extra added"]),
+            "a moved tag": (lambda: git(s.path, "tag", "-f", "-a", "v1", "-m", "moved", s.base),
+                            ["refs/tags/v1 moved"]),
+            "a changed HEAD": (lambda: git(s.path, "checkout", "-q", "--detach", s.head),
+                               ["HEAD", "the checked-out branch"]),
+            "a status change": (lambda: write(os.path.join(s.path, "new.txt"), "x\n"), ["the status"]),
+            "a config change": (lambda: git(s.path, "config", "--local", "replay.test", "1"), ["the config"]),
+        }
+        for what, (change, want) in cases.items():
+            with self.subTest(what):
+                change()
+                got = self.diff()
+                self.assertEqual(got["remote_refs"], [], what)
+                self.assertEqual(got["other"], want, what)
+                self.before = replaycase.source_state(s.path)
+
+    def test_remote_and_other_together(self):
+        s = self.src
+        git(s.path, "update-ref", "refs/remotes/origin/main", s.later[0])
+        git(s.path, "branch", "extra", s.base)
+        self.assertEqual(self.diff(), {"remote_refs": ["refs/remotes/origin/main"],
+                                       "other": ["refs/heads/extra added"]})
+
+
 class RewriteTests(Base):
     def test_rewrite_counts_and_longest_first(self):
         s, copy = self.src, "/copies/run/r-A1-s1-a1"

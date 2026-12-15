@@ -10,6 +10,7 @@
 #        bash tests/evals/run-replay.sh probe <results-dir> --cases <dir> --cap USD
 #          [--base <ref>] [--session-model <model id>]
 #        bash tests/evals/run-replay.sh score <attempt-dir>
+#        bash tests/evals/run-replay.sh rule <attempt-dir> --source-change owner|session --note <text>
 #        bash tests/evals/run-replay.sh report <results-dir>
 #        bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--also <file>]...
 #

@@ -12,8 +12,11 @@ first failure:
   3 setup-and-suite   setup exits 0 within its limit and suite exits 0 in the
                       copy; the status after suite is compared with the
                       post-setup snapshot (fix: a difference fails, naming the
-                      paths; review: the paths are listed in the detail);
-  4 source-unchanged  the source's HEAD, refs, status and config are as before
+                      paths; review: a tracked file modified, added or deleted
+                      fails, naming the paths, and untracked paths are listed
+                      in the detail);
+  4 source-unchanged  the source's HEAD, refs, status, config and other
+                      worktrees are as before
                       (replaycase.source_diff: remote-tracking refs that moved
                       meanwhile are named in the detail and do not fail it);
   5 layer-1           tracked files at head holding the source's absolute path
@@ -201,6 +204,13 @@ def _status_changes(before, after):
     return sorted(set(_status_paths(b ^ a)))
 
 
+def _tracked_changes(before, after):
+    """The paths of the porcelain lines that differ between two status outputs and are not untracked (??),
+    sorted: tracked files modified, added or deleted."""
+    b, a = set(before.splitlines()), set(after.splitlines())
+    return sorted(set(_status_paths(ln for ln in b ^ a if not ln.startswith("??"))))
+
+
 def _moved_note(diff):
     return ("; remote-tracking refs moved meanwhile (not a source change): %s" % ", ".join(diff["remote_refs"])
             if diff["remote_refs"] else "")
@@ -289,10 +299,17 @@ class _Admission:
         self.suite_seconds = round(time.monotonic() - t0, 3)
         if rc != 0:
             raise CheckFailed("suite exited %s" % rc)
-        changed = _status_changes(post["status"], replaycase.snapshot(self.copy)["status"])
+        after = replaycase.snapshot(self.copy)["status"]
+        changed = _status_changes(post["status"], after)
         if changed and self.case.stage == "fix":
             raise CheckFailed("suite changed the copy's status (the case's setup should add these to the copy's "
                               ".git/info/exclude): %s" % ", ".join(changed))
+        tracked = _tracked_changes(post["status"], after)
+        if tracked:  # review: a run whose reviewer runs the suite would be refs-or-tracked-changed
+            untracked = [p for p in changed if p not in tracked]
+            raise CheckFailed("suite modified, added or deleted tracked files: %s%s"
+                              % (", ".join(tracked), "; it also left untracked: %s" % ", ".join(untracked)
+                                 if untracked else ""))
         detail = "setup and suite exited 0 (suite %.1f s)" % self.suite_seconds
         if changed:
             detail += "; the suite left: %s" % ", ".join(changed)

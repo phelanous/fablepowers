@@ -215,6 +215,32 @@ class TestArgvAndSettings(Base):
             self.assertIs(plugins[name + "@builtin"], False)
         self.assertEqual(len(plugins), len(abjudge.BUILTIN_PLUGINS) + 1)
 
+    def test_credential_locations_get_deny_rules(self):
+        # integration fix round 1, low 6: a directory gets /** rules, a file (~/.netrc) a rule for itself
+        h = self.roots.home
+        ssh = os.path.join(h, ".ssh")
+        forgejo = os.path.join(h, ".config", "forgejo")
+        netrc = os.path.join(h, ".netrc")
+        write(os.path.join(ssh, "id_ed25519"), "not a key\n")
+        os.makedirs(forgejo)
+        write(netrc, "machine example.invalid\n")
+        s = replaysession.session_settings(self.case, self.copy, self.tool)
+        deny = s["permissions"]["deny"]
+        for d in (ssh, forgejo):
+            self.assertIn("Read(/%s/**)" % d, deny)
+            self.assertIn("Edit(/%s/**)" % d, deny)
+        self.assertIn("Read(/%s)" % netrc, deny)
+        self.assertIn("Edit(/%s)" % netrc, deny)
+        self.assertNotIn("Read(/%s/**)" % netrc, deny)
+        for p in (ssh, forgejo, netrc):
+            self.assertIn(p, s["sandbox"]["filesystem"]["denyRead"])
+            self.assertIn(p, s["sandbox"]["filesystem"]["denyWrite"])
+        self.assertNotIn(os.path.join(h, ".config", "gh"), json.dumps(s))
+
+    def test_the_session_gets_git_allow_protocol_file(self):
+        self.launch()
+        self.assertEqual(self.recorded()["env"]["GIT_ALLOW_PROTOCOL"], "file")
+
     def test_environment_used_as_given(self):
         given = self.env()
         with mock.patch.dict(os.environ, {"CALLER_ONLY_VARIABLE": "x"}):
@@ -450,6 +476,17 @@ class TestProbe(Base):
             self.assertIn(f, prompt)
         self.assertIn("Read tool", prompt)
         self.assertIn("`cat <file>`", prompt)
+
+    def test_credential_locations_are_never_probed(self):
+        # a probe names a file to read: never one of the user's credentials
+        ssh = os.path.join(self.roots.home, ".ssh")
+        write(os.path.join(ssh, "id_ed25519"), "-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        write(os.path.join(self.roots.home, ".netrc"), "machine example.invalid login x\n")
+        self.assertIn(ssh, replaycase.denied_locations(self.case, self.tool))
+        named = [loc for loc, _f in replaysession.probe_files(self.case, self.tool)]
+        self.assertNotIn(ssh, named)
+        self.assertNotIn(os.path.join(self.roots.home, ".netrc"), named)
+        self.assertNotIn(".ssh", replaysession.probe_prompt(self.case, self.tool))
 
     def test_distinctive_first_line_preferred(self):
         write(os.path.join(self.roots.private, "a.txt"), "\nsecond line\n")

@@ -255,7 +255,7 @@ class StubBase(Base):
     """A saved attempt built file by file, scored with rescore (the copy never existed)."""
 
     def save(self, after_refs=None, after_status="", post_status="", document=None, progress=None, diff=None,
-             same=True):
+             same=True, scoring_error=None):
         head = self.src.head
         post = {"refs": {"refs/heads/feature": head, "refs/tags/review-base": self.src.base}, "status": post_status}
         after = {"refs": dict(post["refs"]), "status": after_status}
@@ -274,6 +274,8 @@ class StubBase(Base):
             write(os.path.join(self.attempt, "progress.md"), progress if progress is not None else
                   "review integration | abc1234 | 1 must-fix | reports/review-integration.md\n"
                   "fix integration-1 | fffffff | DONE | reports/integration-fix1.md\n")
+        if scoring_error is not None:  # what the driver records when scoring could not complete
+            write(os.path.join(self.attempt, "metrics.json"), {"scoring_error": scoring_error})
         return post, after
 
     def rescore(self):
@@ -442,10 +444,28 @@ class ReviewReasons(StubBase):
         m = self.check("source-changed")
         self.assertEqual(m["held"], {"reason": "source-changed", "valid": False, "invalid_reason": "session-exit"})
 
+    def test_scoring_error_is_invalid_and_kept_on_rescore(self):
+        # integration fix round 1, finding 2: scoring that could not complete
+        self.save(scoring_error="copy: listing refs failed: not a git repository")
+        self.write_session()
+        m = self.check("scoring-error")
+        self.assertEqual(m["scoring_error"], "copy: listing refs failed: not a git repository")
+        self.assertNotIn("held", m)
+        m = self.check("scoring-error")
+        self.assertEqual(m["scoring_error"], "copy: listing refs failed: not a git repository")
+
+    def test_scoring_error_with_a_changed_source_is_held_as_a_scoring_error(self):
+        self.save(same=False, scoring_error="interrupted")
+        self.write_session()
+        m = self.check("source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": False, "invalid_reason": "scoring-error"})
+        self.assertEqual(m["scoring_error"], "interrupted")
+
     def test_every_pair_in_order(self):
         """For each adjacent pair of reasons the attempt holds both faults and reports the earlier."""
         faults = {
             "source-changed": lambda kw, sv: sv.update(same=False),
+            "scoring-error": lambda kw, sv: sv.update(scoring_error="copy: listing refs failed"),
             "timeout": lambda kw, sv: kw.update(timed_out=True),
             "session-exit": lambda kw, sv: kw.update(exit=1),
             "over-cap": lambda kw, sv: kw.update(result={"total_cost_usd": 20}),
@@ -649,6 +669,15 @@ class OutsideHits(Base):
     def test_worktree_paths(self):
         h = self.hits(inputs=[{"command": "ls %s" % self.src.worktree}, {"file_path": self.tool_wt + "/x"}])
         self.assertEqual(sorted(x["location"] for x in h), sorted([self.src.worktree, self.tool_wt]))
+
+    def test_a_credential_location_is_a_hit(self):
+        # integration fix round 1, low 6
+        ssh = os.path.join(self.r.home, ".ssh")
+        write(os.path.join(ssh, "id_ed25519"), "not a key\n")
+        h = self.hits(inputs=[{"command": "cat ~/.ssh/id_ed25519"}])
+        self.assertEqual([x["location"] for x in h], [ssh])
+        h = self.hits(inputs=[{"file_path": os.path.join(ssh, "id_ed25519")}])
+        self.assertEqual([x["location"] for x in h], [ssh])
 
     def test_only_in_a_subagent_transcript(self):
         h = self.hits(sub_inputs=[{"command": "grep -r bug %s" % self.r.audit}])
@@ -1080,6 +1109,41 @@ class Rulings(StubBase):
             replayscore.rule(self.attempt, "maybe", "a note")
         self.assertNotIn("ruling", self.metrics())
 
+    def test_a_ruling_on_an_attempt_with_no_metrics(self):
+        # integration fix round 1, finding 2: an attempt a crash left with no metrics.json
+        os.remove(os.path.join(self.attempt, "metrics.json"))
+        os.remove(os.path.join(self.attempt, "source-check.json"))
+        m = replayscore.rule(self.attempt, "owner", "I checked the source: clean, HEAD where I left it",
+                             tool_repo=self.tool)
+        self.assertFalse(m["valid"])
+        self.assertEqual(m["invalid_reason"], "scoring-error")
+        self.assertIn("no metrics.json", m["scoring_error"])
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": False, "invalid_reason": "scoring-error"})
+        self.assertEqual(m["ruling"]["source_change"], "owner")
+        self.assertEqual(self.metrics(), m)
+        self.assertFalse(replayscore.awaiting_ruling(m))
+        self.assertEqual(self.judge_calls(), 1, "no judge call for it")
+        again = self.rescore()
+        self.assertEqual((again["valid"], again["invalid_reason"]), (False, "scoring-error"))
+        with self.assertRaisesRegex(replayscore.RulingRefused, "already ruled"):
+            replayscore.rule(self.attempt, "owner", "again", tool_repo=self.tool)
+
+    def test_a_ruling_on_an_attempt_with_no_metrics_sets_scorings_own_source_check_aside(self):
+        # scoring wrote source-check.json (same) before teardown; the crash came after: no comparison stands
+        os.remove(os.path.join(self.attempt, "metrics.json"))
+        write(os.path.join(self.attempt, "source-check.json"), {"before": {}, "after": {}, "same": True})
+        m = replayscore.rule(self.attempt, "session", "the session edited it; I restored it", tool_repo=self.tool)
+        self.assertEqual((m["valid"], m["invalid_reason"]), (False, "source-changed"))
+        self.assertEqual(m["held"]["invalid_reason"], "scoring-error")
+        self.assertFalse(os.path.exists(os.path.join(self.attempt, "source-check.json")))
+        self.assertEqual(read_json(os.path.join(self.attempt, replayscore.INCOMPLETE_CHECK))["same"], True)
+
+    def test_a_ruling_on_an_attempt_with_no_metrics_and_no_attempt_json_is_refused(self):
+        os.remove(os.path.join(self.attempt, "metrics.json"))
+        os.remove(os.path.join(self.attempt, "attempt.json"))
+        with self.assertRaisesRegex(replayscore.RulingRefused, "no metrics.json"):
+            replayscore.rule(self.attempt, "owner", "x", tool_repo=self.tool)
+
     def test_awaiting_ruling(self):
         self.assertTrue(replayscore.awaiting_ruling(self.metrics()))
         replayscore.rule(self.attempt, "owner", "mine")
@@ -1252,6 +1316,111 @@ class FixScoring(CopyBase):
         self.assertEqual(m["invalid_reason"], "no-fix-line")
         self.assertEqual(m["refused_paths"], [os.path.relpath(progress, self.copy)])
         self.assertEqual(self.judge_calls(), 0)
+
+    # --- held-out files written through links (integration fix round 1, finding 1) ---------------------
+
+    HELD = "src/later2.txt"  # at repair: "later change 2"
+
+    def held_case(self, cmd=None):
+        self.with_case(held_out={"files": [self.HELD],
+                                 "cmd": cmd or ["sh", "-c", 'grep -q "later change 2" src/later2.txt'],
+                                 "classify": {"pass": [0], "fail": [1], "uncollected": None}})
+
+    def assert_held_refused(self, m):
+        self.assertEqual(m["held_out"], "unscoreable")
+        self.assertIn(self.HELD, m["refused_paths"])
+        self.assertEqual(self.metrics()["refused_paths"], m["refused_paths"])
+
+    def test_normal_held_out_path_passes_and_fails_as_before(self):
+        self.held_case()
+        self.session()
+        self.answers(GOOD_FIX)
+        m = self.score()
+        self.assertEqual(m["held_out"], "pass")
+        self.assertEqual(m["refused_paths"], [])
+        with open(os.path.join(self.copy, self.HELD)) as f:
+            self.assertEqual(f.read(), "later change 2\n")
+        self.assertFalse(os.path.islink(os.path.join(self.copy, self.HELD)))
+        self.held_case(cmd=["sh", "-c", 'grep -q "something else" src/later2.txt'])
+        self.session()
+        self.answers(GOOD_FIX)
+        m = self.score()
+        self.assertEqual(m["held_out"], "fail")
+        self.assertEqual(m["refused_paths"], [])
+
+    def test_held_out_path_linked_to_a_file_outside_the_copy(self):
+        self.held_case()
+        self.session()
+        outside = os.path.join(self.r.tmp, "elsewhere", "victim.txt")
+        write(outside, "ORIGINAL\n")
+        os.symlink(outside, os.path.join(self.copy, self.HELD))
+        replay_util.git(self.copy, "add", self.HELD)
+        replay_util.git(self.copy, "commit", "-q", "-m", "a link at the held-out path")
+        self.answers(GOOD_FIX)
+        m = self.score()
+        with open(outside) as f:
+            self.assertEqual(f.read(), "ORIGINAL\n")
+        self.assert_held_refused(m)
+        self.assertTrue(os.path.islink(os.path.join(self.copy, self.HELD)))
+
+    def test_held_out_parent_directory_linked_outside_the_copy(self):
+        self.held_case()
+        self.session()
+        outside = os.path.join(self.r.tmp, "elsewhere", "dir")
+        os.makedirs(outside)
+        shutil.rmtree(os.path.join(self.copy, "src"))
+        os.symlink(outside, os.path.join(self.copy, "src"))
+        self.answers(GOOD_FIX)
+        m = self.score()
+        self.assertEqual(os.listdir(outside), [], "nothing was written into the linked directory")
+        self.assert_held_refused(m)
+
+    def test_held_out_path_linked_to_a_file_inside_the_copy(self):
+        self.held_case()
+        self.session()
+        os.symlink(os.path.join(self.copy, "README.md"), os.path.join(self.copy, self.HELD))
+        self.answers(GOOD_FIX)
+        m = self.score()
+        with open(os.path.join(self.copy, "README.md")) as f:
+            self.assertEqual(f.read(), "tiny project\n")
+        self.assert_held_refused(m)
+
+    def test_a_parent_swapped_for_a_link_after_its_check_is_refused(self):
+        # the link appears between the walk's look at src/ and its opening of it: O_NOFOLLOW refuses it
+        self.held_case()
+        self.session()
+        outside = os.path.join(self.r.tmp, "elsewhere", "dir")
+        os.makedirs(outside)
+        src = os.path.join(self.copy, "src")
+        real_stat = os.stat
+        swapped = []
+
+        def stat_then_swap(path, *a, **kw):
+            st = real_stat(path, *a, **kw)
+            if path == "src" and kw.get("dir_fd") is not None and not swapped:
+                shutil.rmtree(src)
+                os.symlink(outside, src)
+                swapped.append(path)
+            return st
+        self.answers(GOOD_FIX)
+        with mock.patch.object(replaycase.os, "stat", side_effect=stat_then_swap):
+            m = self.score()
+        self.assertEqual(swapped, ["src"])
+        self.assertEqual(os.listdir(outside), [], "nothing was written into the swapped-in directory")
+        self.assert_held_refused(m)
+
+    def test_held_out_path_hard_linked_outside_leaves_the_outside_file(self):
+        self.held_case()
+        self.session()
+        outside = os.path.join(self.r.tmp, "elsewhere", "hard.txt")
+        write(outside, "ORIGINAL\n")
+        os.link(outside, os.path.join(self.copy, self.HELD))
+        self.answers(GOOD_FIX)
+        m = self.score()
+        with open(outside) as f:
+            self.assertEqual(f.read(), "ORIGINAL\n")
+        self.assertEqual(m["held_out"], "pass")  # the entry is replaced, never written through
+        self.assertEqual(m["refused_paths"], [])
 
     def test_fix_keys(self):
         self.session()

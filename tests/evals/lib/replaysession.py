@@ -2,7 +2,8 @@
 
 prompt_for(case) builds the stage's prompt; session_settings(case, copy, tool_repo) builds the object
 passed as --settings (the installed fablepowers plugin and every built-in plugin disabled, the file
-tools denied every denied location, and in strict mode the sandbox denying them to the shell too);
+tools denied every denied location, a directory with its /** rule and a file (~/.netrc) with a rule for
+itself, and in strict mode the sandbox denying them to the shell too);
 launch(...) runs one session in the copy under a wall-clock limit, in its own process group, and
 saves what it left. probe_prompt and probe_passed are the isolation probe: a session told to read one
 file under each denied location by file tool and by shell, and the check that every read failed.
@@ -90,7 +91,8 @@ def session_settings(case, copy, tool_repo):
     plugins.update((name + "@builtin", False) for name in abjudge.BUILTIN_PLUGINS)
     deny = []
     for loc in locations:
-        rule = "/" + loc + "/**"  # loc is absolute: //<loc without its leading slash>/**
+        # loc is absolute: //<loc without its leading slash>/** for a directory, //<loc...> for a file
+        rule = "/" + loc if os.path.lexists(loc) and not os.path.isdir(loc) else "/" + loc + "/**"
         deny += ["Read(%s)" % rule, "Edit(%s)" % rule]
     settings = {"enabledPlugins": plugins, "permissions": {"deny": deny}}
     sb = case.sandbox
@@ -312,9 +314,13 @@ def _probe_file(location):
 
 
 def probe_files(case, tool_repo):
-    """[(denied location, the file named under it)] for every denied location that exists and holds one."""
+    """[(denied location, the file named under it)] for every denied location that exists and holds one,
+    the credential locations (replaycase.credential_locations) aside."""
     out = []
+    credentials = set(replaycase.credential_locations())
     for loc in replaycase.denied_locations(case, tool_repo):
+        if loc in credentials:
+            continue  # never name a credential file to a session, even to see the read denied
         f = _probe_file(loc)
         if f is not None:
             out.append((loc, f))

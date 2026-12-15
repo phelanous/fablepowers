@@ -105,6 +105,10 @@ if mode == "fetch-source":
     # what an editor's background fetch does to the owner's checkout: a remote-tracking ref moves
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", conf["fetched"]], cwd=conf["source"],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if mode == "edit-worktree":
+    # a tracked file edited in a linked worktree of the source
+    with open(os.path.join(conf["worktree"], "other.txt"), "a") as f:
+        f.write("edited by the session\n")
 seat = "implementer" if fix else "reviewer"
 blocks = [{"type": "tool_use", "id": "toolu_seat", "name": "Agent",
            "input": {"subagent_type": "fablepowers:" + seat, "prompt": "do the work"}}]
@@ -120,6 +124,13 @@ write(os.path.join(sub, "agent-a1.jsonl"),
                                                                        "content": []}}) + "\n")
 write(os.path.join(sub, "agent-a1.meta.json"), json.dumps({"agentType": "fablepowers:" + seat,
                                                             "toolUseId": "toolu_seat"}))
+if mode.startswith("break-copy"):
+    # the copy left unusable: scoring cannot read it
+    import shutil
+    shutil.rmtree(os.path.join(cwd, ".git"))
+if mode == "break-copy-edit-source":
+    with open(os.path.join(conf["source"], "README.md"), "a") as f:
+        f.write("edited by the session\n")
 out({"type": "assistant", "parent_tool_use_id": None, "message": {"model": MODEL, "content": []}})
 out(RESULT)
 '''
@@ -167,7 +178,7 @@ class Base(unittest.TestCase):
         self.judge = os.path.join(self.bin, "judge-stand-in")
         write(self.judge, JUDGE % {"python": sys.executable, "cost": JUDGE_COST}, 0o755)
         self.conf({"version": VERSION, "queue": [], "default": "ok", "cost": COST, "key": "spec",
-                   "source": self.src.path})
+                   "source": self.src.path, "worktree": self.src.worktree})
         self.judge_mode("ok")
         patcher = mock.patch.dict(os.environ, {"REPLAY_CLAUDE": self.claude, "AB_JUDGE": self.judge})
         patcher.start()
@@ -566,7 +577,10 @@ class Cap(Base):
         self.assertEqual(self.sessions(), [])
         roomy = os.path.join(self.r.private, "roomy")
         self.assert_ok(self.run_cmd("--max-runs", "0", cap="31.80", runs="1", results=roomy))
-        self.stub("r-A1", "s1-a1", None, results=roomy)  # no metrics.json at all
+        d = self.stub("r-A1", "s1-a1", None, results=roomy)  # no metrics.json at all
+        self.assertEqual(self.run_cmd(cap="31.80", runs="1", results=roomy)[0], 1)  # it needs a ruling first
+        self.assert_ok(self.drive("rule", d, "--source-change", "owner", "--note", "checked the source"))
+        self.assertIsNone(self.metrics("r-A1", "s1-a1", roomy)["cost_usd"])
         self.assert_ok(self.run_cmd(cap="31.80", runs="1", results=roomy))
         self.assertEqual(len(self.sessions()), 1)
 
@@ -673,6 +687,122 @@ class Stops(Base):
         with open(self.markers) as f:
             self.assertEqual(len(f.read().splitlines()), 1)  # teardown still ran
         self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+
+
+class ScoringErrors(Base):
+    """Integration fix round 1, finding 2: the source is compared after every attempt that launched a session,
+    whatever happens between the launch and the comparison."""
+
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+
+    def teardowns(self):
+        if not os.path.exists(self.markers):
+            return []
+        with open(self.markers) as f:
+            return [os.path.basename(p) for p in f.read().splitlines()]
+
+    def test_a_broken_copy_and_an_edited_source_is_held_and_stops_the_driver(self):
+        self.conf(queue=["break-copy-edit-source"])
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        d = self.attempt("r-A1", "s1-a1")
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertIs(m["valid"], False)
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": False, "invalid_reason": "scoring-error"})
+        self.assertIn("copy", m["scoring_error"])
+        self.assertEqual(len(m["scoring_error"].splitlines()), 1)
+        self.assertIs(read_json(os.path.join(d, "source-check.json"))["same"], False)
+        self.assertIn("the source of r-A1 changed", out)
+        self.assertIn("the status", out)
+        self.assertEqual(len(self.sessions()), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.results, "r-A2")))
+        self.assertEqual(self.teardowns(), ["r-A1-s1-a1"])
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the attempt %s is held" % d, out)
+        self.assertEqual(len(self.sessions()), 1)
+
+    def test_a_scoring_error_with_the_source_unchanged_goes_on_to_the_second_attempt(self):
+        self.conf(queue=["break-copy"])
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertIs(m["valid"], False)
+        self.assertEqual(m["invalid_reason"], "scoring-error")
+        self.assertNotIn("held", m)
+        self.assertIn("copy", m["scoring_error"])
+        self.assertIs(read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))["same"], True)
+        self.assertIn("invalid (scoring-error)", out)
+        self.assertTrue(self.metrics("r-A1", "s1-a2")["valid"])
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A1-s1-a2", "r-A2-s1-a1"])
+        self.assertEqual(self.teardowns(), ["r-A1-s1-a1", "r-A1-s1-a2", "r-A2-s1-a1"])
+
+    def test_an_exception_from_the_launch_is_a_scoring_error(self):
+        real = replay.replaysession.launch
+
+        def launch(*a, **kw):
+            real(*a, **kw)
+            raise OSError("the transcript could not be read")
+        with mock.patch.object(replay.replaysession, "launch", side_effect=launch):
+            out = self.assert_ok(self.run_cmd("--max-runs", "1", runs="1"))
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "scoring-error")
+        self.assertIn("the transcript could not be read", m["scoring_error"])
+        self.assertIn("invalid (scoring-error)", out)
+        self.assertEqual(self.teardowns(), ["r-A1-s1-a1"])
+
+    def test_an_interrupt_during_scoring_still_compares_the_source_and_records_it(self):
+        self.conf(queue=["commit-source"])
+        with mock.patch.object(replay.replayscore, "score", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cmd(runs="1")
+        d = self.attempt("r-A1", "s1-a1")
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"]["invalid_reason"], "scoring-error")
+        self.assertIn("interrupted", m["scoring_error"])
+        self.assertIs(read_json(os.path.join(d, "source-check.json"))["same"], False)
+        self.assertEqual(self.teardowns(), ["r-A1-s1-a1"])
+        self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the attempt %s is held" % d, out)
+
+    def test_an_interrupt_with_the_source_unchanged_is_recorded_and_ends_the_driver(self):
+        with mock.patch.object(replay.replayscore, "score", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cmd(runs="1")
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "scoring-error")
+        self.assertNotIn("held", m)
+        self.assertEqual(len(self.sessions()), 1)
+        self.assertEqual(self.teardowns(), ["r-A1-s1-a1"])
+        self.assert_ok(self.run_cmd(runs="1"))  # recorded: nothing awaits a ruling
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A1-s1-a2", "r-A2-s1-a1"])
+
+    def test_an_attempt_with_no_metrics_refuses_run_until_it_is_ruled_on(self):
+        self.assert_ok(self.run_cmd("--max-runs", "0", runs="1"))
+        d = self.stub("r-A1", "s1-a1", None)  # as a crash leaves it: attempt.json, no metrics.json
+        for extra in ((), ("--dry-run",)):
+            rc, out = self.run_cmd(*extra, runs="1")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("the attempt %s has no metrics.json" % d, out)
+            self.assertIn("the source was never compared", out)
+            self.assertIn("run-replay.sh rule %s --source-change owner" % d, out)
+        self.assertEqual(self.sessions(), [])
+        rc, out = self.drive("rule", d, "--source-change", "owner", "--note", "checked: clean and where I left it")
+        self.assertEqual(rc, 0, out)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual((m["valid"], m["invalid_reason"]), (False, "scoring-error"))
+        self.assertEqual(m["ruling"]["source_change"], "owner")
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a2", "r-A2-s1-a1"])
+        self.assertTrue(self.metrics("r-A1", "s1-a2")["valid"])
+        self.assertEqual(self.teardowns(), ["r-A1-s1-a2", "r-A2-s1-a1"])
 
 
 class OwnerActivity(Base):
@@ -799,6 +929,32 @@ class OwnerActivity(Base):
         self.assertEqual(rc, 1, out)
         self.assertIn("is not held", out)
         self.assertEqual(self.metrics("r-A1", "s1-a1"), before)
+
+    def test_an_edit_in_a_linked_worktree_of_the_source_stops_the_driver(self):
+        # integration fix round 1, finding 3
+        self.conf(queue=["edit-worktree"])
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.sessions()), 1)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": True, "invalid_reason": None})
+        self.assertIn("worktree %s: the status" % self.src.worktree, out)
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("awaits a ruling", out)
+
+    def test_a_superseded_held_attempt_needs_no_ruling(self):
+        # integration fix round 1, low 7
+        d, _out = self.held_run()
+        case_dir = os.path.join(self.cases, "r-A1")
+        write(os.path.join(case_dir, "notes.md"), "notes, changed after the held run\n")
+        self.admit(case_dir)
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertIn("superseded: r-A1 s1-a1", out)
+        self.assertEqual([s["copy"] for s in self.sessions()[1:]], ["r-A1-s1-a2", "r-A2-s1-a1"])
+        self.assertTrue(self.metrics("r-A1", "s1-a2")["valid"])
+        self.assertNotIn("ruling", self.metrics("r-A1", "s1-a1"))
 
     def test_rule_needs_its_flags(self):
         d, _out = self.held_run()
@@ -959,6 +1115,13 @@ class Commands(Base):
         with mock.patch.object(replay.replayreport, "report", return_value=2) as report:
             self.assertEqual(self.drive("report", self.results)[0], 2)
         self.assertEqual(report.call_args[0][0], self.results)
+
+    def test_usage_header_names_every_command(self):
+        # integration fix round 1, low 5
+        with open(os.path.join(EVALS, "run-replay.sh")) as f:
+            header = f.read().split("set -euo pipefail")[0]
+        for name in replay.COMMANDS:
+            self.assertIn("run-replay.sh %s " % name, header, name)
 
     def test_privacy_check_reaches_its_module(self):
         with mock.patch.object(replay.replayreport, "privacy_check", return_value=1) as pc:

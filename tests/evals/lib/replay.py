@@ -47,19 +47,31 @@ workspace (the ledger as progress.md and the report under the ledger's name
 for it, the source's and its worktrees' paths rewritten); the session
 (replaysession.launch); scoring (replayscore.score); teardown, always; the
 source's state compared again; the copy removed unless --keep-copies. A copy
-or setup that fails is not an attempt: the driver stops with the reason. A
-source that changed (replaycase.source_diff's `other`: HEAD, the checked-out
-branch, the status, the config, any ref outside refs/remotes/) stops the driver
-(the run is marked source-changed and held, see replayscore), and so does a
-valid run whose judging failed; both exit non-zero. Remote-tracking refs that
-moved on their own (a fetch by the owner or an editor) are named and recorded
-in source-check.json's remote_refs_moved and change nothing else.
+or setup that fails is not an attempt: the driver stops with the reason. Once
+the session was launched the source is compared after teardown whatever
+happened in between: when the launch or the scoring raised (a copy left
+unusable, an error, a KeyboardInterrupt), source-check.json is written from
+that comparison and metrics.json by replayscore.unscored (invalid,
+scoring-error, with the error's one line in scoring_error); a scoring error
+with the source unchanged is an invalid attempt like any other, and an
+interrupt is recorded and then ends the driver. A source that changed
+(replaycase.source_diff's `other`: HEAD, the checked-out branch, the status,
+the config, any ref outside refs/remotes/, any other worktree of the source)
+stops the driver (the run is marked source-changed and held, see replayscore),
+and so does a valid run whose judging failed; both exit non-zero.
+Remote-tracking refs that moved on their own (a fetch by the owner or an
+editor) are named and recorded in source-check.json's remote_refs_moved and
+change nothing else.
 
 `rule` records the operator's ruling on a held attempt (replayscore.rule):
 `owner` (the change was the owner's own activity) restores the validity the run
 would have had, `session` leaves it invalid; each with its note, once. While any
-attempt in the results directory is held with no ruling, `run` refuses to
-start, naming it.
+attempt in the results directory is held with no ruling and not superseded,
+`run` refuses to start, naming it. So it does, superseded or not, while an
+attempt directory holds attempt.json and no metrics.json (an earlier crash
+ended it, and its source was never compared): `rule ... --source-change owner`
+then records that the operator checked the source, and the attempt gets a
+metrics.json, invalid with scoring-error.
 
 Cost: spend is the recorded cost_usd of every attempt directory in the results
 directory, valid, invalid or superseded, of every case, dropped or not; one
@@ -452,10 +464,39 @@ def rule_text(d):
     return ("run-replay.sh rule %s --source-change owner|session --note <text>" % d)
 
 
+def recorded_currency(results):
+    """A Currency from what is on disk alone: each attempt's case digest computed from its case_dir (when that
+    directory exists), the plugin digest experiment.json records."""
+    digests = {}
+    for cid, _s, _a, d in all_attempts(results):
+        if cid in digests:
+            continue
+        a = read_json(os.path.join(d, "attempt.json")) or {}
+        case_dir = a.get("case_dir")
+        if isinstance(case_dir, str) and os.path.isdir(case_dir):
+            try:
+                digests[cid] = replaycase.case_digest(case_dir)
+            except replaycase.CaseError:
+                pass
+    exp = read_json(os.path.join(results, "experiment.json")) or {}
+    return Currency(digests, exp.get("plugin_sha256"))
+
+
 def check_rulings(results):
-    """Refuse while any attempt of the results directory is held with no ruling, naming the first."""
+    """Refuse, naming the first, while any attempt of the results directory has attempt.json and no
+    metrics.json (an earlier crash or interrupt ended it: its source was never compared), or is held with
+    no ruling and not superseded (a superseded attempt no longer counts, so it needs no ruling)."""
+    cur = None
     for _cid, _s, _a, d in all_attempts(results):
+        if os.path.isfile(os.path.join(d, "attempt.json")) and not os.path.lexists(os.path.join(d, "metrics.json")):
+            raise Refused("the attempt %s has no metrics.json: a crash or an interrupt ended it before it was "
+                          "scored, and the source was never compared for it. Check the source yourself (its "
+                          "HEAD, refs, status and worktrees), then record it, and no run starts until you do: "
+                          "run-replay.sh rule %s --source-change owner --note <what you checked>" % (d, d))
         if replayscore.awaiting_ruling(metrics_of(d)):
+            cur = cur or recorded_currency(results)
+            if cur.superseded(d):
+                continue
             raise Refused("the attempt %s is held (its source changed during the run) and awaits a ruling; no "
                           "run starts until it is given: %s" % (d, rule_text(d)))
 
@@ -474,7 +515,8 @@ class Run:
         self.copies = os.path.join(replaycase.roots().copies, os.path.basename(results))
 
     def attempt(self, case, digest, slot, n):
-        """Run one attempt; returns its metrics. Raises Refused before the attempt exists, Stopped after."""
+        """Run one attempt; returns its metrics. Raises Refused before the attempt exists, Stopped after (the
+        source changed), and re-raises a KeyboardInterrupt once the attempt and its source check are recorded."""
         tag = "%s s%d-a%d" % (case.id, slot, n)
         print("run: %s" % tag, flush=True)
         d = attempt_path(self.results, case.id, slot, n)
@@ -487,6 +529,10 @@ class Run:
             remove_tree(copy)
         os.makedirs(self.copies, exist_ok=True)
         set_up = False
+        launched = False  # a session may have run: the source is compared whatever happens next
+        failure = None  # what ended the launch or the scoring early, when something did
+        metrics = None
+        run_cap = float(as_money(self.exp["run_cap_usd"]))
         try:
             try:
                 replaycase.build_copy(case, copy)
@@ -504,18 +550,24 @@ class Run:
                        "superseded": False}
             write_json(os.path.join(d, "attempt.json"), attempt)
             write_json(os.path.join(d, "snapshot.json"), {"post_setup": post})
+            launched = True
             try:
-                res = replaysession.launch(case, copy, d, self.plugin_dir, self.exp["session_model"],
-                                           float(as_money(self.exp["run_cap_usd"])), env, self.repo)
-            except replaysession.LaunchRefused as e:
-                remove_tree(d)
-                raise Refused("%s was not run: %s" % (tag, e))
-            attempt.update(ended=now(), exit=res["exit"], timed_out=res["timed_out"],
-                           session_id=res["session_id"])
-            write_json(os.path.join(d, "attempt.json"), attempt)
-            metrics = replayscore.score(case, copy, d, before, self.repo, env=env, post_setup=post,
-                                        run_cap=float(as_money(self.exp["run_cap_usd"])),
-                                        model=self.exp["session_model"])
+                try:
+                    res = replaysession.launch(case, copy, d, self.plugin_dir, self.exp["session_model"],
+                                               run_cap, env, self.repo)
+                except replaysession.LaunchRefused as e:
+                    launched = False
+                    remove_tree(d)
+                    raise Refused("%s was not run: %s" % (tag, e))
+                attempt.update(ended=now(), exit=res["exit"], timed_out=res["timed_out"],
+                               session_id=res["session_id"])
+                write_json(os.path.join(d, "attempt.json"), attempt)
+                metrics = replayscore.score(case, copy, d, before, self.repo, env=env, post_setup=post,
+                                            run_cap=run_cap, model=self.exp["session_model"])
+            except Refused:
+                raise
+            except BaseException as e:  # the launch or the scoring did not complete: recorded below
+                failure = e
         finally:
             if set_up:
                 rc, _out = replaycase.run_teardown(case, copy, env)
@@ -528,8 +580,17 @@ class Run:
         sdiff = replaycase.source_diff(before, after)
         diff = sdiff["other"]
         check_path = os.path.join(d, "source-check.json")
+        if failure is not None:
+            # Scoring did not complete: this comparison, after teardown, is the attempt's source check.
+            print("  scoring could not complete: %s" % replayscore.one_line(failure), flush=True)
+            write_json(check_path, {"before": before, "after": after, "same": not diff,
+                                    "remote_refs_moved": sdiff["remote_refs"]})
+            metrics = replayscore.unscored(d, failure, tool_repo=self.repo, copy=copy, run_cap=run_cap,
+                                           model=self.exp["session_model"])
         check = read_json(check_path) or {}
         moved = sorted(set(check.get("remote_refs_moved") or []) | set(sdiff["remote_refs"]))
+        if failure is not None and not diff and not isinstance(failure, Exception):
+            raise failure  # an interrupt: recorded, the source unchanged; it still ends the driver
         if diff and check.get("same") is not False:
             write_json(check_path, {"before": before, "after": after, "same": False, "remote_refs_moved": moved})
             metrics = replayscore.rescore(d, tool_repo=self.repo)
@@ -546,6 +607,10 @@ class Run:
             if not diff:
                 diff = state_differences(check.get("before") or {}, check.get("after") or {})
             held = metrics.get("held") or {}
+            if failure is not None and not isinstance(failure, Exception):
+                print("stopped: the source of %s changed during %s (%s); the run is held. Rule on it before the "
+                      "next run: %s" % (case.id, tag, ", ".join(diff), rule_text(d)), flush=True)
+                raise failure
             raise Stopped("the source of %s changed during %s (%s): the run is invalid (source-changed) and "
                           "nothing further starts. It is held: with the source check left out it would be %s. "
                           "Rule on it before the next run: %s"
@@ -895,7 +960,7 @@ def cmd_score(args):
 def cmd_rule(args):
     d = os.path.abspath(args.attempt_dir)
     try:
-        m = replayscore.rule(d, args.source_change, args.note)
+        m = replayscore.rule(d, args.source_change, args.note, tool_repo=os.path.abspath(args.repo))
     except replayscore.RulingRefused as e:
         raise Refused(str(e))
     print("ruling: %s (%s); the attempt is %s" % (

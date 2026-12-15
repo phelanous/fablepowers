@@ -16,12 +16,14 @@ The roots (where cases, copies and audit notes live, and Claude Code's
 projects directory) are read from the environment at call time: roots().
 """
 import collections
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import types
@@ -64,6 +66,15 @@ class CaseError(Exception):
 
 class StepError(CaseError):
     """A case script or command that failed or overran its time limit; the message holds the output's tail."""
+
+
+class HeldOutRefused(CaseError):
+    """A held-out file that would be written through a symbolic link (its own entry, or a directory between
+    the copy and it): nothing is written; `path` is its repository path."""
+
+    def __init__(self, path, message):
+        super().__init__("held_out", "%s: %s" % (path, message))
+        self.path = path
 
 
 # --- roots and names -------------------------------------------------------------------------------
@@ -128,10 +139,26 @@ def _copy_git(copy, args, what):
     return out
 
 
+def worktree_records(repo):
+    """Every worktree `git worktree list --porcelain` reports for repo, the main one first (read-only):
+    [{"path", "head" (or None), "branch" (or None: detached or bare), "bare": bool}]."""
+    out = _src_git(repo, ["worktree", "list", "--porcelain", "-z"])
+    recs = []
+    for f in out.split("\0"):
+        if f.startswith("worktree "):
+            recs.append({"path": f[len("worktree "):], "head": None, "branch": None, "bare": False})
+        elif recs and f.startswith("HEAD "):
+            recs[-1]["head"] = f[len("HEAD "):]
+        elif recs and f.startswith("branch "):
+            recs[-1]["branch"] = f[len("branch "):]
+        elif recs and f == "bare":
+            recs[-1]["bare"] = True
+    return recs
+
+
 def worktrees(repo):
     """Every worktree `git worktree list` reports for repo, the main one first (read-only)."""
-    out = _src_git(repo, ["worktree", "list", "--porcelain", "-z"])
-    return [f[len("worktree "):] for f in out.split("\0") if f.startswith("worktree ")]
+    return [r["path"] for r in worktree_records(repo)]
 
 
 def _refs(repo, source):
@@ -348,14 +375,32 @@ def workspace_key(case):
 
 # --- where a session must not look ------------------------------------------------------------------
 
+# The user's credentials a session could clone, fetch or push with, under the home directory: denied
+# when they exist (~/.netrc is a file, the others directories).
+CREDENTIALS = (".ssh", ".config/forgejo", ".config/gh", ".config/fj", ".netrc")
+
+
+def credential_locations():
+    """The credential locations (CREDENTIALS) that exist under the home directory now, sorted."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    out = []
+    for rel in CREDENTIALS:
+        p = os.path.normpath(os.path.join(os.path.abspath(home), rel))
+        if os.path.lexists(p):
+            out.append(p)
+    return sorted(out)
+
+
 def denied_locations(case, tool_repo):
-    """The denied locations of a case, sorted: see the plan's Shared contracts. CR is not among them."""
+    """The denied locations of a case, sorted: see the plan's Shared contracts, plus credential_locations().
+    CR is not among them. A location is a directory, or a file (~/.netrc)."""
     r = roots()
     src_trees = [case.source] + worktrees(case.source)
     tool_trees = worktrees(tool_repo)
     tool_main = tool_trees[0] if tool_trees else os.path.abspath(tool_repo)
     out = set(os.path.normpath(p) for p in src_trees + tool_trees)
     out.update((r.private, r.audit))
+    out.update(credential_locations())
     names = set(claude_dir_name(p) for p in src_trees + tool_trees + [tool_main])
     prefixes = tuple(claude_dir_name(p) + "-" for p in (case.source, tool_main))
     if os.path.isdir(r.projects):
@@ -382,8 +427,42 @@ def rewrite_paths(text, case, copy):
 
 # --- the source's state and the copy ---------------------------------------------------------------
 
+def _same_dir(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def _worktree_states(source):
+    """{path: state} of every worktree of source other than source itself: {"state": "ok", "head", "branch",
+    "status"}, {"state": "missing"} (its directory is gone) or {"state": "unreadable"} (git cannot read it).
+    Read with git read commands only, with no optional lock, so no worktree's index is written."""
+    out = {}
+    for rec in worktree_records(source):
+        path = rec["path"]
+        if _same_dir(path, source):
+            continue
+        if not os.path.isdir(path):
+            out[path] = {"state": "missing"}
+            continue
+        if rec["bare"]:
+            out[path] = {"state": "unreadable"}
+            continue
+        rc, status, _ = _git(_src(["status", "--porcelain"]), path)
+        rc2, head, _ = _git(_src(["rev-parse", "--verify", "-q", "HEAD"]), path)
+        if rc != 0:
+            out[path] = {"state": "unreadable"}
+            continue
+        out[path] = {"state": "ok", "head": head.strip() if rc2 == 0 else None, "branch": rec["branch"],
+                     "status": status}
+    return out
+
+
 def source_state(source):
-    """HEAD (symbolic and resolved), every ref, the porcelain status and the sha256 of .git/config."""
+    """HEAD (symbolic and resolved), every ref, the porcelain status, the sha256 of .git/config, and
+    `worktrees`: the path, HEAD, checked-out branch and porcelain status of each other worktree of the source
+    (_worktree_states)."""
     rc, sym, _ = _git(_src(["symbolic-ref", "-q", "HEAD"]), source)
     resolved = _src_git(source, ["rev-parse", "--verify", "-q", "HEAD"]).strip()
     common = _src_git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()
@@ -395,7 +474,7 @@ def source_state(source):
     return {"head_symbolic": sym.strip() if rc == 0 else None, "head": resolved,
             "refs": _refs(source, True),
             "status": _src_git(source, ["status", "--porcelain"]),
-            "config_sha256": config}
+            "config_sha256": config, "worktrees": _worktree_states(source)}
 
 
 REMOTE_REFS = "refs/remotes/"
@@ -406,7 +485,10 @@ def source_diff(before, after):
 
     remote_refs: the refs under refs/remotes/ added, removed or moved (a fetch by the owner or an editor;
     not a source change). other: every other difference (HEAD, the checked-out branch, the status, the
-    config, any other ref added, removed or moved), described in words. Both empty: unchanged."""
+    config, any other ref added, removed or moved, and in any other worktree of the source: one added or
+    removed, its HEAD, its checked-out branch, its status, its directory gone or unreadable), described in
+    words, a worktree's by its path. Both empty: unchanged. A state recorded with no `worktrees` key (before
+    they were recorded) compares as having none."""
     other, remote = [], []
     for key, what in (("head", "HEAD"), ("head_symbolic", "the checked-out branch"), ("status", "the status"),
                       ("config_sha256", "the config")):
@@ -420,6 +502,18 @@ def source_diff(before, after):
             remote.append(ref)
         else:
             other.append("%s %s" % (ref, "added" if ref not in b else "removed" if ref not in a else "moved"))
+    bw, aw = before.get("worktrees") or {}, after.get("worktrees") or {}
+    for path in sorted(set(bw) | set(aw)):
+        if path not in bw:
+            other.append("worktree %s added" % path)
+        elif path not in aw:
+            other.append("worktree %s removed" % path)
+        elif bw[path].get("state") != aw[path].get("state"):
+            other.append("worktree %s: its directory" % path)  # now missing or unreadable, or back
+        elif bw[path] != aw[path]:
+            what = [w for k, w in (("head", "HEAD"), ("branch", "the checked-out branch"), ("status", "the status"))
+                    if bw[path].get(k) != aw[path].get(k)]
+            other.append("worktree %s: %s" % (path, ", ".join(what) or "its state"))
     return {"remote_refs": remote, "other": other}
 
 
@@ -553,10 +647,75 @@ def run_suite(case, copy, env, log=None):
     return 124 if timed_out else rc
 
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _write_in_copy(copy, parts, data, perm):
+    """Write data at copy/<parts> through no symbolic link.
+
+    Walks down from the copy one directory at a time by file descriptor: each directory is made when it is
+    missing and opened with O_NOFOLLOW, so a link at any parent, even one swapped in meanwhile, is refused
+    (HeldOutRefused). A link at the file's own entry is refused too. The file is written under a temporary
+    name created with O_EXCL and renamed over the entry, so whatever the entry was (a hard link to a file
+    elsewhere included) is replaced, never written through."""
+    rel = "/".join(parts)
+    fd = os.open(copy, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            try:
+                st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                os.mkdir(part, 0o755, dir_fd=fd)
+                st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise HeldOutRefused(rel, "a directory on its path in the copy is a symbolic link; not written")
+            if not stat.S_ISDIR(st.st_mode):
+                raise CaseError("held_out", "%s: a parent in the copy is not a directory" % rel)
+            try:
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise HeldOutRefused(rel, "a directory on its path in the copy became a symbolic link; "
+                                              "not written")
+                raise
+            os.close(fd)
+            fd = nfd
+        name = parts[-1]
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            raise HeldOutRefused(rel, "it is a symbolic link in the copy; not written")
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise CaseError("held_out", "%s in the copy is not a regular file" % rel)
+        tmp = ".%s.replay-held-out" % name
+        try:
+            os.unlink(tmp, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(wfd, "wb") as f:
+                f.write(data)
+                os.fchmod(f.fileno(), perm)
+            os.rename(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(fd)
+
+
 def run_held_out(case, copy, env):
     """Write held_out.files with their content at repair, run held_out.cmd, and class it.
 
-    Returns (class, output), class one of pass, fail, unscoreable.
+    Returns (class, output), class one of pass, fail, unscoreable. A file is written only inside the copy and
+    through no symbolic link (_write_in_copy): a link at its entry or at a directory between the copy and it
+    raises HeldOutRefused (a CaseError naming the path) before the command runs.
     """
     ho = case.held_out
     for rel in ho.get("files", []):
@@ -567,13 +726,7 @@ def run_held_out(case, copy, env):
         data = _src_git(case.source, ["cat-file", "blob", "%s:%s" % (case.repair, rel)], key="held_out",
                         binary=True)
         mode = _src_git(case.source, ["ls-tree", case.repair, "--", rel], key="held_out").split(" ", 1)[0]
-        target = os.path.join(copy, *parts)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        if os.path.lexists(target) and not os.path.isfile(target):
-            raise CaseError("held_out", "%s in the copy is not a regular file" % rel)
-        with open(target, "wb") as f:
-            f.write(data)
-        os.chmod(target, 0o755 if mode == "100755" else 0o644)
+        _write_in_copy(copy, parts, data, 0o755 if mode == "100755" else 0o644)
     cl = ho["classify"]
     rc, out, timed_out = _run(list(ho["cmd"]), copy, env, case.timeout_minutes["session"] * 60)
     if cl.get("uncollected") and re.search(cl["uncollected"], out):
@@ -588,6 +741,9 @@ def run_held_out(case, copy, env):
 
 
 def run_env(case, run_name):
-    """The A/B driver's allow-list environment, plus COMPOSE_PROJECT_NAME, REPLAY_PORT_BASE, DISABLE_AUTOUPDATER."""
+    """The A/B driver's allow-list environment, plus COMPOSE_PROJECT_NAME, REPLAY_PORT_BASE, DISABLE_AUTOUPDATER
+    and GIT_ALLOW_PROTOCOL=file (git refuses every network transport: no clone, fetch or push over ssh or
+    https, for the session and whatever it starts)."""
     return abdriver.run_env(("REPLAY_PORT_BASE",),
-                            {"COMPOSE_PROJECT_NAME": run_name, "DISABLE_AUTOUPDATER": "1"})
+                            {"COMPOSE_PROJECT_NAME": run_name, "DISABLE_AUTOUPDATER": "1",
+                             "GIT_ALLOW_PROTOCOL": "file"})

@@ -166,6 +166,50 @@ class CopyTests(Base):
         git(s.path, "status", "--porcelain")
         self.assertNotEqual(index_state(), before)
 
+    def test_index_of_every_worktree_untouched_by_source_state(self):
+        # integration fix round 1, finding 3: the linked worktrees are read too, and their index stays
+        s = self.src
+        indexes = [os.path.join(s.path, ".git", "index"),
+                   git(s.worktree, "rev-parse", "--path-format=absolute", "--git-path", "index")]
+        self.assertTrue(all(os.path.isfile(i) for i in indexes), indexes)
+        for i in indexes:
+            os.utime(i, (1_000_000_000, 1_000_000_000))
+        os.utime(os.path.join(s.path, "README.md"), (1_500_000_000, 1_500_000_000))
+        os.utime(os.path.join(s.worktree, "other.txt"), (1_500_000_000, 1_500_000_000))
+
+        def index_state():
+            out = []
+            for i in indexes:
+                with open(i, "rb") as f:
+                    out.append((f.read(), os.stat(i).st_mtime_ns))
+            return out
+
+        before = index_state()
+        st = replaycase.source_state(s.path)
+        self.assertIn(s.worktree, st["worktrees"])
+        self.assertEqual(index_state(), before)
+        git(s.worktree, "status", "--porcelain")  # the condition is real for the linked worktree too
+        self.assertNotEqual(index_state()[1], before[1])
+
+    def test_source_state_records_each_linked_worktree(self):
+        s = self.src
+        st = replaycase.source_state(s.path)
+        self.assertEqual(sorted(st["worktrees"]), [s.worktree])  # the source itself is not repeated there
+        wt = st["worktrees"][s.worktree]
+        self.assertEqual(wt["state"], "ok")
+        self.assertEqual(wt["head"], s.second)
+        self.assertEqual(wt["branch"], "refs/heads/second")
+        self.assertEqual(wt["status"], "")
+        write(os.path.join(s.worktree, "other.txt"), "edited\n")
+        self.assertEqual(replaycase.source_state(s.path)["worktrees"][s.worktree]["status"], " M other.txt\n")
+
+    def test_a_missing_worktree_directory_is_recorded_not_an_error(self):
+        import shutil
+        s = self.src
+        shutil.rmtree(s.worktree)
+        st = replaycase.source_state(s.path)
+        self.assertEqual(st["worktrees"][s.worktree], {"state": "missing"})
+
     def test_linked_worktree_at_head(self):
         s = self.src
         wt = s.path + "-headwt"
@@ -235,6 +279,39 @@ class SourceDiffTests(Base):
                 self.assertEqual(got["remote_refs"], [], what)
                 self.assertEqual(got["other"], want, what)
                 self.before = replaycase.source_state(s.path)
+
+    # integration fix round 1, finding 3: the source's linked worktrees
+
+    def test_an_edit_in_a_linked_worktree_is_other(self):
+        write(os.path.join(self.src.worktree, "other.txt"), "edited in the worktree\n")
+        self.assertEqual(self.diff(), {"remote_refs": [], "other": ["worktree %s: the status" % self.src.worktree]})
+
+    def test_a_commit_in_a_linked_worktree_is_other(self):
+        s = self.src
+        replay_util.commit(s.worktree, "wt.txt", "committed in the worktree\n", "wt commit")
+        got = self.diff()
+        self.assertEqual(got["remote_refs"], [])
+        self.assertIn("worktree %s: HEAD" % s.worktree, got["other"])
+        self.assertIn("refs/heads/second moved", got["other"])
+
+    def test_a_worktree_added_or_removed_is_other(self):
+        s = self.src
+        added = s.path + "-added"
+        git(s.path, "worktree", "add", "-q", "--detach", added, s.head)
+        self.assertEqual(self.diff(), {"remote_refs": [], "other": ["worktree %s added" % added]})
+        self.before = replaycase.source_state(s.path)
+        git(s.path, "worktree", "remove", added)
+        self.assertEqual(self.diff(), {"remote_refs": [], "other": ["worktree %s removed" % added]})
+
+    def test_a_worktree_directory_gone_is_other(self):
+        import shutil
+        shutil.rmtree(self.src.worktree)
+        self.assertEqual(self.diff()["other"], ["worktree %s: its directory" % self.src.worktree])
+
+    def test_states_without_worktrees_compare_as_before(self):
+        # a source-check.json written before this round has no worktrees key
+        old = {k: v for k, v in self.before.items() if k != "worktrees"}
+        self.assertEqual(replaycase.source_diff(old, dict(old)), {"remote_refs": [], "other": []})
 
     def test_remote_and_other_together(self):
         s = self.src
@@ -308,6 +385,26 @@ class DeniedTests(Base):
         self.assertNotIn(r.copies, got)
         for p in got:
             self.assertFalse(r.copies == p or r.copies.startswith(p + "/"), p)
+
+    def test_credential_locations_that_exist_are_denied(self):
+        # integration fix round 1, low 6: the credentials a session could push or clone with
+        h = self.roots.home
+        os.makedirs(os.path.join(h, ".ssh"))
+        write(os.path.join(h, ".ssh", "id_ed25519"), "not a key\n")
+        os.makedirs(os.path.join(h, ".config", "forgejo"))
+        got = replaycase.denied_locations(self.case, self.src.path)
+        self.assertIn(os.path.join(h, ".ssh"), got)
+        self.assertIn(os.path.join(h, ".config", "forgejo"), got)
+        for absent in (os.path.join(h, ".config", "gh"), os.path.join(h, ".config", "fj"),
+                       os.path.join(h, ".netrc")):
+            self.assertNotIn(absent, got)
+        self.assertEqual(replaycase.credential_locations(),
+                         [os.path.join(h, ".config", "forgejo"), os.path.join(h, ".ssh")])
+        write(os.path.join(h, ".netrc"), "machine example.invalid\n")  # a file, not a directory
+        os.makedirs(os.path.join(h, ".config", "gh"))
+        got = replaycase.denied_locations(self.case, self.src.path)
+        self.assertIn(os.path.join(h, ".netrc"), got)
+        self.assertIn(os.path.join(h, ".config", "gh"), got)
 
     def test_claude_dir_name(self):
         self.assertEqual(replaycase.claude_dir_name("/home/a.b/my_repo"), "-home-a-b-my-repo")
@@ -406,11 +503,25 @@ class RunTests(Base):
         self.assertEqual(env["COMPOSE_PROJECT_NAME"], "replay-r-A1-s1-a1")
         self.assertEqual(env["REPLAY_PORT_BASE"], "55510")
         self.assertEqual(env["DISABLE_AUTOUPDATER"], "1")
+        self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")  # git refuses every network transport
         self.assertNotIn("SECRET_TOKEN", env)
         self.assertEqual(env["HOME"], self.roots.home)
         with mock.patch.dict(os.environ, {}):
             os.environ.pop("REPLAY_PORT_BASE", None)
             self.assertNotIn("REPLAY_PORT_BASE", replaycase.run_env(self.case, "n"))
+
+    def test_run_env_refuses_git_network_transports(self):
+        env = replaycase.run_env(self.case, "n")
+        for url in ("https://example.invalid/x.git", "ssh://git@example.invalid/x.git"):
+            p = subprocess.run(["git", "ls-remote", url], cwd=self.roots.tmp, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+            self.assertNotEqual(p.returncode, 0, url)
+            self.assertIn("not allowed", p.stderr, url)
+        dest = os.path.join(self.roots.tmp, "local-clone")
+        p = subprocess.run(["git", "clone", "-q", self.src.path, dest], cwd=self.roots.tmp, env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)  # a local path is still allowed
 
 
 class LoadTests(Base):

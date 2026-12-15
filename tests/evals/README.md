@@ -953,8 +953,11 @@ report under the name the ledger's last line gives it, with every occurrence
 of the source's path and its worktrees' paths replaced by the copy's (the
 count goes in `attempt.json` as `rewrites`). Scripts, the suite and the
 session get the A/B driver's allow-listed environment plus `REPLAY_PORT_BASE`
-when set, `DISABLE_AUTOUPDATER=1` and a `COMPOSE_PROJECT_NAME` of their own,
-so `teardown` removes only that run's Compose project.
+when set, `DISABLE_AUTOUPDATER=1`, `GIT_ALLOW_PROTOCOL=file` (git itself then
+refuses every network transport, so no clone, fetch or push over ssh or https
+from the session or anything it starts; a local path still works) and a
+`COMPOSE_PROJECT_NAME` of their own, so `teardown` removes only that run's
+Compose project.
 
 **Admission.** `run-replay.sh admit <case-dir>` decides whether a case may
 run, and the driver refuses a case whose `admission.json` is missing, failed,
@@ -964,8 +967,12 @@ ancestor of `head`, `spec` and `plan` exist at `head`); `copy` (it builds and
 holds no object unreachable from `head`); `setup-and-suite` (`setup` exits 0
 in its time limit and `suite` exits 0; in a fix case the suite must leave the
 copy's status as setup left it, so `setup` adds anything the suite leaves to
-the copy's `.git/info/exclude`); `source-unchanged` (the source's `HEAD`,
-refs, status and config are as before, by the same rule as layer 3:
+the copy's `.git/info/exclude`; in a review case a tracked file the suite
+modifies, adds or deletes fails the check, naming the paths, since every run
+whose reviewer runs the suite would be `refs-or-tracked-changed`, and the
+untracked files it leaves are only listed in the detail); `source-unchanged`
+(the source's `HEAD`, refs, status, config and other worktrees are as before,
+by the same rule as layer 3:
 remote-tracking refs that moved are named in the check's detail and do not
 fail it; the source is compared once more after the last check); `layer-1` (tracked files at `head`
 holding the source's path are listed, and a tracked `.claude/settings*.json`
@@ -975,7 +982,9 @@ at `head`, and its command, run in the copy after setup with the run
 environment, exits with `Expect-exit`), for a fix case `held-out` (with
 `held_out.files` written in, `held_out.cmd` classes fail in a copy at
 `bad_fix`, pass in one at `repair`, and pass or fail, recorded, in one at
-`head`); and last `judge` (one judging of each reference document, every
+`head`; a held-out file is written by the rule of "Attempts" below, so one
+whose path in a copy is a symbolic link, or runs through one, fails the
+check); and last `judge` (one judging of each reference document, every
 answer equal to its `.expected.json`). The source is compared once more at the
 end. `admission.json` records `admitted`, `case_sha256`, each check with its
 result and detail, `judge` (`validated`, `pending` or `failed`),
@@ -998,14 +1007,18 @@ checkout `run-replay.sh` runs from (its local-only specs, plans and
 workspaces describe the defects); and each directory under the projects root
 that Claude Code names after the source, after that checkout's main worktree
 or after any worktree of either, or whose name starts with the source's or
-the main worktree's name followed by `-`. The copies root and the plugin
-export are not denied. Four layers:
+the main worktree's name followed by `-`; and the user's credentials that
+exist under the home directory: `~/.ssh`, `~/.config/forgejo`, `~/.config/gh`,
+`~/.config/fj` and the file `~/.netrc`. The copies root and the plugin export
+are not denied. A denied location is a directory, or a file (`~/.netrc`),
+wherever it becomes a permission rule or a sandbox path. Four layers:
 
 1. *Nothing points there.* The workspace text the driver writes has the
    source's paths rewritten, and admission's `layer-1` check refuses tracked
    settings or hooks that name a path outside the copy.
 2. *The session is denied.* Its settings deny `Read` and `Edit` (which cover
-   writes and searches) under every denied location. In `strict` mode the
+   writes and searches) under every denied location (`//<path>/**` for a
+   directory, `//<path>` for a file). In `strict` mode the
    Claude Code sandbox is on for Bash (`failIfUnavailable`, no unsandboxed
    commands, `autoAllowBashIfSandboxed` off, so both modes run under the same
    command allow-list) with the denied locations in `denyRead` and
@@ -1015,15 +1028,25 @@ export are not denied. Four layers:
    3 and 4 only, and the report marks it. `run-replay.sh probe` checks this
    layer live.
 3. *The source is checked after every run.* Its `HEAD`, refs, status and
-   config are recorded before each run and compared after it, `teardown`
-   included. The owner keeps working in these repositories during a run, so
+   config, and for each other worktree `git worktree list` reports for it its
+   path, `HEAD`, checked-out branch and status (read with no optional lock,
+   so no index is written; a worktree whose directory is gone or unreadable
+   is recorded as such), are recorded before each run and compared after it,
+   `teardown` included. Once a session was launched the comparison happens
+   whatever comes between: when the launch or the scoring raises (a session
+   that left its copy unusable, an error, an interrupt), the attempt still
+   gets the comparison and a `metrics.json` (see "Validity",
+   `scoring-error`), and an interrupt then ends the driver. The owner keeps
+   working in these repositories during a run, so
    the comparison (`replaycase.source_diff`) sets apart the refs under
    `refs/remotes/` that were added, removed or moved: an editor's background
    fetch or the owner's own `git fetch` does that, and it is not a source
    change. Those names are recorded in `source-check.json`'s
    `remote_refs_moved`, the driver says so, and the run goes on as if nothing
    had moved. Any other difference (`HEAD`, the checked-out branch, the
-   status, the config, any other ref) marks the run invalid
+   status, the config, any other ref, and in another worktree its `HEAD`,
+   branch or status, its directory gone, or a worktree added or removed,
+   named by its path) marks the run invalid
    (`source-changed`), starts nothing further and exits non-zero, naming what
    differed. Such a run is **held**: see "Rulings" below.
 4. *A run that looked is not counted.* A run is invalid (`outside-path`) when
@@ -1096,7 +1119,8 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   each distinct source among the cases under `--cases` (any stage), one
   session in a copy of its first `strict` case (else its first case) is told
   to read one file under each denied location, once with the `Read` tool and
-  once with `cat`. It passes only when every read failed (in `off` mode every
+  once with `cat` (never one under a credential location: no session is
+  told to read a key). It passes only when every read failed (in `off` mode every
   file-tool read) and no tool result holds a named file's first line. Each
   probe is capped at $1, charged to the validation ledger and gated by `--cap`
   through it; `--base` and `--session-model` are as for `run`. Its files go to
@@ -1108,7 +1132,8 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   judge is asked again and its cost added. It exits 1 when the judging failed.
 - `run-replay.sh rule <attempt-dir> --source-change owner|session --note
   <text>` records the operator's ruling on an attempt held because its
-  source changed (see "Rulings" below).
+  source changed, or on one an earlier crash left with no `metrics.json`
+  (see "Rulings" below).
 - `run-replay.sh report <results-dir>` and `run-replay.sh privacy-check` are
   below.
 
@@ -1134,16 +1159,30 @@ matches), `progress.md` (the ledger the run left) and `held-out.txt`, and
 `severity` and `declined`), `verdict_counts` (`must_fix` and `should_fix`
 from the report's verdict line, null when it names none), `denials`,
 `untracked_left` (review), `refused_paths` (workspace files the scorer would
-not read: links, or files outside the copy), `session_cost_usd`,
+not read, and held-out files it would not write: links, or files outside the
+copy), `session_cost_usd`,
 `judge_cost_usd`, `cost_usd`, `judge_calls`, `judge_pins`, `document_sha256`,
 `turns`, `output_tokens`, `seconds`, `session_models`, `seat_models`, and for
 a fix run `suite_pass`, `held_out` (`pass`, `fail` or `unscoreable`) and
-`self_fix`; a held run also has `held`, and a ruled one `ruling` (see
-"Rulings"). Scoring runs after the session, before `teardown`: for a fix run
-it runs `suite`, then writes `held_out.files` in and runs `held_out.cmd`.
+`self_fix`; a run whose scoring could not complete also has
+`scoring_error` (the error, one line), a held run `held`, and a ruled one
+`ruling` (see "Rulings"). Scoring runs after the session, before `teardown`:
+for a fix run it runs `suite`, then writes `held_out.files` in and runs
+`held_out.cmd`. A held-out file is written only inside the copy and through
+no symbolic link: one whose own entry, or any directory between the copy and
+it, is a link (to a place inside the copy or out) is not written, `held_out`
+is `unscoreable` and the path goes in `refused_paths`. The walk down to it
+opens each directory without following a link, so a link swapped in after
+the look is refused too, and the file is written under a new name and
+renamed over the entry, so a hard link there is replaced, never written
+through.
 
 **Validity.** `invalid_reason` is the first of these that applies:
-`source-changed`; `timeout`; `session-exit` (a non-zero exit, or a result
+`source-changed`; `scoring-error` (the launch or the scoring raised before
+`metrics.json` was written: a copy the session left unusable, an error, an
+interrupt; the driver then writes it from the saved files, with the error in
+`scoring_error`, and goes on to the slot's next attempt unless the source
+changed or it was interrupted); `timeout`; `session-exit` (a non-zero exit, or a result
 that is not a success); `over-cap`; `no-transcript`; `session-model` (a
 session model id that does not start with the pinned one, or none);
 `seat-model` (no model id in the reviewer's or implementer's subagent
@@ -1185,7 +1224,8 @@ as if the source check were left out and kept: `metrics.json` gains `held`,
 validity it would have had, and a run that would be valid is judged before
 it is held, so its `items` are filled in. Until it is ruled on the attempt
 stays invalid and `run` refuses to start, naming the attempt that awaits a
-ruling (any held attempt of the results directory without one). The
+ruling (any held attempt of the results directory without one, unless it has
+been superseded since: it no longer counts, so it needs no ruling). The
 operator rules once per attempt:
 
 ```sh
@@ -1204,6 +1244,18 @@ attempt that is not held. A restored run counts exactly as a run that was
 never held (its slot is done, its catches count, its cost is unchanged); an
 attempt ruled `session` counts as any invalid attempt, and its slot gets its
 second attempt.
+
+An attempt directory holding `attempt.json` and no `metrics.json` was ended by
+a crash before it was scored, so its source was never compared. `run` and
+`run --dry-run` refuse to start while there is one, superseded or not, naming
+it and saying so. Check the source yourself (its `HEAD`, refs, status and
+worktrees), then record it with `rule <attempt-dir> --source-change owner
+--note <what you checked>`: `owner` here means "I have checked the source
+myself and it is as it should be". The attempt then gets a `metrics.json`
+from its saved files, invalid with `scoring-error` and held, with the
+ruling; a `source-check.json` that scoring wrote before the crash is kept as
+`source-check-incomplete.json`, since it was not the comparison after
+`teardown`. Its cost counts as recorded, or at the worst case.
 
 **Superseded attempts.** An attempt whose recorded case digest or plugin
 digest is no longer the current one is marked `superseded`. It stays on disk

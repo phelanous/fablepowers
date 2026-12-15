@@ -11,7 +11,13 @@ metrics.json and returns it.
 The copy is the session's work and the scorer runs with the user's full file access, so every workspace
 file score reads from the copy (the review report, the fix reports, progress.md) is read only when it is a
 regular file reached through no symbolic link, its real path inside the copy's real path. Anything else is
-treated as absent, and its path relative to the copy is recorded in metrics.json's refused_paths.
+treated as absent, and its path relative to the copy is recorded in metrics.json's refused_paths. So is a
+held-out file replaycase.run_held_out would not write (a link at its entry or on its path): held_out is
+then unscoreable.
+
+unscored(attempt_dir, error) writes metrics.json for an attempt whose launch or scoring raised (the
+driver calls it after teardown and its own source comparison): invalid with scoring-error, the error's one
+line in scoring_error, or source-changed and held like any run when the source changed.
 
 rescore(attempt_dir) finds the case through attempt.json's case_dir and works from the attempt
 directory's saved files alone (the copy may be gone): validity is decided again from them, the fix
@@ -66,8 +72,12 @@ BUDGET_SUBTYPE = "error_max_budget_usd"
 HELD_REASON = "source-changed"
 RULING_OWNER, RULING_SESSION = "owner", "session"
 
-REASONS_COMMON = ("source-changed", "timeout", "session-exit", "over-cap", "no-transcript", "session-model",
-                  "seat-model", "outside-path")
+REASONS_COMMON = ("source-changed", "scoring-error", "timeout", "session-exit", "over-cap", "no-transcript",
+                  "session-model", "seat-model", "outside-path")
+SCORING_ERROR = "scoring-error"
+INCOMPLETE_CHECK = "source-check-incomplete.json"
+NO_METRICS = ("the attempt ended with no metrics.json (a crash or an interrupt ended it before it was scored); "
+              "the source was never compared for it")
 REASONS = {"review": REASONS_COMMON + ("refs-or-tracked-changed", "no-report"),
            "fix": REASONS_COMMON + ("no-commit", "other-ref-moved", "no-fix-line", "status-changed")}
 
@@ -429,8 +439,10 @@ def judged_document(stage, attempt_dir):
     return doc.rstrip("\n") + "\n\n" + diff, diff
 
 
-def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy=None, source_check=True):
-    """(invalid_reason or None, untracked_left, self_fix); source_check=False leaves the source check out."""
+def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy=None, source_check=True,
+                    scoring_error=None):
+    """(invalid_reason or None, untracked_left, self_fix); source_check=False leaves the source check out;
+    scoring_error: why scoring could not complete (the run is then invalid, scoring-error)."""
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
     snap = _read_json(os.path.join(attempt_dir, "snapshot.json")) or {}
     post, after = snap.get("post_setup") or {}, snap.get("after") or {}
@@ -444,6 +456,7 @@ def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy
     untracked = []
     checks = [
         ("source-changed", source_check and src.get("same") is not True),
+        (SCORING_ERROR, scoring_error is not None),
         ("timeout", attempt.get("timed_out") is True),
         ("session-exit", attempt.get("exit") != 0
          or (result.get("subtype") != BUDGET_SUBTYPE and (result.get("subtype") != "success"
@@ -488,7 +501,8 @@ def _stored_judged(stored, ids):
 def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None, model=None, copy=None):
     """The metrics object for an attempt whose files are saved; asks the judge only for a valid run.
 
-    kept: the measures that needed the copy (refused_paths; a fix's suite_pass, held_out); stored: an
+    kept: the measures that needed the copy (refused_paths; a fix's suite_pass, held_out) and scoring_error,
+    the one-line reason scoring could not complete (the run is then invalid, scoring-error); stored: an
     earlier metrics.json, whose judge answer is reused when its pins and document sha256 match the current
     ones; copy: the copy's path for outside_hits (else where the results layout puts it)."""
     exp = _experiment(attempt_dir)
@@ -502,12 +516,14 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
     kept = kept or {}
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
     meas = session_measures(attempt_dir, case.stage)
-    reason, untracked, self_fix = _invalid_reason(case, attempt_dir, locations, meas, run_cap, model, copy)
+    error = kept.get("scoring_error") if isinstance(kept.get("scoring_error"), str) else None
+    reason, untracked, self_fix = _invalid_reason(case, attempt_dir, locations, meas, run_cap, model, copy,
+                                                  scoring_error=error)
     held = None
     judged_reason = reason
     if reason == HELD_REASON:
         judged_reason, untracked, self_fix = _invalid_reason(case, attempt_dir, locations, meas, run_cap, model,
-                                                             copy, source_check=False)
+                                                             copy, source_check=False, scoring_error=error)
         held = {"reason": HELD_REASON, "valid": judged_reason is None, "invalid_reason": judged_reason}
     ids = _items(case)
     document, diff = judged_document(case.stage, attempt_dir)
@@ -552,6 +568,8 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
         m["suite_pass"] = kept.get("suite_pass")
         m["held_out"] = kept.get("held_out")
         m["self_fix"] = self_fix
+    if error is not None:
+        m["scoring_error"] = error
     if held is not None:
         m["held"] = held
     ruling = stored.get("ruling")
@@ -670,6 +688,9 @@ def score(case, copy, attempt_dir, source_before, tool_repo, env=None, post_setu
         kept["suite_pass"] = replaycase.run_suite(case, copy, env) == 0
         try:
             klass, out = replaycase.run_held_out(case, copy, env)
+        except replaycase.HeldOutRefused as e:
+            klass, out = "unscoreable", "%s\n" % e
+            refused.append(e.path)
         except replaycase.CaseError as e:
             klass, out = "unscoreable", "%s\n" % e
         kept["held_out"] = klass
@@ -693,9 +714,58 @@ def rescore(attempt_dir, tool_repo=None, run_cap=None, model=None):
     case = replaycase.load_case(attempt["case_dir"])
     stored = _read_json(os.path.join(attempt_dir, "metrics.json")) or {}
     keys = ("refused_paths", "suite_pass", "held_out") if case.stage == "fix" else ("refused_paths",)
-    kept = {k: stored.get(k) for k in keys}
+    kept = {k: stored.get(k) for k in keys + ("scoring_error",)}
     locations = replaycase.denied_locations(case, tool_repo or abjudge.DEFAULT_REPO)
     m = evaluate(case, attempt_dir, locations, kept=kept, stored=stored, run_cap=run_cap, model=model)
+    _write_json(os.path.join(attempt_dir, "metrics.json"), m)
+    return m
+
+
+def one_line(error):
+    """An exception (or a text) as one line: its type when it says nothing, else its words."""
+    if isinstance(error, BaseException):
+        text = str(error).strip()
+        if isinstance(error, KeyboardInterrupt):
+            text = "interrupted (KeyboardInterrupt)" + (": " + text if text else "")
+        elif not text:
+            text = type(error).__name__
+        elif not isinstance(error, replaycase.CaseError):
+            text = "%s: %s" % (type(error).__name__, text)
+    else:
+        text = str(error)
+    return " ".join(text.split())
+
+
+def unscored(attempt_dir, error, tool_repo=None, copy=None, run_cap=None, model=None, stored=None):
+    """metrics.json for an attempt whose scoring could not complete, from the files it has: invalid with
+    scoring-error and scoring_error, the one-line error (or source-changed and held, as any run, when
+    source-check.json does not say same). Writes metrics.json and returns it. When even that cannot be
+    decided (the case does not load), a minimal metrics.json says so."""
+    attempt_dir = os.path.abspath(attempt_dir)
+    text = one_line(error)
+    stored = stored if stored is not None else (_read_json(os.path.join(attempt_dir, "metrics.json")) or {})
+    try:
+        attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
+        case = replaycase.load_case(attempt["case_dir"])
+        locations = replaycase.denied_locations(case, tool_repo or abjudge.DEFAULT_REPO)
+        kept = {"refused_paths": stored.get("refused_paths") or [], "scoring_error": text}
+        if case.stage == "fix":
+            kept.update(suite_pass=stored.get("suite_pass"), held_out=stored.get("held_out"))
+        m = evaluate(case, attempt_dir, locations, kept=kept, stored=stored, run_cap=run_cap, model=model,
+                     copy=copy)
+    except Exception as e:  # the fallback: what is known, still invalid
+        src = _read_json(os.path.join(attempt_dir, "source-check.json")) or {}
+        changed = src.get("same") is not True
+        m = {"valid": False, "invalid_reason": HELD_REASON if changed else SCORING_ERROR, "judge_failed": False,
+             "items": {}, "cost_usd": None, "session_cost_usd": None, "judge_cost_usd": 0.0, "judge_calls": 0,
+             "refused_paths": [], "scoring_error": "%s; metrics from what was saved also failed: %s"
+             % (text, one_line(e))}
+        if changed:
+            m["held"] = {"reason": HELD_REASON, "valid": False, "invalid_reason": SCORING_ERROR}
+        if isinstance(stored.get("ruling"), dict):
+            m["ruling"] = stored["ruling"]
+            if changed and stored["ruling"].get("source_change") == RULING_OWNER:
+                m["valid"], m["invalid_reason"] = False, SCORING_ERROR
     _write_json(os.path.join(attempt_dir, "metrics.json"), m)
     return m
 
@@ -704,13 +774,18 @@ class RulingRefused(Exception):
     """A ruling that cannot be given; the message says why."""
 
 
-def rule(attempt_dir, source_change, note, at=None):
-    """Record the operator's ruling on a held attempt (one whose source changed during its run).
+def rule(attempt_dir, source_change, note, at=None, tool_repo=None):
+    """Record the operator's ruling on a held attempt (one whose source changed during its run), or on an
+    attempt a crash left with attempt.json and no metrics.json (its source was never compared).
 
     source_change "owner" (the change was the owner's own activity) restores the held validity (valid and
     invalid_reason from `held`); "session" leaves the attempt invalid. Either way metrics.json gains
-    ruling {"source_change", "note", "time"} and keeps `held`. Refused for an attempt that is not held, one
-    already ruled on, or an empty note. Writes metrics.json and returns it."""
+    ruling {"source_change", "note", "time"} and keeps `held`. An attempt with no metrics.json is first given
+    one by unscored() (scoring-error, and held: a source-check.json that scoring wrote before teardown is
+    renamed INCOMPLETE_CHECK, so no comparison stands for the attempt), so "owner" (I have checked the source
+    myself and it is as it should be) leaves it invalid with scoring-error. Refused for an
+    attempt that is not held, one already ruled on, a directory with no attempt.json, or an empty note. Writes
+    metrics.json and returns it."""
     if source_change not in (RULING_OWNER, RULING_SESSION):
         raise RulingRefused("--source-change is owner or session, not %r" % (source_change,))
     if not isinstance(note, str) or not note.strip():
@@ -718,7 +793,13 @@ def rule(attempt_dir, source_change, note, at=None):
     path = os.path.join(attempt_dir, "metrics.json")
     m = _read_json(path)
     if not isinstance(m, dict):
-        raise RulingRefused("%s has no metrics.json" % attempt_dir)
+        if not os.path.isfile(path) and isinstance(_read_json(os.path.join(attempt_dir, "attempt.json")), dict):
+            check = os.path.join(attempt_dir, "source-check.json")
+            if os.path.lexists(check):  # scoring's comparison, before teardown: not the last word on the source
+                os.replace(check, os.path.join(attempt_dir, INCOMPLETE_CHECK))
+            m = unscored(attempt_dir, NO_METRICS, tool_repo=tool_repo, stored={})
+        else:
+            raise RulingRefused("%s has no metrics.json" % attempt_dir)
     if "ruling" in m:
         r = m["ruling"] if isinstance(m["ruling"], dict) else {}
         raise RulingRefused("%s was already ruled on (%s, at %s); a ruling is not given twice"

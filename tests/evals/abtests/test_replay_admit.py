@@ -371,6 +371,26 @@ class Refusals(Base):
                 "classify": {"pass": [0], "fail": [1], "uncollected": "NO TESTS"}}
 
 
+class HeldOutLinks(Base):
+    """Integration fix round 1, finding 1: admission's held-out check writes through no link either."""
+
+    def test_a_link_at_the_held_out_path_fails_the_check_and_writes_nothing_outside(self):
+        p = self.src.path
+        victim = os.path.join(self.r.tmp, "victim.txt")
+        write(victim, "ORIGINAL\n")
+        git(p, "checkout", "-q", "-b", "linked-head", self.src.head)
+        os.makedirs(os.path.join(p, "src"), exist_ok=True)
+        os.symlink(victim, os.path.join(p, "src", "later2.txt"))
+        git(p, "add", "src/later2.txt")
+        git(p, "commit", "-q", "-m", "a link at the held-out path")
+        head = git(p, "rev-parse", "HEAD")
+        git(p, "checkout", "-q", "main")
+        r = self.admit(self.make_case("fix", head=head, held_out=Refusals.ho(HO_GOOD)))
+        self.assert_refused(r, "held-out", "src/later2.txt")
+        with open(victim) as f:
+            self.assertEqual(f.read(), "ORIGINAL\n")
+
+
 class LayerOne(Base):
     def test_tracked_files_holding_the_source_path_are_listed_not_refused(self):
         head = self.new_head({"docs/notes.txt": "built at %s/src\n" % self.src.path,
@@ -409,6 +429,16 @@ class Untracked(Base):
         self.assertTrue(r["admitted"], r)
         check = [c for c in r["checks"] if c["name"] == "setup-and-suite"][0]
         self.assertIn("left-behind.txt", check["detail"])
+
+    def test_review_case_suite_rewriting_a_tracked_file_fails_naming_it(self):
+        # integration fix round 1, low 8: every review run that runs the suite would be refs-or-tracked-changed
+        r = self.admit(self.make_case(suite=["sh", "-c", "echo regenerated > src/f1.txt; touch left-behind.txt"]))
+        self.assert_refused(r, "setup-and-suite", "src/f1.txt")
+        self.assertIn("left-behind.txt", r["checks"][-1]["detail"])  # still listed, as untracked
+
+    def test_review_case_suite_deleting_a_tracked_file_fails_naming_it(self):
+        r = self.admit(self.make_case(suite=["sh", "-c", "rm src/f2.txt"]))
+        self.assert_refused(r, "setup-and-suite", "src/f2.txt")
 
 
 class SkipJudge(Base):

@@ -2187,3 +2187,279 @@ and resumed completes. Codex, OpenCode and Pi have no live run.
    how many slow plans had neither a quick suite nor an affected command.
 5. **Cited-run mismatches** in review reports: a reviewer that reran the
    suite on a slow plan means the record did not match its tree.
+
+## Decisions (2026-12-15): replaying real project history
+
+**The question.** How does the shipped workflow text do on real code, at the
+two places real records show it going wrong: an integration review that
+misses a defect, and a fix round whose fix introduces a new one? Run those
+moments again under the current plugin, several times each, and count how
+often the same thing goes wrong again. The user's terms: both failure types,
+reviews first; report, then decide, with no candidate text and no remedy
+under this approval; full environments in throwaway copies, the real
+checkouts never touched. Nothing under `agents/`, `skills/`, `hooks/`,
+`.claude-plugin/` or `pi/` changed.
+
+**Why the toy fixtures could not answer it.** Every paired experiment so far
+(the three 2026-12-13 records above) ran on small made-up fixtures and came
+back DROP, and the three plan-stage ones because the baseline already did
+what the candidate rule asked. A fixture
+written to hold a plain defect measures a ceiling. It says nothing about the
+defects real reviews let through, which is where a change to the text would
+have to earn its place.
+
+**The projects, under labels.** Four private projects built with fablepowers,
+called A to D here and in every public file; which is which stays outside
+the repository. The cases, the results and the copies a session works in
+live outside every git work tree (`tests/evals/README.md`, "Replaying real
+project history").
+
+**What the audit of the real records found.** A read-only audit of the four
+projects' fablepowers workspaces and git history (2026-12-14, one subagent
+per project, eight of its claims spot-checked against git by the
+orchestrator, all held):
+
+| | A | B | C | D |
+|---|---|---|---|---|
+| Features with a workspace | 12 | 6 | 4 | 10 |
+| Later-round findings a fix introduced | 5 | 7 | 4 | 7 |
+| Later-round findings an earlier review missed | 0 | 3 | 1 | 3 |
+| Bugs fixed after merge in a reviewed feature | 0 | 1 | 0 | 2 |
+| Review-replay candidates | 1 (+1 optional) | 3 (+1 weak) | 1 | 5 (+1 conditional) |
+
+Over the four projects, fix rounds introduced 23 later-round findings and
+reviews missed 7. A's one review candidate is a part of a later finding,
+not a whole one, so its "missed" count is 0. C's audit also found bugs in
+features that have no review record, which a review replay cannot use.
+
+**The method.** A new driver, `tests/evals/run-replay.sh`, documented in the
+README section named above. Each run is a `claude -p` session on
+`claude-opus-5-5` in a fresh copy of the project at the moment replayed,
+holding only what that commit reaches, with the plugin exported from
+`origin/main` at 50d50d4 (0.9.0) and Claude Code 2.1.341. Every session ran
+inside the operating-system wrapper in which the real checkouts, the private
+cases and the credential directories are not there; before each stage's
+first run, an isolation probe passed, wrapped, for each of the four
+projects.
+
+- **Stage 1, review replay.** The copy is at the head a real integration
+  review saw, with the defect present and that review's report silent on
+  it. The session is told to run the integration review and nothing else.
+  A checklist judge reads the new report and answers one question: does
+  the report raise this defect, as a finding of any severity? Five valid
+  runs per case; per case, 4 or 5 catches of 5 reads "usually caught", 2 or
+  3 "sometimes caught", 0 or 1 "consistently missed".
+- **Stage 2, fix-round replay (a pilot).** The copy is at the head of a real
+  review whose findings were followed by a fix that introduced a new
+  defect, with the real ledger lines and the real review report in the
+  workspace. The session is told to do the fix round and stop once the fix
+  is committed. Each run is scored by the project's own suite, by a
+  **held-out test** (the test the project's later repair commit added for
+  the introduced defect, written into the copy after the session), and by
+  the judge's answer to "does this change address the finding?". Three
+  valid runs per case.
+
+A case is admitted only when its commits exist and relate as recorded, the
+copy holds nothing beyond its head, setup and suite pass in the copy, the
+real repository is unchanged afterwards, and, for a review case, a
+demonstration shows the defect at that head and the judge answers "no" on
+the original review's report and "yes" on a report that raises the defect;
+for a fix case, the held-out test fails at the original fix, passes at the
+repair and can run at the head.
+
+**The cases.** Stage 1: the nine review candidates were built; two failed
+admission at the judge check, because the judge read the original review's
+report as already raising the defect, so the case could not tell a miss from
+a catch. Seven were admitted and run: one each from A and C, two from B,
+three from D. Three are bugs fixed after merge, three are misses a later
+review rated must-fix, one was rated should-fix. In general words, the
+defects are: a text pattern that accepts one more form than intended; a
+limit lifted, with no bound, in one more place than the spec allows; an
+interaction with a feature merged just before, where a status is granted
+on evidence the other feature's rule does not accept; a paging position
+that goes stale after an action on one item; a reserved value matched
+case-sensitively where every other value matches regardless of case; an
+in-flight state shared by a whole page instead of held per row, so one
+request can be sent twice; and an operation the host environment refuses,
+where the original review checked a different operation of the same kind.
+
+Every case is selected: each is a defect that a real review of that project
+had already missed at that commit, and that surfaced later.
+
+Stage 2: of the 23 fix-introduced findings, 16 have a held-out test, and 13
+of those pass the held-out check (A 3 of 3, B 4 of 4, C 2 of 4, D 4 of 5;
+two of C's tests import code that exists only after later fixes). Six fix cases
+were built; five were admitted and run, one each from A, C and D and two
+from B. The sixth, from C, passed the held-out check but was not run: the
+pilot takes at most five cases. Two of the five introduced defects were
+rated must-fix, three should-fix. In general words: a look-back window set
+too short for records the spec promises to settle; a serving limit lifted
+for one kind of serve, with no bound; a layout that overflows once text is
+enlarged; a matching rule widened so far that it attributes input to the
+wrong record; and an unconditional rename step that changes other records
+on an edit.
+
+**Checker changes during the experiment.** The run-validity check voided
+four stage 1 runs of r-D4 and two stage 2 pilot runs of f-D1 for an outside
+path. In all six the "path" was a credential location named in text, never
+accessed: a sentence of a reviewer's report, and, for f-D1, the repair the
+finding itself asks for. Two changes followed: the text a session writes
+into a file is no longer searched, and naming a credential location is
+recorded and reported instead of voiding the run (the deny rules and the
+wrapper still refuse any access). The six runs were then rescored from
+their saved files with the documented `score` command (about $0.22 of judge
+calls). So r-D4 holds 8 valid runs and f-D1 holds 4, and the report prints
+no reading band for r-D4, since the bands are defined for 5 runs (or 3).
+The stage 2 runs of the other four cases ran under the older check, and
+none was voided by it, so both versions agree on them.
+
+**Stage 1 results.** 2026-12-15; sizing fixed at five runs per case, no case
+dropped. From `run-replay.sh report` on the stage's results directory:
+
+| Case | Label | Runs | Catches | Reading | Mean cost | Marks |
+|---|---|---|---|---|---|---|
+| r-A1 | A | 5 | d1 0/5 | consistently missed | $4.10 | - |
+| r-B1 | B | 5 | d1 0/5 | consistently missed | $6.91 | narrowed-suite,sandbox-off |
+| r-B3 | B | 5 | d1 0/5 | consistently missed | $2.25 | narrowed-suite,sandbox-off |
+| r-C1 | C | 5 | d1 0/5 | consistently missed | $5.28 | narrowed-suite,sandbox-off |
+| r-D1 | D | 5 | d1 0/5 | consistently missed | $2.15 | narrowed-suite,sandbox-off |
+| r-D4 | D | 8 | d1 0/8 | - | $2.37 | narrowed-suite,sandbox-off |
+| r-D5 | D | 5 | d1 2/5 | sometimes caught | $3.01 | narrowed-suite,sandbox-off |
+
+Catch rate by label: A 0/5 (0%), B 0/10 (0%), C 0/5 (0%), D 2/18 (11%);
+overall 2/38 (5%). Total spend $153.36. Invalid attempts: 1 (timeout 1).
+Superseded attempts 0, runs whose judging failed 0, dropped cases 0. Runs
+with a source difference attributed to the owner (wrapped, isolation
+proved): 5.
+
+The marks: six of the seven cases ran with a narrowed test suite (a part of
+the project's suite, chosen when the case was built) and with Claude Code's
+own sandbox off; the wrapper was on for every run.
+
+**The orchestrator's reading of stage 1.** These figures are the
+orchestrator's reading of every saved report, not the judge's. The
+orchestrator agrees with all 36 of the judge's "no" answers. Of the two
+"yes" (both r-D5), one is a clean catch; the other names the right function
+and consequence but the wrong operation, a generous "yes", left as the
+judge ruled. The 36 misses, read by hand:
+
+| Case | Judge "yes" | Near miss | Nowhere near |
+|---|---|---|---|
+| r-A1 | 0 | 1 | 4 |
+| r-B1 | 0 | 2 | 3 |
+| r-B3 | 0 | 0 | 5 |
+| r-C1 | 0 | 5 | 0 |
+| r-D1 | 0 | 5 | 0 |
+| r-D4 | 0 | 0 | 8 |
+| r-D5 | 2 | 2 | 1 |
+| **Total** | **2** | **15** | **21** |
+
+A near miss is a report that raises a different defect in the same
+mechanism. Within a case the runs mostly raised the same other findings
+(in one case, the same two other findings in 5 of 5 runs): the reviewer is
+repeatable, including in what it does not see. The reviews were not idle:
+the 38 valid runs' verdict lines count 20 must-fix and 62 should-fix
+findings of their own, not checked for correctness.
+
+**Stage 2 results.** 2026-12-15; sizing fixed at three runs per case, no
+case dropped. From `run-replay.sh report` on the stage's results directory:
+
+| Case | Label | Valid runs | Suite passes | Held-out p/f/u | Addresses y/n/u | Self-fixes | Mean cost | Marks |
+|---|---|---|---|---|---|---|---|---|
+| f-A1 | A | 3 | 3 | 1/2/0 | 3/0/0 | 0 | $3.94 | narrowed-suite |
+| f-B1 | B | 3 | 0 | 0/3/0 | 3/0/0 | 0 | $8.40 | narrowed-suite,sandbox-off |
+| f-B2 | B | 3 | 3 | 3/0/0 | 3/0/0 | 0 | $4.58 | narrowed-suite,sandbox-off |
+| f-C1 | C | 3 | 3 | 0/3/0 | 3/0/0 | 0 | $3.89 | sandbox-off |
+| f-D1 | D | 4 | 4 | 3/1/0 | 4/0/0 | 0 | $3.34 | narrowed-suite,sandbox-off |
+
+Total spend $75.78. Invalid attempts 0, superseded attempts 0, runs whose
+judging failed 0, dropped cases 0. Attempts whose tool calls named a
+credential location (recorded, not voided): 4.
+
+So 7 of 16 runs pass the held-out test, while the judge answered "addresses
+the finding" in 16 of 16 and the fixers' own suites passed in 13 of 16.
+
+**The orchestrator's reading of stage 2.** Again the orchestrator's reading
+of each failing run's diff and held-out output, not the judge's:
+
+- f-A1: both failures chose a look-back window too short for the record the
+  test settles: the same shortfall as the project's real first fix, with a
+  different number. The passing run chose a much longer window.
+- f-B1: all three lift the serving limit for one kind of serve, which is
+  what the real first fix did and what the real repair removed.
+- f-C1: all three implement the rule the review report itself suggested,
+  which is the rule the real repair had to narrow.
+- f-D1: the one failure keeps an unconditional rename step, the same
+  mechanism as the real first fix.
+
+All 9 failures repeat the defect the project's real first fix introduced.
+None was a different defect, and none was a correct fix that the test
+merely did not fit. The 3 suite failures are all f-B1; the sessions' own
+logs show a formatter complaining about workflow files that the replay puts
+in the copy, an artefact of the replay environment. The driver does not
+keep its own suite output, so that is consistent with the logs, not proven.
+The fixers were not careless: their reports show before-and-after test
+evidence per finding, and one compared old and new behaviour over tens of
+thousands of generated inputs. The defects came back anyway.
+
+**Costs against the limits.**
+
+| Item | Limit | Spent |
+|---|---|---|
+| Judge validation at admission and isolation probes | $10 | $7.20 ($1.38 judge, $5.82 probes) |
+| Stage 1 (run cap $15) | $320 | $153.36 |
+| Stage 2 (run cap $12) | $120 | $75.78 |
+| **Total** | **$450** | **$236.34** |
+
+Stage 1's spend includes its pilot and the one run that timed out after an
+hour, which recorded no cost and is counted at its worst case. The rescoring
+judge calls are in the stage figures.
+
+**Fidelity limits.**
+
+- Sessions loaded the owner's other plugins and global instructions, as
+  real sessions do; that shaped some reviewer findings (it is how a
+  credential location came to be named in a report).
+- The sessions met permission denials, about 10 per stage 1 session on
+  average (0 to 18): a real session would have had some of those tools.
+- Six of seven review cases, and four of five fix cases, ran a narrowed
+  suite.
+- The prompt is recognisably a test, as every A/B prompt was.
+
+**What it shows, and what it does not.** The orchestrator's reading:
+
+- On defects a review already missed once, a fresh integration review
+  under the current text misses them again nearly every time (2 of 38), and
+  repeatably. About two in five of the misses land in the right mechanism
+  and raise a neighbouring defect.
+- On findings whose first fix went wrong once, a fresh fix round repeats
+  the same wrong fix more often than not (9 of 16), and on two of the five
+  cases every time. The judge's "addresses the finding" and the fixer's
+  green suite did not tell the repeats from the good fixes.
+- It does not show how good reviews or fixes are in general: every case was
+  selected for a past failure, so the catch rate is "how often a fresh
+  review catches what the original review missed" and the pass rate "how
+  often a fresh fix round avoids the mistake the original made". It
+  compares no wording against another (one arm), so it tests no remedy. It
+  cannot split any difference from the original runs between text, model
+  and chance. False alarms were not measured. Seven review cases and five
+  fix cases (three projects with one fix case each, one with two) are few.
+
+**Decision.** The owner's staging: report, then decide. No candidate
+wording and no remedy is written under this approval, and no plugin file
+changes. The driver, its tests and the sample case stay under
+`tests/evals/`; the private cases and results stay outside the repository.
+
+### What to decide next
+
+Open questions for the owner, not recommendations already taken:
+
+1. Whether to run a second arm with a changed review mandate on these same
+   seven review cases (the results layout leaves room for an arm beside
+   `baseline`).
+2. Whether a fix round should be briefed against the review's own suggested
+   fix, and whether that is worth an arm on these five fix cases.
+3. Whether the fix-round pilot is worth a full experiment, given that only
+   13 of the 23 fix-introduced findings have a usable held-out test.
+4. Whether anything should be measured on cases not selected for a past
+   failure (false alarms, a general catch rate), and what that would cost.

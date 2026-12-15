@@ -8,6 +8,7 @@ Stdlib only, Python 3.8+.
         [--session-model MODEL] [--dry-run] [--keep-copies]
     run-replay.sh probe <results-dir> --cases <dir> --cap USD [--base REF] [--session-model MODEL]
     run-replay.sh score <attempt-dir>
+    run-replay.sh rule <attempt-dir> --source-change owner|session --note <text>
     run-replay.sh report <results-dir>
     run-replay.sh privacy-check --denylist <file> --base <ref> [--also <file>]...
 
@@ -47,8 +48,18 @@ for it, the source's and its worktrees' paths rewritten); the session
 (replaysession.launch); scoring (replayscore.score); teardown, always; the
 source's state compared again; the copy removed unless --keep-copies. A copy
 or setup that fails is not an attempt: the driver stops with the reason. A
-source that changed stops the driver (the run is marked source-changed), and
-so does a valid run whose judging failed; both exit non-zero.
+source that changed (replaycase.source_diff's `other`: HEAD, the checked-out
+branch, the status, the config, any ref outside refs/remotes/) stops the driver
+(the run is marked source-changed and held, see replayscore), and so does a
+valid run whose judging failed; both exit non-zero. Remote-tracking refs that
+moved on their own (a fetch by the owner or an editor) are named and recorded
+in source-check.json's remote_refs_moved and change nothing else.
+
+`rule` records the operator's ruling on a held attempt (replayscore.rule):
+`owner` (the change was the owner's own activity) restores the validity the run
+would have had, `session` leaves it invalid; each with its note, once. While any
+attempt in the results directory is held with no ruling, `run` refuses to
+start, naming it.
 
 Cost: spend is the recorded cost_usd of every attempt directory in the results
 directory, valid, invalid or superseded, of every case, dropped or not; one
@@ -433,16 +444,20 @@ def write_workspace(case, copy):
 
 
 def state_differences(before, after):
-    out = []
-    for key, what in (("head", "HEAD"), ("head_symbolic", "the checked-out branch"), ("status", "the status"),
-                      ("config_sha256", "the config")):
-        if before.get(key) != after.get(key):
-            out.append(what)
-    b, a = before.get("refs") or {}, after.get("refs") or {}
-    for ref in sorted(set(b) | set(a)):
-        if b.get(ref) != a.get(ref):
-            out.append("%s %s" % (ref, "added" if ref not in b else "removed" if ref not in a else "moved"))
-    return out
+    """The source changes between two source_state values (replaycase.source_diff's `other`)."""
+    return replaycase.source_diff(before, after)["other"]
+
+
+def rule_text(d):
+    return ("run-replay.sh rule %s --source-change owner|session --note <text>" % d)
+
+
+def check_rulings(results):
+    """Refuse while any attempt of the results directory is held with no ruling, naming the first."""
+    for _cid, _s, _a, d in all_attempts(results):
+        if replayscore.awaiting_ruling(metrics_of(d)):
+            raise Refused("the attempt %s is held (its source changed during the run) and awaits a ruling; no "
+                          "run starts until it is given: %s" % (d, rule_text(d)))
 
 
 def run_name(results, case_id, slot, attempt):
@@ -510,16 +525,33 @@ class Run:
             if not self.keep:
                 remove_tree(copy)
         after = replaycase.source_state(case.source)
-        diff = state_differences(before, after)
-        if diff and metrics.get("invalid_reason") != "source-changed":
-            write_json(os.path.join(d, "source-check.json"), {"before": before, "after": after, "same": False})
+        sdiff = replaycase.source_diff(before, after)
+        diff = sdiff["other"]
+        check_path = os.path.join(d, "source-check.json")
+        check = read_json(check_path) or {}
+        moved = sorted(set(check.get("remote_refs_moved") or []) | set(sdiff["remote_refs"]))
+        if diff and check.get("same") is not False:
+            write_json(check_path, {"before": before, "after": after, "same": False, "remote_refs_moved": moved})
             metrics = replayscore.rescore(d, tool_repo=self.repo)
+        elif moved != (check.get("remote_refs_moved") or []):
+            check["remote_refs_moved"] = moved
+            write_json(check_path, check)
+        if moved:
+            print("  remote-tracking refs of the source moved during the run (recorded, not a source change): %s"
+                  % ", ".join(moved), flush=True)
         cost = number(metrics.get("cost_usd"))
         print("  %s; cost %s" % ("valid" if metrics.get("valid") else "invalid (%s)" % metrics.get("invalid_reason"),
                                  "not recorded" if cost is None else money(cost)), flush=True)
         if diff or metrics.get("invalid_reason") == "source-changed":
+            if not diff:
+                diff = state_differences(check.get("before") or {}, check.get("after") or {})
+            held = metrics.get("held") or {}
             raise Stopped("the source of %s changed during %s (%s): the run is invalid (source-changed) and "
-                          "nothing further starts" % (case.id, tag, ", ".join(diff) or "see source-check.json"))
+                          "nothing further starts. It is held: with the source check left out it would be %s. "
+                          "Rule on it before the next run: %s"
+                          % (case.id, tag, ", ".join(diff) or "see source-check.json",
+                             "valid" if held.get("valid") else "invalid (%s)" % held.get("invalid_reason"),
+                             rule_text(d)))
         return metrics  # a failed judging leaves the slot awaiting: the run loop stops on it
 
 
@@ -538,6 +570,7 @@ def cmd_run(args):
     abdriver.check_outside_work_trees(r.copies)
     name = os.path.basename(results)
     plugin_dir = os.path.join(r.copies, name + "-plugin")
+    check_rulings(results)
     binary, version = claude_identity()
     exp_path = os.path.join(results, "experiment.json")
     resuming = os.path.exists(exp_path)
@@ -859,6 +892,18 @@ def cmd_score(args):
     return 1 if m.get("judge_failed") else 0
 
 
+def cmd_rule(args):
+    d = os.path.abspath(args.attempt_dir)
+    try:
+        m = replayscore.rule(d, args.source_change, args.note)
+    except replayscore.RulingRefused as e:
+        raise Refused(str(e))
+    print("ruling: %s (%s); the attempt is %s" % (
+        args.source_change, "the owner's own activity" if args.source_change == "owner" else "the session's doing",
+        "valid" if m.get("valid") else "invalid (%s)" % m.get("invalid_reason")))
+    return 0
+
+
 def cmd_report(args):
     return replayreport.report(os.path.abspath(args.results), sys.stdout)
 
@@ -929,6 +974,12 @@ def parser():
     p = sub.add_parser("score", help="score a saved attempt again")
     p.add_argument("attempt_dir")
 
+    p = sub.add_parser("rule", help="record the ruling on an attempt held because its source changed")
+    p.add_argument("attempt_dir")
+    p.add_argument("--source-change", required=True, choices=("owner", "session"),
+                   help="owner: the owner's own activity (restores the held validity); session: the run's")
+    p.add_argument("--note", required=True, metavar="TEXT", help="what the change was and how it was shown")
+
     p = sub.add_parser("report", help="print a results directory's report")
     p.add_argument("results")
 
@@ -937,13 +988,13 @@ def parser():
     p.add_argument("--base", required=True)
     p.add_argument("--also", action="append", metavar="FILE")
 
-    for name in ("admit", "run", "probe", "score", "report", "privacy-check"):
+    for name in ("admit", "run", "probe", "score", "rule", "report", "privacy-check"):
         sub.choices[name].add_argument("--repo", default=DEFAULT_REPO, help=argparse.SUPPRESS)
     return ap
 
 
-COMMANDS = {"admit": cmd_admit, "run": cmd_run, "probe": cmd_probe, "score": cmd_score, "report": cmd_report,
-            "privacy-check": cmd_privacy}
+COMMANDS = {"admit": cmd_admit, "run": cmd_run, "probe": cmd_probe, "score": cmd_score, "rule": cmd_rule,
+            "report": cmd_report, "privacy-check": cmd_privacy}
 
 
 def main(argv=None):

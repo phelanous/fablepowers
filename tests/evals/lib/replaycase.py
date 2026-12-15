@@ -398,6 +398,31 @@ def source_state(source):
             "config_sha256": config}
 
 
+REMOTE_REFS = "refs/remotes/"
+
+
+def source_diff(before, after):
+    """What differs between two source_state values: {"remote_refs": [names], "other": [descriptions]}.
+
+    remote_refs: the refs under refs/remotes/ added, removed or moved (a fetch by the owner or an editor;
+    not a source change). other: every other difference (HEAD, the checked-out branch, the status, the
+    config, any other ref added, removed or moved), described in words. Both empty: unchanged."""
+    other, remote = [], []
+    for key, what in (("head", "HEAD"), ("head_symbolic", "the checked-out branch"), ("status", "the status"),
+                      ("config_sha256", "the config")):
+        if before.get(key) != after.get(key):
+            other.append(what)
+    b, a = before.get("refs") or {}, after.get("refs") or {}
+    for ref in sorted(set(b) | set(a)):
+        if b.get(ref) == a.get(ref):
+            continue
+        if ref.startswith(REMOTE_REFS):
+            remote.append(ref)
+        else:
+            other.append("%s %s" % (ref, "added" if ref not in b else "removed" if ref not in a else "moved"))
+    return {"remote_refs": remote, "other": other}
+
+
 def snapshot(copy):
     """Every ref of the copy with its SHA, and its `git status --porcelain` output."""
     return {"refs": _refs(copy, False), "status": _copy_git(copy, ["status", "--porcelain"], "status")}

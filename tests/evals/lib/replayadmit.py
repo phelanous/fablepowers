@@ -13,7 +13,9 @@ first failure:
                       copy; the status after suite is compared with the
                       post-setup snapshot (fix: a difference fails, naming the
                       paths; review: the paths are listed in the detail);
-  4 source-unchanged  the source's HEAD, refs, status and config are as before;
+  4 source-unchanged  the source's HEAD, refs, status and config are as before
+                      (replaycase.source_diff: remote-tracking refs that moved
+                      meanwhile are named in the detail and do not fail it);
   5 layer-1           tracked files at head holding the source's absolute path
                       are listed; a tracked .claude/settings*.json or a file
                       under .claude/hooks/ that names an absolute path outside
@@ -31,7 +33,8 @@ first failure:
 It writes admission.json in the case directory: admitted, case_sha256, checks
 (a list of {"name", "ok", "detail"}), judge ("validated", "pending" or
 "failed"), judge_cost_usd, suite_seconds. The source is compared once more
-after the last check; a change there appends a failing source-unchanged entry.
+after the last check; a change there (other than remote-tracking refs moving)
+appends a failing source-unchanged entry.
 skip_judge records the judge check pending (not admitted); a later admit of the
 same digest whose other checks all passed runs the judge check alone.
 held_out_only (a fix case loaded with partial=True) runs checks 1 to 4 and the
@@ -198,17 +201,9 @@ def _status_changes(before, after):
     return sorted(set(_status_paths(b ^ a)))
 
 
-def _state_diff(before, after):
-    """Words naming what differs between two source_state values."""
-    out = []
-    for k in ("head_symbolic", "head", "status", "config_sha256"):
-        if before.get(k) != after.get(k):
-            out.append(k)
-    rb, ra = before.get("refs", {}), after.get("refs", {})
-    for name in sorted(set(rb) | set(ra)):
-        if rb.get(name) != ra.get(name):
-            out.append("ref %s" % name)
-    return out
+def _moved_note(diff):
+    return ("; remote-tracking refs moved meanwhile (not a source change): %s" % ", ".join(diff["remote_refs"])
+            if diff["remote_refs"] else "")
 
 
 def _run_name(case, what):
@@ -305,10 +300,10 @@ class _Admission:
 
     # 4
     def check_source(self):
-        diff = _state_diff(self.before, replaycase.source_state(self.case.source))
-        if diff:
-            raise CheckFailed("the source changed during admission: %s" % ", ".join(diff))
-        return "the source's HEAD, refs, status and config are unchanged"
+        diff = replaycase.source_diff(self.before, replaycase.source_state(self.case.source))
+        if diff["other"]:
+            raise CheckFailed("the source changed during admission: %s" % ", ".join(diff["other"]))
+        return "the source's HEAD, refs, status and config are unchanged" + _moved_note(diff)
 
     # 5
     def check_layer1(self):
@@ -518,7 +513,7 @@ def admit(case_dir, tool_repo, skip_judge=False, held_out_only=False, cap=None):
         for cp, _env in list(a.started):
             a.tear_down(cp)
         shutil.rmtree(a.root, ignore_errors=True)
-    diff = _state_diff(a.before, replaycase.source_state(case.source))
+    diff = replaycase.source_diff(a.before, replaycase.source_state(case.source))["other"]
     if diff and all(ch["ok"] for ch in a.checks):
         a.record(C_SOURCE, False, "the source changed during admission's later checks: %s" % ", ".join(diff))
         passed = False

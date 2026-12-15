@@ -101,6 +101,10 @@ if mode == "commit-source":
     subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q",
                     "--allow-empty", "-m", "touched"], cwd=conf["source"], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if mode == "fetch-source":
+    # what an editor's background fetch does to the owner's checkout: a remote-tracking ref moves
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", conf["fetched"]], cwd=conf["source"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 seat = "implementer" if fix else "reviewer"
 blocks = [{"type": "tool_use", "id": "toolu_seat", "name": "Agent",
            "input": {"subagent_type": "fablepowers:" + seat, "prompt": "do the work"}}]
@@ -669,6 +673,139 @@ class Stops(Base):
         with open(self.markers) as f:
             self.assertEqual(len(f.read().splitlines()), 1)  # teardown still ran
         self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+
+
+class OwnerActivity(Base):
+    """The owner's own activity in the source: remote-tracking refs are recorded; other changes are held."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.src.path, "update-ref", "refs/remotes/origin/main", self.src.base)
+        self.conf(fetched=self.src.head)
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+
+    def report(self):
+        rc, out = self.drive("report", self.results)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def footer(self, out, name):
+        for line in out.splitlines():
+            if line.startswith(name + ": "):
+                return line[len(name) + 2:]
+        self.fail("no %r line in:\n%s" % (name, out))
+
+    def held_run(self):
+        """r-A1 s1-a1 commits in the source: held; returns its directory."""
+        self.conf(queue=["commit-source"])
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        return self.attempt("r-A1", "s1-a1"), out
+
+    def rule(self, d, answer, note="checked against my shell history"):
+        return self.drive("rule", d, "--source-change", answer, "--note", note)
+
+    def test_a_remote_tracking_ref_moving_is_recorded_and_stops_nothing(self):
+        self.conf(queue=["fetch-source"])
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A2-s1-a1"])
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertTrue(m["valid"], m)
+        self.assertNotIn("held", m)
+        check = read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))
+        self.assertIs(check["same"], True)
+        self.assertEqual(check["remote_refs_moved"], ["refs/remotes/origin/main"])
+        self.assertEqual(read_json(os.path.join(self.attempt("r-A2", "s1-a1"), "source-check.json"))
+                         ["remote_refs_moved"], [])
+        self.assertIn("remote-tracking refs of the source moved during the run (recorded, not a source change): "
+                      "refs/remotes/origin/main", out)
+        self.assertNotIn("stopped", out)
+
+    def test_a_commit_in_the_source_holds_the_attempt_and_refuses_further_runs(self):
+        d, out = self.held_run()
+        self.assertEqual(len(self.sessions()), 1)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertIs(m["valid"], False)
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": True, "invalid_reason": None})
+        self.assertEqual(m["items"]["d1"]["answer"], "no")  # judged (the stand-in judge says no)
+        self.assertEqual(m["judge_calls"], 1)
+        self.assertIn("refs/heads/main moved", out)
+        self.assertIn("it would be valid", out)
+        self.assertIn("run-replay.sh rule %s --source-change owner|session" % d, out)
+        n = len(self.events())
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the attempt %s is held" % d, out)
+        self.assertIn("awaits a ruling", out)
+        self.assertEqual(self.events()[n:], [], "no session and no judging")
+        rc, out = self.run_cmd("--dry-run", runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("awaits a ruling", out)
+
+    def test_an_owner_ruling_restores_the_run_and_the_next_run_proceeds(self):
+        d, _out = self.held_run()
+        out = self.report()
+        self.assertEqual(self.footer(out, "Held attempts awaiting a ruling (source changed)"), "1")
+        self.assertEqual(self.footer(out, "Attempts restored by an owner ruling"), "0")
+        self.assertEqual(self.footer(out, "Invalid attempts"), "1 (source-changed 1)")
+        cost = self.metrics("r-A1", "s1-a1")["cost_usd"]
+        out = self.assert_ok(self.rule(d, "owner"))
+        self.assertIn("ruling: owner", out)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertIs(m["valid"], True)
+        self.assertIsNone(m["invalid_reason"])
+        self.assertEqual(m["ruling"]["source_change"], "owner")
+        self.assertEqual(m["ruling"]["note"], "checked against my shell history")
+        self.assertEqual(m["cost_usd"], cost)
+        out = self.report()
+        self.assertEqual(self.footer(out, "Held attempts awaiting a ruling (source changed)"), "0")
+        self.assertEqual(self.footer(out, "Attempts restored by an owner ruling"), "1")
+        self.assertEqual(self.footer(out, "Invalid attempts"), "0")
+        self.assertRegex(out, r"(?m)^r-A1 +A +1 +d1 0/1 ")  # counted as a valid judged run
+        n = len(self.sessions())
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual([s["copy"] for s in self.sessions()[n:]], ["r-A2-s1-a1"], "r-A1's slot is done")
+        self.assertFalse(os.path.exists(self.attempt("r-A1", "s1-a2")))
+
+    def test_a_session_ruling_leaves_it_invalid_and_the_slot_gets_its_second_attempt(self):
+        d, _out = self.held_run()
+        self.assert_ok(self.rule(d, "session", "the session committed there"))
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertIs(m["valid"], False)
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["ruling"]["source_change"], "session")
+        n = len(self.sessions())
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual([s["copy"] for s in self.sessions()[n:]], ["r-A1-s1-a2", "r-A2-s1-a1"])
+        self.assertTrue(self.metrics("r-A1", "s1-a2")["valid"])
+        out = self.report()
+        self.assertEqual(self.footer(out, "Held attempts awaiting a ruling (source changed)"), "0")
+        self.assertEqual(self.footer(out, "Attempts restored by an owner ruling"), "0")
+
+    def test_a_second_ruling_is_refused(self):
+        d, _out = self.held_run()
+        self.assert_ok(self.rule(d, "session"))
+        rc, out = self.rule(d, "owner")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("already ruled", out)
+        self.assertIs(self.metrics("r-A1", "s1-a1")["valid"], False)
+
+    def test_a_ruling_on_an_attempt_that_is_not_held_is_refused(self):
+        self.assert_ok(self.run_cmd(runs="1"))
+        before = self.metrics("r-A1", "s1-a1")
+        rc, out = self.rule(self.attempt("r-A1", "s1-a1"), "owner")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("is not held", out)
+        self.assertEqual(self.metrics("r-A1", "s1-a1"), before)
+
+    def test_rule_needs_its_flags(self):
+        d, _out = self.held_run()
+        self.assertEqual(self.drive("rule", d, "--source-change", "owner")[0], 2)
+        self.assertEqual(self.drive("rule", d, "--note", "x")[0], 2)
+        self.assertEqual(self.drive("rule", d, "--source-change", "maybe", "--note", "x")[0], 2)
+        self.assertNotIn("ruling", self.metrics("r-A1", "s1-a1"))
 
 
 class DryRun(Base):

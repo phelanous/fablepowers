@@ -19,7 +19,9 @@ item of every valid judged run. Fix: every valid run is counted, a run whose
 judging failed counting its item as unjudged. Spend is every attempt's
 recorded cost_usd, superseded and invalid ones included, an attempt with no
 recorded cost charged at the worst case of one run (run cap plus three judge
-calls of $0.30).
+calls of $0.30). The footer also counts the attempts held because their source
+changed that await a ruling, and those an `owner` ruling restored (superseded
+ones included in both); a restored attempt is otherwise counted as any valid run.
 
 privacy_check(denylist, base, also, repo, out) matches every term of the
 denylist (each non-empty line not starting with `#`, a literal string,
@@ -148,6 +150,7 @@ def report(results_dir, out):
 
     out.write(_settings_line(exp))
     superseded = 0
+    awaiting = restored = 0
     invalid = {}
     judge_failed = 0
     unscored = 0
@@ -163,6 +166,12 @@ def report(results_dir, out):
         for _slot, _att_no, att, met in _attempts(results_dir, cid):
             cost = met.get("cost_usd") if met else None
             spend += cost if isinstance(cost, (int, float)) else worst
+            if met and isinstance(met.get("held"), dict):
+                ruling = met.get("ruling")
+                if not isinstance(ruling, dict):
+                    awaiting += 1
+                elif ruling.get("source_change") == "owner":
+                    restored += 1
             if att.get("superseded"):
                 superseded += 1
                 continue
@@ -244,6 +253,8 @@ def report(results_dir, out):
     if unscored:
         out.write("Attempts with no metrics: %d\n" % unscored)
     out.write("Runs whose judging failed: %d\n" % judge_failed)
+    out.write("Held attempts awaiting a ruling (source changed): %d\n" % awaiting)
+    out.write("Attempts restored by an owner ruling: %d\n" % restored)
     out.write("Dropped cases: %d%s\n" % (len(dropped), (" (%s)" % ", ".join(dropped)) if dropped else ""))
     return 0
 

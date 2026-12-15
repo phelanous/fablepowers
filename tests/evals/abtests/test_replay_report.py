@@ -271,6 +271,35 @@ class ReviewReportTest(unittest.TestCase):
         self.assertEqual(rows(out)["r-A1"][2:5], ["3", "i1 3/3", "usually caught"])
         self.assertEqual(footer(out, "Runs whose judging failed"), "1")
 
+    def test_held_attempts_awaiting_a_ruling_and_restored_ones(self):
+        held = {"reason": "source-changed", "valid": True, "invalid_reason": None}
+        r = Results(self)
+        r.case("r-A1", "A")
+        r.case("r-A2", "A")
+        r.attempt("r-A1", answers={"i1": "yes"})
+        r.attempt("r-A1", valid=False, invalid_reason="source-changed", held=held, answers={"i1": "yes"})
+        code, out = r.run()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(footer(out, "Held attempts awaiting a ruling (source changed)"), "1")
+        self.assertEqual(footer(out, "Attempts restored by an owner ruling"), "0")
+        self.assertEqual(footer(out, "Invalid attempts"), "1 (source-changed 1)")
+        self.assertEqual(rows(out)["r-A1"][2:4], ["1", "i1 1/1"])
+        # restored by an owner ruling: counted as any valid run; one ruled session stays invalid
+        owner = {"source_change": "owner", "note": "the %s fetch" % MARKER, "time": "t"}
+        session = {"source_change": "session", "note": "the %s session" % MARKER, "time": "t"}
+        r2 = Results(self)
+        r2.case("r-A1", "A")
+        r2.attempt("r-A1", answers={"i1": "yes"})
+        r2.attempt("r-A1", held=held, ruling=owner, answers={"i1": "yes"})
+        r2.attempt("r-A1", valid=False, invalid_reason="source-changed", held=held, ruling=session,
+                   answers={"i1": "yes"})
+        code, out = r2.run()
+        self.assertEqual(footer(out, "Held attempts awaiting a ruling (source changed)"), "0")
+        self.assertEqual(footer(out, "Attempts restored by an owner ruling"), "1")
+        self.assertEqual(footer(out, "Invalid attempts"), "1 (source-changed 1)")
+        self.assertEqual(rows(out)["r-A1"][2:4], ["2", "i1 2/2"])
+        self.assertNotIn(MARKER, out)  # a ruling's note is not printed
+
     def test_marks(self):
         r = Results(self)
         r.case("r-A1", "A", narrowed=True)

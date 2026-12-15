@@ -170,6 +170,35 @@ class ReviewReportTest(unittest.TestCase):
         r2.case("r-A1", "A")
         self.assertIn("sizing not fixed", r2.run()[1].splitlines()[0])
 
+    def test_settings_line_shows_wrap(self):
+        for value, shown in ((True, "wrap on"), (False, "wrap off"), (None, "wrap -")):
+            r = Results(self)
+            r.case("r-A1", "A")
+            if value is not None:
+                r.exp["wrap"] = value
+            line = r.run()[1].splitlines()[0]
+            self.assertTrue(line.endswith("; " + shown), line)
+
+    def test_footer_counts_runs_attributed_to_the_owner(self):
+        r = Results(self)
+        r.case("r-A1", "A")
+        r.case("r-B1", "B")
+        r.attempt("r-A1", answers={"i1": "yes"})
+        r.attempt("r-A1", answers={"i1": "no"})
+        r.attempt("r-B1", answers={"i1": "yes"})
+        name = "Runs with a source difference attributed to the owner (wrapped, isolation proved)"
+        self.assertEqual(footer(r.run()[1], name), "0")
+        base = os.path.join(r.dir, "r-A1", "baseline")
+        write_json(os.path.join(base, "s1-a1", "source-check.json"),
+                   {"before": {}, "after": {}, "same": False, "remote_refs_moved": [], "attributed": "owner"})
+        write_json(os.path.join(base, "s2-a1", "source-check.json"),
+                   {"before": {}, "after": {}, "same": True, "remote_refs_moved": []})
+        code, out = r.run()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(footer(out, name), "1")
+        self.assertEqual(footer(out, "Invalid attempts"), "0")
+        self.assertEqual(rows(out)["r-A1"][2], "2")  # the attributed run counts as any valid run
+
     def test_readings_in_rows_at_five_three_and_other(self):
         r = Results(self)
         plan = {"r-A1": (5, 5), "r-A2": (5, 3), "r-A3": (5, 1), "r-B1": (3, 3), "r-B2": (3, 1), "r-B3": (3, 0),

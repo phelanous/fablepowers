@@ -6,9 +6,9 @@
 #        bash tests/evals/run-replay.sh run <results-dir> --stage review|fix --cases <dir>
 #          --runs N --cap USD [--run-cap USD] [--slots K] [--max-runs N]
 #          [--drop <case id>]... [--base <ref>] [--session-model <model id>]
-#          [--dry-run] [--keep-copies]
+#          [--dry-run] [--keep-copies] [--no-wrap]
 #        bash tests/evals/run-replay.sh probe <results-dir> --cases <dir> --cap USD
-#          [--base <ref>] [--session-model <model id>]
+#          [--base <ref>] [--session-model <model id>] [--no-wrap]
 #        bash tests/evals/run-replay.sh score <attempt-dir>
 #        bash tests/evals/run-replay.sh rule <attempt-dir> --source-change owner|session --note <text>
 #        bash tests/evals/run-replay.sh report <results-dir>

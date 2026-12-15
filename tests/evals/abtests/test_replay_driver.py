@@ -158,6 +158,14 @@ def read_json(path):
         return json.load(f)
 
 
+def bwrap_calls(roots):
+    """The argument lists the stand-in wrapper (replay_util) received, in order."""
+    if not os.path.exists(roots.bwrap_log):
+        return []
+    with open(roots.bwrap_log) as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         ctx = temp_roots()
@@ -304,7 +312,7 @@ class Order(Base):
         exp = self.exp()
         self.assertEqual(set(exp), {"stage", "runs", "cap_usd", "run_cap_usd", "base_sha", "plugin_sha256",
                                     "claude_version", "claude_bin", "session_model", "auto_allow_bash_if_sandboxed",
-                                    "sizing", "cases"})
+                                    "wrap", "isolation_proved", "sizing", "cases"})
         self.assertEqual((exp["stage"], exp["runs"], exp["cap_usd"], exp["run_cap_usd"]), ("review", 3, 200, 15))
         self.assertEqual(exp["base_sha"], self.base1)
         self.assertEqual(exp["claude_version"], VERSION)
@@ -964,6 +972,139 @@ class OwnerActivity(Base):
         self.assertNotIn("ruling", self.metrics("r-A1", "s1-a1"))
 
 
+class Isolation(Base):
+    """The wrapper, and a source change attributed to the owner where the label's isolation is proved."""
+
+    ATTRIBUTED = "Runs with a source difference attributed to the owner (wrapped, isolation proved)"
+
+    def setUp(self):
+        super().setUp()
+        git(self.src.path, "update-ref", "refs/remotes/origin/main", self.src.base)
+        self.conf(fetched=self.src.head)
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+
+    report = OwnerActivity.report
+    footer = OwnerActivity.footer
+    held_run = OwnerActivity.held_run
+
+    def probe_on_disk(self, wrapped=True, passed=True, label="A"):
+        write(os.path.join(self.results, "probe", label, "probe.json"),
+              json.dumps({"id": "r-A1", "label": label, "sandbox_mode": "off", "case_sandbox_mode": "strict",
+                          "wrapped": wrapped, "passed": passed, "detail": "", "cost_usd": 0.1, "files": [],
+                          "time": "t"}))
+
+    def test_every_session_is_wrapped_and_recorded_so(self):
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertIs(self.attempt_json("r-A1", "s1-a1")["wrapped"], True)
+        exp = self.exp()
+        self.assertIs(exp["wrap"], True)
+        self.assertEqual(exp["isolation_proved"], {"A": False})
+        calls = bwrap_calls(self.r)
+        self.assertEqual(len(calls), 2)
+        for args in calls:
+            masks = args[:args.index("--")]
+            self.assertIn(self.src.path, masks)
+            self.assertIn(self.r.private, masks)
+            self.assertNotIn(self.r.copies, masks)
+            self.assertEqual(args[args.index("--") + 1], self.claude)
+        self.assertIn("wrap: on; isolation proved for: none", self.run_cmd("--dry-run", runs="1")[1])
+        self.assertTrue(self.report().splitlines()[0].endswith("; wrap on"))
+
+    def test_with_isolation_proved_a_commit_in_the_source_is_the_owners_and_the_run_stands(self):
+        self.probe_on_disk()
+        self.conf(queue=["commit-source"])
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual(self.exp()["isolation_proved"], {"A": True})
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A2-s1-a1"])
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertIs(m["valid"], True, m)
+        self.assertNotIn("held", m)
+        check = read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))
+        self.assertIs(check["same"], False)
+        self.assertEqual(check["attributed"], "owner")
+        self.assertNotIn("attributed", read_json(os.path.join(self.attempt("r-A2", "s1-a1"), "source-check.json")))
+        self.assertIn("attributed to the owner", out)
+        self.assertIn("refs/heads/main moved", out)
+        self.assertNotIn("stopped", out)
+        self.assertIs(replay.replayscore.rescore(self.attempt("r-A1", "s1-a1"), tool_repo=self.tool)["valid"], True)
+        report = self.report()
+        self.assertEqual(self.footer(report, self.ATTRIBUTED), "1")
+        self.assertEqual(self.footer(report, "Invalid attempts"), "0")
+
+    def test_with_isolation_proved_a_remote_ref_moving_is_attributed_too(self):
+        self.probe_on_disk()
+        self.conf(queue=["fetch-source"])
+        self.assert_ok(self.run_cmd(runs="1"))
+        check = read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))
+        self.assertEqual((check["same"], check.get("attributed")), (False, "owner"))
+        self.assertEqual(check["remote_refs_moved"], ["refs/remotes/origin/main"])
+
+    def assert_held_as_before(self, out):
+        self.assertIn("stopped", out)
+        self.assertEqual(len(self.sessions()), 1)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": True, "invalid_reason": None})
+        self.assertNotIn("attributed", read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json")))
+        self.assertEqual(self.footer(self.report(), self.ATTRIBUTED), "0")
+
+    def test_with_no_probe_result_the_change_holds_the_run(self):
+        d, out = self.held_run()
+        self.assert_held_as_before(out)
+
+    def test_with_a_probe_made_without_the_wrapper_the_change_holds_the_run(self):
+        self.probe_on_disk(wrapped=False)
+        d, out = self.held_run()
+        self.assert_held_as_before(out)
+        self.assertEqual(self.exp()["isolation_proved"], {"A": False})
+
+    def test_with_a_failed_wrapped_probe_or_another_labels_the_change_holds_the_run(self):
+        self.probe_on_disk(passed=False)
+        self.probe_on_disk(label="B")
+        d, out = self.held_run()
+        self.assert_held_as_before(out)
+
+    def test_an_unwrapped_attempt_is_held_even_where_isolation_is_proved(self):
+        self.probe_on_disk()
+        self.conf(queue=["commit-source"])
+        rc, out = self.run_cmd("--no-wrap", runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIs(self.attempt_json("r-A1", "s1-a1")["wrapped"], False)
+        self.assertEqual(self.exp()["isolation_proved"], {"A": True})
+        self.assertEqual(bwrap_calls(self.r), [])
+        self.assert_held_as_before(out)
+
+    def test_the_probe_command_then_run_attributes_the_change(self):
+        self.conf(default="probe-denied")
+        self.assert_ok(self.drive("probe", self.results, "--cases", self.cases, "--cap", "10"))
+        self.conf(default="ok", queue=["commit-source"])
+        self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual(read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))
+                         ["attributed"], "owner")
+
+    def test_a_resume_with_the_other_wrap_value_is_refused(self):
+        self.assert_ok(self.run_cmd("--max-runs", "1", runs="1"))
+        rc, out = self.run_cmd("--no-wrap", runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("wrap off (--no-wrap given) differs from the recorded wrap on", out)
+        results = os.path.join(self.r.private, "2026-12-14-review-nowrap")
+        self.assert_ok(self.run_cmd("--no-wrap", "--max-runs", "1", runs="1", results=results))
+        self.assertIs(self.exp(results)["wrap"], False)
+        rc, out = self.run_cmd(runs="1", results=results)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("wrap on (no --no-wrap) differs from the recorded wrap off", out)
+        self.assert_ok(self.run_cmd("--no-wrap", runs="1", results=results))
+
+    def test_with_wrapping_on_and_no_wrapper_program_nothing_starts(self):
+        with mock.patch.dict(os.environ, {"REPLAY_BWRAP": os.path.join(self.r.tmp, "no-such-bwrap")}):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no-such-bwrap", out)
+        self.assertEqual(self.sessions(), [])
+        self.assertFalse(os.path.exists(self.attempt("r-A1", "s1-a1")))
+
+
 class DryRun(Base):
     def test_dry_run_writes_nothing(self):
         self.case("r-A1")
@@ -1056,14 +1197,30 @@ class Probe(Base):
 
     def test_a_probe_that_is_denied_passes_picks_the_strict_case_and_is_charged(self):
         out = self.assert_ok(self.probe())
-        self.assertIn("probe: A (r-A2) passed; mode proved: strict", out)
+        self.assertIn("probe: A (r-A2) passed; mode proved: the wrapper", out)
         self.assertEqual(len(self.sessions()), 1)
         self.assertEqual([(e["what"], e["id"], e["cost_usd"]) for e in self.ledger()], [("probe", "r-A2", COST)])
         rec = read_json(os.path.join(self.results, "probe", "A", "probe.json"))
-        self.assertEqual((rec["id"], rec["passed"]), ("r-A2", True))
+        self.assertEqual((rec["id"], rec["passed"], rec["wrapped"]), ("r-A2", True, True))
+        # wrapped, the probe runs with the sandbox off: only the wrapper keeps the shell out
+        self.assertEqual((rec["sandbox_mode"], rec["case_sandbox_mode"]), ("off", "strict"))
+        self.assertNotIn("sandbox", read_json(os.path.join(self.results, "probe", "A", "settings.json")))
+        calls = bwrap_calls(self.r)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(self.src.path, calls[0])
         self.assertTrue(os.path.isfile(os.path.join(self.results, "probe", "A", "transcript.jsonl")))
         self.assertEqual(sorted(os.listdir(self.r.copies)), ["2026-12-14-review"])
         self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
+
+    def test_no_wrap_proves_the_case_mode_and_not_isolation(self):
+        rc, out = self.drive("probe", self.results, "--cases", self.cases, "--cap", "10", "--no-wrap")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("probe: A (r-A2) passed; mode proved: strict", out)
+        self.assertIn("isolation is not proved", out)
+        rec = read_json(os.path.join(self.results, "probe", "A", "probe.json"))
+        self.assertEqual((rec["passed"], rec["wrapped"], rec["sandbox_mode"]), (True, False, "strict"))
+        self.assertIn("sandbox", read_json(os.path.join(self.results, "probe", "A", "settings.json")))
+        self.assertEqual(bwrap_calls(self.r), [])
 
     def test_a_successful_denied_read_fails(self):
         self.conf(default="probe-read")

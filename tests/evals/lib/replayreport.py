@@ -22,6 +22,10 @@ recorded cost charged at the worst case of one run (run cap plus three judge
 calls of $0.30). The footer also counts the attempts held because their source
 changed that await a ruling, and those an `owner` ruling restored (superseded
 ones included in both); a restored attempt is otherwise counted as any valid run.
+It counts too the attempts whose source-check.json attributes a source
+difference to the owner (a wrapped run of a label whose isolation was proved:
+such a run stands), and the settings line shows `wrap` (on, off, or `-` when
+experiment.json predates the wrapper).
 
 privacy_check(denylist, base, also, repo, out) matches every term of the
 denylist (each non-empty line not starting with `#`, a literal string,
@@ -82,7 +86,8 @@ def _read_json(path):
 
 
 def _attempts(results_dir, case_id):
-    """[(slot, attempt, attempt.json or {}, metrics.json or None)] for one case, in slot order."""
+    """[(slot, attempt, attempt.json or {}, metrics.json or None, source-check.json or {})] for one case, in
+    slot order."""
     base = os.path.join(results_dir, case_id, "baseline")
     try:
         names = os.listdir(base)
@@ -96,8 +101,9 @@ def _attempts(results_dir, case_id):
             continue
         att = _read_json(os.path.join(d, "attempt.json"))
         met = _read_json(os.path.join(d, "metrics.json"))
+        chk = _read_json(os.path.join(d, "source-check.json"))
         found.append((int(m.group(1)), int(m.group(2)), att if isinstance(att, dict) else {},
-                      met if isinstance(met, dict) else None))
+                      met if isinstance(met, dict) else None, chk if isinstance(chk, dict) else {}))
     found.sort(key=lambda t: (t[0], t[1]))
     return found
 
@@ -130,9 +136,11 @@ def _settings_line(exp):
         size = "not fixed"
     caps = "cap %s, run cap %s" % tuple(
         _money(exp[k]) if isinstance(exp.get(k), (int, float)) else "-" for k in ("cap_usd", "run_cap_usd"))
-    return ("Settings: stage %s; runs %s; %s; base %s; plugin sha256 %s; Claude Code %s; session model %s; sizing %s\n"
+    wrap = {True: "on", False: "off"}.get(exp.get("wrap"), "-")
+    return ("Settings: stage %s; runs %s; %s; base %s; plugin sha256 %s; Claude Code %s; session model %s; sizing %s; "
+            "wrap %s\n"
             % (exp.get("stage"), exp.get("runs"), caps, exp.get("base_sha"), exp.get("plugin_sha256"),
-               exp.get("claude_version"), exp.get("session_model"), size))
+               exp.get("claude_version"), exp.get("session_model"), size, wrap))
 
 
 def report(results_dir, out):
@@ -150,7 +158,7 @@ def report(results_dir, out):
 
     out.write(_settings_line(exp))
     superseded = 0
-    awaiting = restored = 0
+    awaiting = restored = attributed = 0
     invalid = {}
     judge_failed = 0
     unscored = 0
@@ -163,7 +171,9 @@ def report(results_dir, out):
         info = cases[cid] if isinstance(cases[cid], dict) else {}
         label = info.get("label", "?")
         live = []
-        for _slot, _att_no, att, met in _attempts(results_dir, cid):
+        for _slot, _att_no, att, met, chk in _attempts(results_dir, cid):
+            if chk.get("attributed") == "owner":
+                attributed += 1
             cost = met.get("cost_usd") if met else None
             spend += cost if isinstance(cost, (int, float)) else worst
             if met and isinstance(met.get("held"), dict):
@@ -255,6 +265,8 @@ def report(results_dir, out):
     out.write("Runs whose judging failed: %d\n" % judge_failed)
     out.write("Held attempts awaiting a ruling (source changed): %d\n" % awaiting)
     out.write("Attempts restored by an owner ruling: %d\n" % restored)
+    out.write("Runs with a source difference attributed to the owner (wrapped, isolation proved): %d\n"
+              % attributed)
     out.write("Dropped cases: %d%s\n" % (len(dropped), (" (%s)" % ", ".join(dropped)) if dropped else ""))
     return 0
 

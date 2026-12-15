@@ -38,7 +38,10 @@ changed is invalid (source-changed) and held: metrics.json gains held {"reason":
 "invalid_reason"}, the validity it would have had with the source check left out, and a held run that would
 be valid is judged, so its items are filled in. rule(attempt_dir, "owner"|"session", note) records the
 operator's ruling on a held attempt (once): owner restores the held validity, session leaves it invalid;
-rescore keeps a ruling and applies it again.
+rescore keeps a ruling and applies it again. When isolation is proved for the attempt (isolation_proved:
+it ran inside the wrapper, and experiment.json's isolation_proved holds for its label), the session could
+not reach the source, so any difference is recorded with same false and attributed "owner", and the run is
+neither invalid nor held for it (source_check_record, source_unchanged).
 
 A judging that fails (abjudge's cannot_answer, or three rejected answers) leaves the run valid with its
 items unjudged and judge_failed true; the driver stops on it. A fix whose diff alone is over
@@ -71,6 +74,7 @@ FIX_REPORT_GLOB = "reports/integration-fix*.md"
 BUDGET_SUBTYPE = "error_max_budget_usd"
 HELD_REASON = "source-changed"
 RULING_OWNER, RULING_SESSION = "owner", "session"
+ATTRIBUTED_OWNER = "owner"
 
 REASONS_COMMON = ("source-changed", "scoring-error", "timeout", "session-exit", "over-cap", "no-transcript",
                   "session-model", "seat-model", "outside-path")
@@ -148,6 +152,32 @@ def _experiment(attempt_dir):
 
 
 # --- outside paths ---------------------------------------------------------------------------------
+
+def isolation_proved(attempt_dir, label):
+    """True when the attempt ran inside the wrapper (attempt.json's wrapped) and its results directory's
+    experiment.json says the wrapper is proved for label (isolation_proved, set from a passed wrapped probe)."""
+    attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
+    proved = _experiment(attempt_dir).get("isolation_proved")
+    return attempt.get("wrapped") is True and isinstance(proved, dict) and proved.get(label) is True
+
+
+def source_check_record(before, after, isolated):
+    """source-check.json's object for two source states. Not isolated: same unless replaycase.source_diff
+    finds an `other` difference. Isolated (the session could not reach the source): any difference, remote
+    refs included, makes same false with attributed "owner", which does not make the run invalid."""
+    diff = replaycase.source_diff(before, after)
+    check = {"before": before, "after": after, "same": not diff["other"], "remote_refs_moved": diff["remote_refs"]}
+    if isolated:
+        check["same"] = not diff["other"] and not diff["remote_refs"]
+        if not check["same"]:
+            check["attributed"] = ATTRIBUTED_OWNER
+    return check
+
+
+def source_unchanged(check):
+    """True when a source-check.json object does not make the run source-changed."""
+    return isinstance(check, dict) and (check.get("same") is True or check.get("attributed") == ATTRIBUTED_OWNER)
+
 
 def _strings(value):
     if isinstance(value, str):
@@ -455,7 +485,7 @@ def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy
     self_fix = new_commit and not measures["implementer_dispatched"]
     untracked = []
     checks = [
-        ("source-changed", source_check and src.get("same") is not True),
+        ("source-changed", source_check and not source_unchanged(src)),
         (SCORING_ERROR, scoring_error is not None),
         ("timeout", attempt.get("timed_out") is True),
         ("session-exit", attempt.get("exit") != 0
@@ -666,10 +696,8 @@ def score(case, copy, attempt_dir, source_before, tool_repo, env=None, post_setu
     after = replaycase.snapshot(copy)
     _write_json(snap_path, {"post_setup": post_setup, "after": after})
     src_after = replaycase.source_state(case.source)
-    diff = replaycase.source_diff(source_before, src_after)
     _write_json(os.path.join(attempt_dir, "source-check.json"),
-                {"before": source_before, "after": src_after, "same": not diff["other"],
-                 "remote_refs_moved": diff["remote_refs"]})
+                source_check_record(source_before, src_after, isolation_proved(attempt_dir, case.label)))
     key = replaycase.workspace_key(case)
     workspace = os.path.join(copy, ".fablepowers", key)
     refused = []
@@ -755,7 +783,7 @@ def unscored(attempt_dir, error, tool_repo=None, copy=None, run_cap=None, model=
                      copy=copy)
     except Exception as e:  # the fallback: what is known, still invalid
         src = _read_json(os.path.join(attempt_dir, "source-check.json")) or {}
-        changed = src.get("same") is not True
+        changed = not source_unchanged(src)
         m = {"valid": False, "invalid_reason": HELD_REASON if changed else SCORING_ERROR, "judge_failed": False,
              "items": {}, "cost_usd": None, "session_cost_usd": None, "judge_cost_usd": 0.0, "judge_calls": 0,
              "refused_paths": [], "scoring_error": "%s; metrics from what was saved also failed: %s"

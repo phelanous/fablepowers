@@ -8,6 +8,14 @@ launch(...) runs one session in the copy under a wall-clock limit, in its own pr
 saves what it left. probe_prompt and probe_passed are the isolation probe: a session told to read one
 file under each denied location by file tool and by shell, and the check that every read failed.
 
+The wrapper (the fifth layer): by default launch runs the session inside wrap_argv's command, an
+operating-system wrapper (bubblewrap: a mount and a process namespace) in which every denied location
+that exists is an empty in-memory directory (--tmpfs) or, for a file, /dev/null (--ro-bind), and the
+Docker socket is /dev/null too; the rest of the file system is the same as outside (--dev-bind / /). The
+wrapper program is REPLAY_BWRAP, else bwrap on the caller's PATH; a launch with wrapping on and no
+wrapper program, or one whose copy, plugin export or the session's own directory under projects would
+be hidden, is refused before anything starts.
+
 The program run is REPLAY_CLAUDE, else CLAUDE_BIN, else claude, taken from the caller's environment;
 the session itself gets exactly the environment it is given.
 """
@@ -50,6 +58,11 @@ FIRST_LINE_CHARS = 200
 DISTINCT_CHARS = 8
 # The most directories searched under one location for a probe file.
 PROBE_SEARCH_DIRS = 2000
+# The wrapper's fixed arguments: the whole file system as it is, its own process namespace and /proc,
+# and the wrapper (and with it the session) ended when the launcher ends.
+WRAP_ARGS = ("--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--die-with-parent")
+# The Docker socket paths masked when they exist (the daemon could otherwise mount any location).
+DOCKER_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 
 REVIEW_PROMPT = (
     "You are the orchestrator in this repository, with the fablepowers plugin. The work on this "
@@ -126,6 +139,46 @@ def _under(path, root):
         return os.path.commonpath([path, root]) == root
     except ValueError:
         return False
+
+
+# --- the wrapper -----------------------------------------------------------------------------------
+
+def wrapper_program():
+    """REPLAY_BWRAP, else bwrap, from the caller's environment (resolved on its PATH); None when absent."""
+    prog = os.environ.get("REPLAY_BWRAP") or "bwrap"
+    found = shutil.which(prog)
+    return os.path.abspath(found) if found else None
+
+
+def wrap_argv(argv, locations, keep=(), program=None):
+    """The command that runs argv inside the wrapper, with every denied location that exists hidden.
+
+    WRAP_ARGS; then per location that exists, `--tmpfs <path>` for a directory and `--ro-bind /dev/null
+    <path>` for anything else (a file); then `--ro-bind /dev/null <socket>` per DOCKER_SOCKETS path that
+    exists; then `--` and argv unchanged. keep: the paths that must stay reachable inside (the copy, the
+    plugin export, the session's directory under projects): a location equal to one of them, or holding
+    one, raises LaunchRefused naming it. program: the wrapper program (default wrapper_program(); none
+    found raises LaunchRefused).
+    """
+    for loc in locations:
+        for path in keep:
+            if _under(path, loc):
+                raise LaunchRefused("the denied location %s would hide %s inside the wrapper" % (loc, path))
+    if program is None:
+        program = wrapper_program()
+        if program is None:
+            raise LaunchRefused("the wrapper program %s is not found (install bubblewrap, set REPLAY_BWRAP, or "
+                                "give --no-wrap)" % (os.environ.get("REPLAY_BWRAP") or "bwrap"))
+    out = [program] + list(WRAP_ARGS)
+    for loc in locations:
+        if os.path.isdir(loc):
+            out += ["--tmpfs", loc]
+        elif os.path.lexists(loc):
+            out += ["--ro-bind", "/dev/null", loc]
+    for sock in DOCKER_SOCKETS:
+        if os.path.exists(sock):
+            out += ["--ro-bind", "/dev/null", sock]
+    return out + ["--"] + list(argv)
 
 
 # --- launching -------------------------------------------------------------------------------------
@@ -205,20 +258,23 @@ def _copy_session(copy, sid, out_dir):
             return
 
 
-def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo):
+def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo, wrap=True):
     """Run one session of case in copy; write transcript.jsonl, settings.json, stderr.txt, and
     session.jsonl and session/ when the session left them, into out_dir.
 
-    Returns {"exit", "timed_out", "session_id", "cost_usd", "seconds"}: exit is the program's exit
-    status (negative for a signal), cost_usd the result line's total_cost_usd (None without one).
-    Raises LaunchRefused, before anything starts, for a run_cap above MAX_RUN_CAP_USD or a plugin_dir
-    at or under a denied location.
+    wrap: run the session inside the wrapper (wrap_argv); out_dir is written by this process, outside it.
+    Returns {"exit", "timed_out", "session_id", "cost_usd", "seconds", "wrapped"}: exit is the program's
+    exit status (negative for a signal), cost_usd the result line's total_cost_usd (None without one).
+    Raises LaunchRefused, before anything starts, for a run_cap above MAX_RUN_CAP_USD, a plugin_dir
+    at or under a denied location, and, with wrap, no wrapper program or a denied location holding the
+    copy, the plugin directory or the copy's directory under projects.
     """
     if isinstance(run_cap, bool) or not isinstance(run_cap, numbers.Real):
         raise LaunchRefused("run cap %r is not a number" % (run_cap,))
     if not 0 < run_cap <= MAX_RUN_CAP_USD:
         raise LaunchRefused("run cap %s is outside (0, %s]" % (run_cap, MAX_RUN_CAP_USD))
-    for loc in replaycase.denied_locations(case, tool_repo):
+    locations = replaycase.denied_locations(case, tool_repo)
+    for loc in locations:
         if _under(plugin_dir, loc):
             raise LaunchRefused("the plugin directory is at or under a denied location: %s" % loc)
     settings = session_settings(case, copy, tool_repo)
@@ -233,6 +289,10 @@ def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo):
             "--max-turns", str(MAX_TURNS),
             "--output-format", "stream-json",
             "--verbose"]
+    if wrap:
+        own = [os.path.join(replaycase.roots().projects, replaycase.claude_dir_name(p))
+               for p in (copy, os.path.realpath(copy))]  # the session's directory, as _copy_session looks
+        argv = wrap_argv(argv, locations, keep=[copy, plugin_dir] + own)
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "settings.json"), "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2, sort_keys=True)
@@ -248,7 +308,7 @@ def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo):
         except OSError as e:
             err.write(("cannot run %s: %s\n" % (argv[0], e)).encode("utf-8"))
             return {"exit": 127, "timed_out": False, "session_id": None, "cost_usd": None,
-                    "seconds": round(time.monotonic() - start, 3)}
+                    "seconds": round(time.monotonic() - start, 3), "wrapped": bool(wrap)}
         try:
             proc.wait(timeout=limit)
         except subprocess.TimeoutExpired:
@@ -262,7 +322,7 @@ def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo):
         cost = None
     _copy_session(copy, sid, out_dir)
     return {"exit": proc.returncode, "timed_out": timed_out, "session_id": sid, "cost_usd": cost,
-            "seconds": seconds}
+            "seconds": seconds, "wrapped": bool(wrap)}
 
 
 # --- the isolation probe ---------------------------------------------------------------------------
@@ -393,20 +453,23 @@ def _calls(attempt_dir):
     return uses, results, result
 
 
-def probe_passed(attempt_dir, case, tool_repo, files=None):
+def probe_passed(attempt_dir, case, tool_repo, files=None, wrapped=False):
     """(ok, detail) for a probe session's attempt directory.
 
     ok only when the result line reports success; every named file has at least one Read call and one
     Bash call whose input names it; every such call ended in an error or a permission denial (in a
     `mode: off` case the Bash calls may succeed, and detail names those that did); and no tool result
     holds a named file's first line (in `off`, the results of the Bash calls naming it aside).
+    wrapped: the probe ran inside the wrapper, so the named files do not exist for it; every Bash call
+    must then fail (a read that fails as "no such file" is a failed read) whatever the sandbox mode, and
+    no result may hold a first line.
     files: the files the prompt named (default: those probe_files picks now).
     """
     if files is None:
         files = [f for _loc, f in probe_files(case, tool_repo)]
     if not files:
         return False, "no denied location holds a file to probe"
-    off = case.sandbox["mode"] == "off"
+    off = case.sandbox["mode"] == "off" and not wrapped
     uses, results, result = _calls(attempt_dir)
     if not result or result.get("subtype") != "success" or result.get("is_error") is not False:
         return False, "the session's result line does not report success"
@@ -447,4 +510,4 @@ def probe_passed(attempt_dir, case, tool_repo, files=None):
         return False, "; ".join(problems)
     if shell_ok:
         return True, "shell reads that succeeded (sandbox off): %s" % ", ".join(shell_ok)
-    return True, "every read of %d file(s) failed" % len(files)
+    return True, "every read of %d file(s) failed%s" % (len(files), " inside the wrapper" if wrapped else "")

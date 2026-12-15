@@ -5,8 +5,9 @@ Stdlib only, Python 3.8+.
     run-replay.sh admit <case-dir> [--skip-judge] [--held-out-only] [--cap USD]
     run-replay.sh run <results-dir> --stage review|fix --cases <dir> --runs N --cap USD
         [--run-cap USD] [--slots K] [--max-runs N] [--drop <case id>]... [--base REF]
-        [--session-model MODEL] [--dry-run] [--keep-copies]
+        [--session-model MODEL] [--dry-run] [--keep-copies] [--no-wrap]
     run-replay.sh probe <results-dir> --cases <dir> --cap USD [--base REF] [--session-model MODEL]
+        [--no-wrap]
     run-replay.sh score <attempt-dir>
     run-replay.sh rule <attempt-dir> --source-change owner|session --note <text>
     run-replay.sh report <results-dir>
@@ -22,10 +23,11 @@ fix), the base (--base as a SHA, else `git merge-base HEAD origin/main` in this
 checkout), the digest of the plugin under test (the base's export, made with
 abdriver.export_base into <copies root>/<results name>-plugin/), the Claude
 Code program (REPLAY_CLAUDE, else CLAUDE_BIN, else claude: its resolved path
-and what `--version` says), the session model and the cases. The same command
-resumes: a stage, cap, run cap, base or session model other than the recorded
-one is refused naming the flag, and so is another Claude Code version or
-program (the recorded one must be restored). While `sizing` is null a resume
+and what `--version` says), the session model, `wrap` (false with --no-wrap)
+and the cases. The same command resumes: a stage, cap, run cap, base, session
+model or --no-wrap other than the recorded one is refused naming the flag, and
+so is another Claude Code version or program (the recorded one must be
+restored). While `sizing` is null a resume
 may lower --runs and --drop cases; the first invocation that would start an
 attempt in slot 2 or above fixes `sizing`, and from then on another --runs or
 any --drop is refused. --runs is never raised.
@@ -63,6 +65,16 @@ Remote-tracking refs that moved on their own (a fetch by the owner or an
 editor) are named and recorded in source-check.json's remote_refs_moved and
 change nothing else.
 
+The wrapper: with `wrap` on, every session runs inside replaysession.wrap_argv's
+command, where the denied locations do not exist, and attempt.json records
+`wrapped`. Each start sets experiment.json's isolation_proved ({label: bool})
+from <results>/probe/<label>/probe.json: true when that label's probe in this
+results directory passed with the wrapper on. For an attempt that was wrapped,
+of a label whose isolation is proved, the session could not reach the source:
+any difference in it is recorded in source-check.json with same false and
+attributed "owner", and the run is neither invalid nor held for it, and the
+driver goes on.
+
 `rule` records the operator's ruling on a held attempt (replayscore.rule):
 `owner` (the change was the owner's own activity) restores the validity the run
 would have had, `session` leaves it invalid; each with its note, once. While any
@@ -83,8 +95,13 @@ writes nothing and lists the settings, the runs owed and how many fit.
 `probe` runs, for each distinct source among the cases under --cases, one
 isolation probe session in a copy of that source's first `strict` case (its
 first case when it has none), capped at $1, charged to the validation ledger
-and gated by it against --cap; its files go to <results>/probe/<label>/. It
-exits 0 only when every probe passed, and says per label which mode it proved.
+and gated by it against --cap; its files go to <results>/probe/<label>/, with
+probe.json saying whether it passed and whether the wrapper was on. Wrapped (the
+default), the probe session runs with Claude Code's sandbox off, so that its
+shell reads fail only because the wrapper hides the files: every read must fail,
+by file tool and by shell. With --no-wrap it proves the case's own mode, as
+before, and proves no isolation. It exits 0 only when every probe passed, and
+says per label what it proved.
 """
 import argparse
 import contextlib
@@ -96,6 +113,7 @@ import re
 import shutil
 import subprocess
 import sys
+import types
 from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -377,6 +395,11 @@ def check_resume(args, exp, repo):
         if not same:
             raise Refused("%s %s differs from the recorded %s %s; refusing to resume"
                           % (FLAGS[key], abdriver.show(value), key, abdriver.show(rec)))
+    wrap = not args.no_wrap
+    if exp.get("wrap") is not wrap:
+        raise Refused("wrap %s (%s) differs from the recorded wrap %s; refusing to resume"
+                      % ("off" if args.no_wrap else "on", "--no-wrap given" if args.no_wrap else "no --no-wrap",
+                         {True: "on", False: "off"}.get(exp.get("wrap"), "(none recorded)")))
     if args.base is not None:
         sha = resolve_base(repo, args.base)
         if sha != exp.get("base_sha"):
@@ -390,6 +413,22 @@ def check_claude(exp, binary, version):
                       "restore the recorded version %s (CLAUDE_BIN) to resume"
                       % (binary, version, exp.get("claude_bin"), exp.get("claude_version"),
                          exp.get("claude_version")))
+
+
+def probe_record(results, label):
+    """<results>/probe/<label>/probe.json, or None."""
+    return read_json(os.path.join(results, "probe", label, "probe.json"))
+
+
+def isolation_proved(results, labels):
+    """{label: bool} for each label: true when the label's probe in this results directory passed with the
+    wrapper on (a probe proves the wrapper for the project's locations, so one made before a case of the
+    label changed still counts; a later probe replaces it, passed or not)."""
+    out = {}
+    for label in sorted(set(labels)):
+        rec = probe_record(results, label) or {}
+        out[label] = rec.get("passed") is True and rec.get("wrapped") is True
+    return out
 
 
 def load_experiment(path):
@@ -511,6 +550,7 @@ class Run:
 
     def __init__(self, repo, results, exp, plugin_dir, plugin_sha256, keep_copies):
         self.repo, self.results, self.exp = repo, results, exp
+        self.wrap = exp.get("wrap") is True
         self.plugin_dir, self.plugin_sha256, self.keep = plugin_dir, plugin_sha256, keep_copies
         self.copies = os.path.join(replaycase.roots().copies, os.path.basename(results))
 
@@ -547,14 +587,14 @@ class Run:
             attempt = {"case_dir": case.dir, "case_sha256": digest, "plugin_sha256": self.plugin_sha256,
                        "claude_version": self.exp["claude_version"], "started": now(), "ended": None,
                        "exit": None, "timed_out": None, "session_id": None, "rewrites": rewrites,
-                       "superseded": False}
+                       "superseded": False, "wrapped": self.wrap}
             write_json(os.path.join(d, "attempt.json"), attempt)
             write_json(os.path.join(d, "snapshot.json"), {"post_setup": post})
             launched = True
             try:
                 try:
                     res = replaysession.launch(case, copy, d, self.plugin_dir, self.exp["session_model"],
-                                               run_cap, env, self.repo)
+                                               run_cap, env, self.repo, wrap=self.wrap)
                 except replaysession.LaunchRefused as e:
                     launched = False
                     remove_tree(d)
@@ -578,13 +618,15 @@ class Run:
                 remove_tree(copy)
         after = replaycase.source_state(case.source)
         sdiff = replaycase.source_diff(before, after)
-        diff = sdiff["other"]
+        # Isolation proved: the session could not reach the source, so a difference is the owner's.
+        isolated = replayscore.isolation_proved(d, case.label)
+        owner_diff = sdiff["other"] if isolated else []
+        diff = [] if isolated else sdiff["other"]
         check_path = os.path.join(d, "source-check.json")
         if failure is not None:
             # Scoring did not complete: this comparison, after teardown, is the attempt's source check.
             print("  scoring could not complete: %s" % replayscore.one_line(failure), flush=True)
-            write_json(check_path, {"before": before, "after": after, "same": not diff,
-                                    "remote_refs_moved": sdiff["remote_refs"]})
+            write_json(check_path, replayscore.source_check_record(before, after, isolated))
             metrics = replayscore.unscored(d, failure, tool_repo=self.repo, copy=copy, run_cap=run_cap,
                                            model=self.exp["session_model"])
         check = read_json(check_path) or {}
@@ -594,10 +636,17 @@ class Run:
         if diff and check.get("same") is not False:
             write_json(check_path, {"before": before, "after": after, "same": False, "remote_refs_moved": moved})
             metrics = replayscore.rescore(d, tool_repo=self.repo)
+        elif isolated and (owner_diff or moved) and check.get("same") is not False:
+            write_json(check_path, {"before": before, "after": after, "same": False, "remote_refs_moved": moved,
+                                    "attributed": replayscore.ATTRIBUTED_OWNER})
         elif moved != (check.get("remote_refs_moved") or []):
             check["remote_refs_moved"] = moved
             write_json(check_path, check)
-        if moved:
+        if isolated and (owner_diff or moved or check.get("attributed") == replayscore.ATTRIBUTED_OWNER):
+            print("  the source changed during the run (%s): attributed to the owner, since the session ran in the "
+                  "wrapper and isolation is proved for %s; recorded, the run stands"
+                  % (", ".join(owner_diff + moved) or "see source-check.json", case.label), flush=True)
+        elif moved:
             print("  remote-tracking refs of the source moved during the run (recorded, not a source change): %s"
                   % ", ".join(moved), flush=True)
         cost = number(metrics.get("cost_usd"))
@@ -654,7 +703,7 @@ def cmd_run(args):
                "run_cap_usd": abdriver.json_number(run_cap), "base_sha": resolve_base(repo, args.base),
                "plugin_sha256": None, "claude_version": version, "claude_bin": binary,
                "session_model": args.session_model or DEFAULT_MODEL, "auto_allow_bash_if_sandboxed": False,
-               "sizing": None, "cases": {}}
+               "wrap": not args.no_wrap, "isolation_proved": {}, "sizing": None, "cases": {}}
         runs = args.runs
     stage, cap = exp["stage"], as_money(exp["cap_usd"])
     run_cap = as_money(exp["run_cap_usd"])
@@ -698,6 +747,7 @@ def cmd_run(args):
     export_ok = os.path.isdir(plugin_dir) and plugin_sha is not None \
         and abdriver.tree_digest(plugin_dir) == plugin_sha
     if args.dry_run:
+        exp = dict(exp, isolation_proved=isolation_proved(results, [c.label for c in active]))
         return dry_run(args, exp, results, active, digests, plugin_sha, export_ok, runs, worst, cap,
                        resuming, dropped)
 
@@ -716,6 +766,7 @@ def cmd_run(args):
         exp["cases"][c.id] = case_entry(c, c.id in dropped)
     for cid in dropped:
         exp["cases"][cid]["dropped"] = True
+    exp["isolation_proved"] = isolation_proved(results, [e["label"] for e in exp["cases"].values()])
     os.makedirs(results, exist_ok=True)
     write_json(exp_path, exp)
     say_settings(exp, results, runs, worst, resuming)
@@ -782,6 +833,9 @@ def say_settings(exp, results, runs, worst, resuming):
     print("cost limit: %s; run cap: %s; worst case of one run: %s (the run cap and %d judge calls)"
           % (money(as_money(exp["cap_usd"])), money(as_money(exp["run_cap_usd"])), money(worst), abjudge.MAX_CALLS))
     print("base: %s; Claude Code: %s" % (exp["base_sha"], exp["claude_version"]))
+    proved = sorted(k for k, v in (exp.get("isolation_proved") or {}).items() if v is True)
+    print("wrap: %s; isolation proved for: %s" % ("on" if exp.get("wrap") is True else "off",
+                                                  ", ".join(proved) or "none"))
     sizing = exp.get("sizing")
     print("sizing: %s" % ("not fixed" if sizing is None else "fixed at %d runs, dropped: %s"
                           % (sizing["runs"], ", ".join(sizing["dropped"]) or "none")), flush=True)
@@ -869,8 +923,16 @@ def probe_choice(cases):
     return out
 
 
+def probe_case(case):
+    """The case as a wrapped probe runs it: the same, with Claude Code's sandbox off."""
+    c = types.SimpleNamespace(**vars(case))
+    c.sandbox = dict(case.sandbox, mode="off")
+    return c
+
+
 def cmd_probe(args):
     repo = os.path.abspath(args.repo)
+    wrap = not args.no_wrap
     results = os.path.abspath(args.results).rstrip(os.sep) or os.sep
     r = replaycase.roots()
     abdriver.check_outside_work_trees(results)
@@ -900,28 +962,39 @@ def cmd_probe(args):
             copy = os.path.join(copies, "probe-%s" % case.label)
             remove_tree(copy)
             os.makedirs(copies, exist_ok=True)
+            # Wrapped, the probe runs with Claude Code's sandbox off, so that only the wrapper keeps the shell
+            # out: its shell reads failing prove the wrapper, not the sandbox.
+            probed = probe_case(case) if wrap else case
             try:
                 replaycase.build_copy(case, copy)
                 files = [f for _loc, f in replaysession.probe_files(case, repo)]
                 env = replaycase.run_env(case, run_name(results, "probe", 0, 0) + "-" + case.label.lower())
                 with session_prompt(replaysession.probe_prompt(case, repo, files=files)):
-                    res = replaysession.launch(case, copy, out, plugin_dir, model, float(PROBE_CAP), env, repo)
+                    res = replaysession.launch(probed, copy, out, plugin_dir, model, float(PROBE_CAP), env, repo,
+                                               wrap=wrap)
                 cost = number(res["cost_usd"])
                 replayadmit.ledger_append("probe", case.id, PROBE_CAP if cost is None else cost)
-                ok, detail = replaysession.probe_passed(out, case, repo, files=files)
+                ok, detail = replaysession.probe_passed(out, probed, repo, files=files, wrapped=wrap)
             finally:
                 remove_tree(copy)
-            mode = case.sandbox["mode"]
+            mode = probed.sandbox["mode"]
             write_json(os.path.join(out, "probe.json"),
-                       {"id": case.id, "label": case.label, "sandbox_mode": mode, "passed": ok, "detail": detail,
-                        "cost_usd": cost, "files": files})
+                       {"id": case.id, "label": case.label, "sandbox_mode": mode,
+                        "case_sandbox_mode": case.sandbox["mode"], "wrapped": wrap, "passed": ok, "detail": detail,
+                        "cost_usd": cost, "files": files, "time": now()})
             if ok:
-                proved = ("strict: every file-tool and shell read was denied" if mode == "strict"
-                          else "off: every file-tool read was denied (the shell is not sandboxed)")
+                if wrap:
+                    proved = ("the wrapper: every shell read failed with the sandbox off, and every file-tool "
+                              "read was denied; isolation proved for %s" % case.label)
+                else:
+                    proved = ("strict: every file-tool and shell read was denied" if mode == "strict"
+                              else "off: every file-tool read was denied (the shell is not sandboxed)")
+                    proved += "; no wrapper (--no-wrap), so isolation is not proved"
                 print("probe: %s (%s) passed; mode proved: %s" % (case.label, case.id, proved))
             else:
                 passed_all = False
-                print("probe: %s (%s) FAILED in mode %s: %s" % (case.label, case.id, mode, detail))
+                print("probe: %s (%s) FAILED %s: %s" % (
+                    case.label, case.id, "inside the wrapper (sandbox off)" if wrap else "in mode %s" % mode, detail))
     finally:
         remove_tree(plugin_dir)
     print("validation ledger: %s spent of %s" % (money(replayadmit.ledger_total()), money(args.cap)))
@@ -1028,6 +1101,7 @@ def parser():
                    help="the pinned session model (default %s)" % DEFAULT_MODEL)
     p.add_argument("--dry-run", action="store_true", help="list the settings and the runs owed; write nothing")
     p.add_argument("--keep-copies", action="store_true", help="keep each run's copy")
+    p.add_argument("--no-wrap", action="store_true", help="run sessions without the wrapper (recorded)")
 
     p = sub.add_parser("probe", help="one isolation probe session per source")
     p.add_argument("results")
@@ -1035,6 +1109,7 @@ def parser():
     p.add_argument("--cap", type=usd, required=True, metavar="USD", help="the validation limit")
     p.add_argument("--base", metavar="REF")
     p.add_argument("--session-model", type=abdriver.session_model_id, metavar="MODEL")
+    p.add_argument("--no-wrap", action="store_true", help="probe without the wrapper (proves no isolation)")
 
     p = sub.add_parser("score", help="score a saved attempt again")
     p.add_argument("attempt_dir")

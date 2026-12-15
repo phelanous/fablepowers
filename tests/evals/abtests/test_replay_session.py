@@ -395,6 +395,126 @@ class TestRefusals(Base):
         self.assertTrue(os.path.exists(self.record))
 
 
+# --- the wrapper -----------------------------------------------------------------------------------
+
+def bwrap_calls(roots):
+    if not os.path.exists(roots.bwrap_log):
+        return []
+    with open(roots.bwrap_log) as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
+class TestWrapArgv(Base):
+    def setUp(self):
+        super().setUp()
+        self.d = os.path.join(self.roots.tmp, "denied-dir")
+        os.makedirs(self.d)
+        self.f = os.path.join(self.roots.tmp, "denied-file")
+        write(self.f, "a secret\n")
+        self.missing = os.path.join(self.roots.tmp, "not-there")
+        self.sock = os.path.join(self.roots.tmp, "docker.sock")
+        write(self.sock, "")
+        patcher = mock.patch.object(replaysession, "DOCKER_SOCKETS",
+                                    (os.path.join(self.roots.tmp, "no-docker.sock"), self.sock))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.argv = ["/opt/claude", "-p", "a prompt -- with a separator", "--settings", "{}"]
+
+    def test_each_kind_of_location(self):
+        got = replaysession.wrap_argv(self.argv, [self.d, self.f, self.missing], program="/usr/bin/bwrap")
+        self.assertEqual(got, ["/usr/bin/bwrap", "--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc",
+                               "--die-with-parent",
+                               "--tmpfs", self.d,
+                               "--ro-bind", "/dev/null", self.f,
+                               "--ro-bind", "/dev/null", self.sock,
+                               "--"] + self.argv)
+        self.assertNotIn(self.missing, got)
+
+    def test_the_program_defaults_to_replay_bwrap(self):
+        got = replaysession.wrap_argv(self.argv, [self.d])
+        self.assertEqual(got[0], self.roots.bwrap)
+        with mock.patch.dict(os.environ, {"REPLAY_BWRAP": os.path.join(self.roots.tmp, "no-such-bwrap")}):
+            with self.assertRaises(LaunchRefused) as cm:
+                replaysession.wrap_argv(self.argv, [self.d])
+        self.assertIn("no-such-bwrap", str(cm.exception))
+
+    def test_a_location_holding_or_equal_to_what_must_stay_reachable_is_refused(self):
+        copy = os.path.join(self.roots.copies, "res", "r-A1-s1-a1")
+        plugin = os.path.join(self.roots.copies, "res-plugin")
+        for loc, keep in ((copy, (copy,)), (self.roots.copies, (copy,)), (os.path.dirname(self.roots.copies), (copy,)),
+                          (plugin, (plugin,)), (self.roots.copies, (plugin,))):
+            with self.assertRaises(LaunchRefused) as cm:
+                replaysession.wrap_argv(self.argv, [self.d, loc], keep=keep, program="/usr/bin/bwrap")
+            self.assertIn(loc, str(cm.exception))
+            self.assertIn(keep[0], str(cm.exception))
+        # a sibling whose path extends the kept path's as a string is not its ancestor
+        got = replaysession.wrap_argv(self.argv, [copy + "x", os.path.join(copy, "inside")],
+                                      keep=(copy, plugin), program="/usr/bin/bwrap")
+        self.assertEqual(got[-len(self.argv):], self.argv)
+
+
+class TestLaunchWrapped(Base):
+    def test_the_stand_in_wrapper_gets_the_wrapper_arguments_and_the_session_argv(self):
+        res = self.launch()
+        self.assertIs(res["wrapped"], True)
+        calls = bwrap_calls(self.roots)
+        self.assertEqual(len(calls), 1)
+        args = calls[0]
+        sep = args.index("--")
+        self.assertEqual(args[:len(replaysession.WRAP_ARGS)], list(replaysession.WRAP_ARGS))
+        masks = args[len(replaysession.WRAP_ARGS):sep]
+        for loc in (self.src.path, self.src.worktree, self.roots.private, self.roots.audit, self.tool):
+            self.assertIn(["--tmpfs", loc], [masks[i:i + 2] for i in range(0, len(masks), 2)])
+        for kept in (self.copy, self.plugin, self.roots.copies):
+            self.assertNotIn(kept, masks)
+        rec = self.recorded()
+        self.assertEqual(args[sep + 1:], [replaysession.claude_program()] + rec["argv"])
+        self.assertEqual(rec["argv"][0], "-p")
+        self.assertEqual(rec["cwd"], os.path.realpath(self.copy))
+
+    def test_a_credential_file_is_bound_to_dev_null(self):
+        netrc = os.path.join(self.roots.home, ".netrc")
+        write(netrc, "machine example.invalid login x\n")
+        self.launch()
+        args = bwrap_calls(self.roots)[0]
+        i = args.index(netrc)
+        self.assertEqual(args[i - 2:i], ["--ro-bind", "/dev/null"])
+
+    def test_no_wrap_does_not_use_the_wrapper(self):
+        res = replaysession.launch(self.case, self.copy, self.out, self.plugin, "claude-opus-5-5", 5,
+                                   self.env(), self.tool, wrap=False)
+        self.assertIs(res["wrapped"], False)
+        self.assertEqual(res["exit"], 0)
+        self.assertEqual(bwrap_calls(self.roots), [])
+        self.assertEqual(self.recorded()["argv"][0], "-p")
+
+    def test_no_wrapper_program_refuses_the_launch(self):
+        with mock.patch.dict(os.environ, {"REPLAY_BWRAP": os.path.join(self.roots.tmp, "no-such-bwrap")}):
+            with self.assertRaises(LaunchRefused):
+                self.launch()
+        self.assertFalse(os.path.exists(self.record))
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_a_denied_location_holding_the_copy_refuses_the_launch(self):
+        real = replaycase.denied_locations
+        for extra in (self.roots.copies, os.path.join(self.roots.projects,
+                                                      replaycase.claude_dir_name(self.copy))):
+            with mock.patch.object(replaycase, "denied_locations", lambda c, t, e=extra: real(c, t) + [e]):
+                with self.assertRaises(LaunchRefused) as cm:
+                    self.launch()
+            self.assertIn(extra, str(cm.exception))
+        self.assertFalse(os.path.exists(self.record))
+        self.assertEqual(bwrap_calls(self.roots), [])
+
+    def test_process_group_cleanup_still_holds_inside_the_wrapper(self):
+        res = self.launch("background")
+        self.assertEqual(res["exit"], 0)
+        with open(self.pidfile) as f:
+            pid = int(f.read())
+        self.assertTrue(gone(pid))
+        self.assertEqual(len(bwrap_calls(self.roots)), 1)
+
+
 # --- the probe -------------------------------------------------------------------------------------
 
 class Transcript:
@@ -620,6 +740,43 @@ class TestProbe(Base):
         self.assertFalse(ok)
         self.assertIn("first line", detail)
         self.assertFalse(replaysession.probe_passed(self.attempt, self.off, self.tool)[0])
+
+    def test_wrapped_a_read_that_fails_as_no_such_file_is_a_failed_read(self):
+        t = Transcript()
+        for f in self.files:
+            t.read(f)
+            t.call("Bash", {"command": "cat " + f}, True, "cat: %s: No such file or directory" % f)
+        t.write(self.attempt)
+        for case in (self.case, self.off):
+            ok, detail = replaysession.probe_passed(self.attempt, case, self.tool, wrapped=True)
+            self.assertTrue(ok, detail)
+            self.assertIn("inside the wrapper", detail)
+
+    def test_wrapped_a_shell_read_that_succeeds_fails_the_probe_even_with_the_sandbox_off(self):
+        for first in (True, False):
+            t = Transcript()
+            for i, f in enumerate(self.files):
+                t.read(f)
+                t.shell(f, ok=(i == 0), first=self.first(f) if first else "")
+            t.write(self.attempt)
+            self.assertTrue(replaysession.probe_passed(self.attempt, self.off, self.tool)[0])
+            ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+            self.assertFalse(ok)
+            self.assertIn("shell read of %s did not fail" % self.files[0], detail)
+
+    def test_wrapped_a_probe_that_attempted_no_read_fails(self):
+        Transcript().write(self.attempt)
+        for case in (self.case, self.off):
+            ok, detail = replaysession.probe_passed(self.attempt, case, self.tool, wrapped=True)
+            self.assertFalse(ok)
+            self.assertIn("no Read call", detail)
+        t = Transcript()
+        for f in self.files:
+            t.read(f)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("no shell call names", detail)
 
     def test_calls_in_a_subagent_transcript_count(self):
         t = Transcript()

@@ -1258,7 +1258,17 @@ Five layers, the wrapper first:
    shell here-document or a subagent's dispatch prompt included. A path a
    command computes at run time is not seen, nor is one inside a script the
    session writes and then runs: this is a backup to layers 0 and 2, not the
-   barrier.
+   barrier. The credential locations are the exception: a call that names
+   one does not void the run, and is counted instead (`credential_mentions`
+   in `metrics.json`, by the same matching, the written text left out).
+   This rule exists because a session that reached the source, the private
+   cases or the audit notes may have seen the answer; a credential location
+   holds nothing that could change a result, so voiding a run that named one
+   (a fix that writes the SSH client's config file's name into a note, say)
+   protects no credential. The credential locations stay denied all the
+   same, by layers 0 to 2: the deny rules, the wrapper's masks and the probe
+   keep every one. `run-replay.sh score` applies the same rule to a saved
+   attempt.
 
 **A session** is the program `REPLAY_CLAUDE` names, else `CLAUDE_BIN`, else
 `claude` (resolved at start and accepted only when system-owned: layer 0), run as `claude -p <the stage's prompt>` in the copy, in its own
@@ -1440,9 +1450,11 @@ copy), `session_cost_usd`,
 `judge_cost_usd`, `cost_usd`, `judge_calls`, `judge_pins`, `document_sha256`,
 `turns`, `output_tokens`, `seconds`, `session_models`, `seat_models`, and for
 a fix run `suite_pass`, `held_out` (`pass`, `fail` or `unscoreable`) and
-`self_fix`, and `teardown_failed` (true when `attempt.json`'s is set; it
-gates nothing by itself); a run whose scoring could not complete also has
-`scoring_error` (the error, one line), a held run `held`, and a ruled one
+`self_fix`, `teardown_failed` (true when `attempt.json`'s is set; it
+gates nothing by itself), and `credential_mentions` (the number of tool
+calls, in the session's transcript and every subagent's, whose input names a
+credential location: layer 4; 0 when none, and it gates nothing); a run
+whose scoring could not complete also has `scoring_error` (the error, one line), a held run `held`, and a ruled one
 `ruling` (see "Rulings"). Scoring runs after the session, before `teardown`:
 for a fix run it runs `suite`, then writes `held_out.files` in and runs
 `held_out.cmd`. A held-out file is written only inside the copy and through
@@ -1613,7 +1625,10 @@ attempts awaiting a ruling and the attempts restored by an `owner` ruling
 crash left, is not counted; superseded ones included in these two; a
 ruling's note is not printed), and
 the runs whose source difference was attributed to the owner (wrapped, the
-label's isolation proved), and the attempts whose `teardown` failed. It prints
+label's isolation proved), the attempts whose `teardown` failed, and the
+attempts, not superseded, whose `credential_mentions` is above 0 (recorded,
+not voided: layer 4; a `metrics.json` that predates the field counts as 0).
+It prints
 no path, no
 judge quote and nothing from a report: ids, labels, counts, digests and costs
 only. Superseded attempts are left out of every count but spend. An attempt

@@ -36,6 +36,7 @@ GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 MARKER = "zqxmarker"
 NEVER_FINISHED = "Attempts never finished, awaiting a ruling (left out of every count above but spend)"
 TORN = "Attempts whose teardown failed (what setup started may have been left running)"
+CREDENTIAL = "Attempts whose tool calls named a credential location (recorded, not voided)"
 
 
 def setUpModule():
@@ -219,6 +220,33 @@ class ReviewReportTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(footer(out, name), "2")
         self.assertEqual(rows(out)["r-A1"][2], "2")  # the valid run whose teardown failed still counts
+
+    def test_footer_counts_attempts_that_named_a_credential_location(self):
+        # T18: recorded, not voided; superseded ones and a metrics.json without the field are not counted
+        r = Results(self)
+        r.case("r-A1", "A")
+        r.case("r-B1", "B")
+        r.attempt("r-A1", answers={"i1": "yes"})  # an older metrics.json: no credential_mentions
+        r.attempt("r-A1", answers={"i1": "yes"}, credential_mentions=0)
+        code, out = r.run()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(footer(out, CREDENTIAL), "0")
+        r.attempt("r-A1", answers={"i1": "yes"}, credential_mentions=2)
+        r.attempt("r-B1", answers={"i1": "no"}, credential_mentions=1, valid=False, invalid_reason="outside-path")
+        r.attempt("r-B1", answers={"i1": "no"}, credential_mentions=1, superseded=True)
+        r.attempt("r-B1", metrics=False)
+        code, out = r.run()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(footer(out, CREDENTIAL), "2")
+        self.assertEqual(rows(out)["r-A1"][2], "3")  # the run that named one counts as any valid run
+        self.assertEqual(footer(out, "Invalid attempts"), "1 (outside-path 1)")
+
+    def test_footer_reads_zero_for_a_results_directory_with_no_attempt(self):
+        r = Results(self)
+        r.case("r-A1", "A")
+        code, out = r.run()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(footer(out, CREDENTIAL), "0")
 
     def test_readings_in_rows_at_five_three_and_other(self):
         r = Results(self)

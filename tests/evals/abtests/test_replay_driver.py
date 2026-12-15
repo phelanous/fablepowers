@@ -108,7 +108,11 @@ if mode != "noreport":
     else:
         write(os.path.join(ws, "reports", "review-integration.md"),
               "# Integration review\n\n**Verdict:** 1 must-fix\n\n1. (must-fix) Something is wrong.\n")
-if mode == "commit-source":
+if mode in ("change-wrapper", "change-wrapper-commit-source"):
+    # the wrapper program's bytes changed from inside the session, after its launch
+    with open(conf["wrapper"], "a") as f:
+        f.write("# changed by the session\n")
+if mode in ("commit-source", "change-wrapper-commit-source"):
     subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q",
                     "--allow-empty", "-m", "touched"], cwd=conf["source"], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1226,11 +1230,19 @@ class WrappedSteps(Base):
             return real(argv, *a, **kw)
         return mock.patch.object(replay.replaysession, "wrap_argv", side_effect=wrap_argv)
 
+    def commit_in_source(self):
+        """A teardown.sh line that commits in the source (what a teardown reaching it would do)."""
+        return ("git -C '%s' -c user.name=x -c user.email=x@example.invalid commit -q --allow-empty -m t\n"
+                % self.src.path)
+
     def test_an_unwrapped_teardown_holds_a_source_change_even_with_isolation_proved(self):
-        self.case("r-A1", priority=1)
+        # (c2-1b: the change now comes during teardown; one made before it is judged by the pre-teardown span)
+        d = self.case("r-A1", priority=1)
         self.case("r-A2", priority=2)
+        write(os.path.join(d, "teardown.sh"),
+              "#!/bin/sh\necho \"$PWD\" >> '%s'\n%s" % (self.markers, self.commit_in_source()), 0o755)
+        self.admit(d)
         self.probe_on_disk()
-        self.conf(queue=["commit-source"])
         with self.refuse_for("teardown.sh"):
             rc, out = self.run_cmd(runs="1")
         self.assertEqual(rc, 1, out)
@@ -1247,6 +1259,7 @@ class WrappedSteps(Base):
         self.assertIs(check["same"], False)
         self.assertNotIn("attributed", check)
         self.assertIn("the source of r-A1 changed", out)
+        self.assertIn("(during teardown)", out)
         self.assertNotIn("attributed to the owner", out)
         with open(self.markers) as f:
             self.assertEqual(len(f.read().splitlines()), 1)  # teardown still ran, outside the wrapper
@@ -1274,12 +1287,16 @@ class WrappedSteps(Base):
 
 
     def test_a_teardown_that_never_reached_the_wrapper_holds_a_source_change_even_with_isolation_proved(self):
-        # teardown raised before it ran at all: with no teardown step recorded, the window is not proved
+        # teardown raised before it reached the wrapper: with no teardown step recorded, the teardown span is not
+        # proved (c2-1b: the change is made in that span; one made before it is judged by the pre-teardown span)
         self.case("r-A1", priority=1)
         self.case("r-A2", priority=2)
         self.probe_on_disk()
-        self.conf(queue=["commit-source"])
-        with mock.patch.object(replay.replaycase, "run_teardown", side_effect=RuntimeError("teardown broke")):
+
+        def broken(*_a, **_kw):
+            git(self.src.path, "commit", "-q", "--allow-empty", "-m", "during teardown")
+            raise RuntimeError("teardown broke")
+        with mock.patch.object(replay.replaycase, "run_teardown", side_effect=broken):
             rc, out = self.run_cmd(runs="1")
         self.assertEqual(rc, 1, out)
         self.assertNotIn("teardown", self.attempt_json("r-A1", "s1-a1")["steps"])
@@ -1350,6 +1367,227 @@ class WrapperIdentity(Base):
         self.assertFalse(self.isolated({"wrapped": True, "wrapper": w, "steps": steps},
                                        dict(exp, isolation_proved={"A": False})))
         self.assertFalse(self.isolated({"wrapped": True, "wrapper": w, "steps": steps}, exp, label="B"))
+
+
+class TeardownSpan(Base):
+    """Integration fix c2-1b, item 1: the source is compared immediately before teardown as well as after it.
+    Teardown runs with the Docker sockets usable, in a copy a session has written to, so a change that appears
+    during it is held whatever the proof; one before it follows the rule of the steps run so far."""
+
+    probe_on_disk = Isolation.probe_on_disk
+
+    def setUp(self):
+        super().setUp()
+        git(self.src.path, "update-ref", "refs/remotes/origin/main", self.src.base)
+        self.socks = (os.path.join(self.r.tmp, "docker-a.sock"),)
+        write(self.socks[0], "")
+        patcher = mock.patch.object(replay.replaysession, "DOCKER_SOCKETS", self.socks)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def check(self, cid="r-A1"):
+        return read_json(os.path.join(self.attempt(cid, "s1-a1"), "source-check.json"))
+
+    def teardown_commits(self, d, extra=""):
+        write(os.path.join(d, "teardown.sh"),
+              "#!/bin/sh\ngit -C '%s' -c user.name=x -c user.email=x@example.invalid commit -q --allow-empty "
+              "-m 'during teardown'\n%s" % (self.src.path, extra), 0o755)
+        self.admit(d)
+
+    def test_with_everything_wrapped_a_change_while_the_session_runs_is_attributed_and_the_run_stands(self):
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.probe_on_disk()
+        self.conf(queue=["commit-source"])
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        a = self.attempt_json("r-A1", "s1-a1")
+        self.assertEqual(a["steps"], {"session": True, "git": True, "teardown": True})
+        self.assertEqual(a["docker_kept"], {"teardown": True})
+        self.assertTrue(self.metrics("r-A1", "s1-a1")["valid"])
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A2-s1-a1"])
+        check = self.check()
+        self.assertEqual((check["same"], check["attributed"]), (False, "owner"))
+        spans = check["spans"]
+        self.assertEqual(spans["to_teardown"]["attributed"], "owner")
+        self.assertIn("HEAD", spans["to_teardown"]["other"])
+        self.assertEqual(spans["teardown"]["other"], [])
+        self.assertNotIn("held", spans["teardown"])
+        self.assertEqual(check["pre_teardown"]["head"], check["after"]["head"])
+        self.assertNotEqual(check["pre_teardown"]["head"], check["before"]["head"])
+        self.assertIn("attributed to the owner", out)
+
+    def test_with_everything_wrapped_a_change_made_by_teardown_is_held_and_stops_the_driver(self):
+        d = self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.teardown_commits(d)
+        self.probe_on_disk()
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.exp()["isolation_proved"], {"A": True})
+        a = self.attempt_json("r-A1", "s1-a1")
+        self.assertEqual(a["steps"], {"session": True, "git": True, "teardown": True})
+        self.assertEqual(len(self.sessions()), 1)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": True, "invalid_reason": None})
+        check = self.check()
+        self.assertIs(check["same"], False)
+        self.assertNotIn("attributed", check)
+        self.assertEqual(check["spans"]["to_teardown"]["other"], [])
+        self.assertIs(check["spans"]["teardown"]["held"], True)
+        self.assertIn("HEAD", check["spans"]["teardown"]["other"])
+        self.assertIn("HEAD (during teardown)", out)
+        self.assertNotIn("attributed to the owner", out)
+
+    def test_a_change_made_by_a_teardown_run_with_the_docker_sockets_masked_is_attributed(self):
+        # the rule's other side: no case's teardown runs so now, but one that did would be proved
+        d = self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.teardown_commits(d)
+        self.probe_on_disk()
+        real = replay.Run.teardown
+
+        def masked(run, case, copy, env, step):
+            return real(run, case, copy, env, (lambda name, keep_docker=False: step(name)) if step else None)
+        with mock.patch.object(replay.Run, "teardown", masked):
+            out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertNotIn("docker_kept", self.attempt_json("r-A1", "s1-a1"))
+        check = self.check()
+        self.assertEqual(check["attributed"], "owner")
+        self.assertEqual(check["spans"]["teardown"]["attributed"], "owner")
+        self.assertIn("attributed to the owner", out)
+
+    def assert_pre_teardown_recorded(self, out):
+        self.assertEqual(self.metrics("r-A1", "s1-a1")["invalid_reason"], "source-changed")
+        check = self.check()
+        self.assertIsInstance(check["pre_teardown"], dict)
+        # the session's own commit, before teardown: attributed in its span; teardown's: held
+        self.assertEqual(check["spans"]["to_teardown"]["attributed"], "owner")
+        self.assertIn("HEAD", check["spans"]["to_teardown"]["other"])
+        self.assertIs(check["spans"]["teardown"]["held"], True)
+        self.assertIn("HEAD", check["spans"]["teardown"]["other"])
+        self.assertNotEqual(check["pre_teardown"]["head"], check["before"]["head"])
+        self.assertNotEqual(check["pre_teardown"]["head"], check["after"]["head"])
+        self.assertNotIn("attributed", check)
+        self.assertIn("HEAD (during teardown)", out)
+
+    def test_the_pre_teardown_comparison_is_recorded_when_teardown_raises(self):
+        self.case("r-A1", priority=1)
+        self.probe_on_disk()
+        self.conf(queue=["commit-source"])
+
+        def broken(*_a, **_kw):
+            git(self.src.path, "commit", "-q", "--allow-empty", "-m", "during teardown")
+            raise RuntimeError("teardown broke")
+        with mock.patch.object(replay.replaycase, "run_teardown", side_effect=broken):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("teardown broke", self.metrics("r-A1", "s1-a1")["scoring_error"])
+        self.assert_pre_teardown_recorded(out)
+
+    def test_the_pre_teardown_comparison_is_recorded_when_teardown_times_out(self):
+        d = self.case("r-A1", priority=1)
+        self.teardown_commits(d, "sleep 60\n")
+        self.probe_on_disk()
+        self.conf(queue=["commit-source"])
+        real = replay.replaycase.run_teardown
+
+        def short(case, copy, env, wrap=None):
+            case.timeout_minutes = dict(case.timeout_minutes, setup=0.05)  # three seconds
+            return real(case, copy, env, wrap=wrap)
+        with mock.patch.object(replay.replaycase, "run_teardown", side_effect=short):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("teardown did not finish in time", out)
+        self.assertIs(self.attempt_json("r-A1", "s1-a1")["steps"]["teardown"], True)
+        self.assert_pre_teardown_recorded(out)
+
+
+class WrapperRecheck(Base):
+    """Integration fix c2-1b, item 2: the wrapper program's identity is taken again immediately before every
+    wrapped execution and compared with the one the run started with."""
+
+    probe_on_disk = Isolation.probe_on_disk
+
+    def test_a_wrapper_changed_between_the_start_of_run_and_the_launch_refuses_the_launch(self):
+        d = self.case("r-A1", priority=1)
+        # setup runs after the start of run (and its wrapper identity) and before the launch
+        write(os.path.join(d, "setup.sh"), "#!/bin/sh\necho '# changed by setup' >> '%s'\n" % self.r.bwrap, 0o755)
+        self.admit(d)
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("r-A1 s1-a1 was not run", out)
+        self.assertIn("the wrapper program %s is not the one identified at the start" % self.r.bwrap, out)
+        self.assertEqual(self.sessions(), [])
+        self.assertEqual([c for c in bwrap_calls(self.r) if c[c.index("--") + 1] == self.claude], [])
+        self.assertFalse(os.path.exists(self.attempt("r-A1", "s1-a1")))
+
+    def test_a_wrapper_changed_between_the_session_and_the_suite_holds_the_change_and_stops(self):
+        suite = ["sh", "-c", "exit 0  # the suite"]
+        d = self.case("f-A1", admit=False, suite=suite)
+        write(os.path.join(d, "ledger.md"),
+              "review integration | abc1234 | 1 must-fix | reports/review-integration.md\n")
+        self.admit(d)
+        results = os.path.join(self.r.private, "2026-12-14-fix")
+        write(os.path.join(results, "probe", "A", "probe.json"), json.dumps({
+            "label": "A", "wrapped": True, "passed": True,
+            "wrapper": replay.replaysession.wrapper_identity(self.r.bwrap)}))
+        started = replay.replaysession.wrapper_identity(self.r.bwrap)
+        self.conf(queue=["change-wrapper-commit-source"], wrapper=self.r.bwrap)
+        rc, out = self.run_cmd(stage="fix", runs="1", results=results)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.exp(results)["isolation_proved"], {"A": True})
+        a = read_json(os.path.join(self.attempt("f-A1", "s1-a1", results), "attempt.json"))
+        self.assertEqual(a["wrapper"], started)  # the identity the session ran under
+        self.assertIs(a["steps"]["session"], True)
+        self.assertIs(a["steps"]["git"], False)
+        self.assertIs(a["steps"].get("suite", False), False)
+        self.assertEqual(a["wrapper_changed"]["step"], "git")
+        self.assertEqual(a["wrapper_changed"]["expected"], started)
+        self.assertEqual(a["wrapper_changed"]["found"], replay.replaysession.wrapper_identity(self.r.bwrap))
+        self.assertEqual([c for c in bwrap_calls(self.r) if c[c.index("--") + 1:] == suite], [])
+        m = self.metrics("f-A1", "s1-a1", results)
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        check = read_json(os.path.join(self.attempt("f-A1", "s1-a1", results), "source-check.json"))
+        self.assertNotIn("attributed", check)
+        self.assertIs(check["spans"]["to_teardown"]["held"], True)
+        self.assertNotIn("attributed to the owner", out)
+        self.assertIn("stopped", out)
+        self.assertIn("the wrapper program %s changed during f-A1 s1-a1" % self.r.bwrap, out)
+
+    def test_a_wrapper_changed_before_teardown_attributes_nothing_in_the_attempt(self):
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.probe_on_disk()
+        self.conf(queue=["commit-source"])  # before teardown: attributed, were the wrapper unchanged
+        real = replay.replaycase.run_teardown
+
+        def changed_first(case, copy, env, wrap=None):
+            with open(self.r.bwrap, "a") as f:
+                f.write("# changed before teardown\n")
+            return real(case, copy, env, wrap=wrap)
+        with mock.patch.object(replay.replaycase, "run_teardown", side_effect=changed_first):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        a = self.attempt_json("r-A1", "s1-a1")
+        self.assertEqual(a["wrapper_changed"]["step"], "teardown")
+        self.assertIs(a["steps"]["teardown"], False)
+        self.assertIn("teardown ran outside the wrapper", out)
+        check = read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))
+        self.assertNotIn("attributed", check)
+        self.assertIs(check["spans"]["to_teardown"]["held"], True)
+        self.assertEqual(self.metrics("r-A1", "s1-a1")["invalid_reason"], "source-changed")
+        self.assertIn("the wrapper program %s changed during r-A1 s1-a1" % self.r.bwrap, out)
+
+    def test_a_wrapper_changed_with_the_source_unchanged_still_stops_the_driver(self):
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.conf(queue=["change-wrapper"], wrapper=self.r.bwrap)
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.sessions()), 1)
+        self.assertEqual(self.attempt_json("r-A1", "s1-a1")["wrapper_changed"]["step"], "git")
+        self.assertIn("stopped: the wrapper program %s changed during r-A1 s1-a1" % self.r.bwrap, out)
 
 
 class CopyRemoval(Base):

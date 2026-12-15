@@ -40,10 +40,13 @@ be valid is judged, so its items are filled in. rule(attempt_dir, "owner"|"sessi
 operator's ruling on a held attempt (once): owner restores the held validity, session leaves it invalid;
 rescore keeps a ruling and applies it again. When isolation is proved for the attempt (isolation_proved:
 the session and every command the driver ran in the copy after it ran inside the wrapper, the very wrapper
-whose probe passed for its label), nothing the session influenced could reach the source, so any difference
-is recorded with same false and attributed "owner", and the run is neither invalid nor held for it
-(source_check_record, source_unchanged). score's git reads in the copy, the suite and the held-out command
-run through the driver's wrap function when it gives one.
+whose probe passed for its label), none of them had file access to the source or the control sockets the
+wrapper hides, so any difference is recorded with same false and attributed "owner", and the run is
+neither invalid nor held for it (source_check_record, source_unchanged). The driver then replaces score's
+record with source_check_spans', which compares the source immediately before teardown as well as after
+it, and holds a difference that appears during a teardown run with the Docker sockets usable. score's git
+reads in the copy, the suite and the held-out command run through the driver's wrap function when it gives
+one.
 
 A judging that fails (abjudge's cannot_answer, or three rejected answers) leaves the run valid with its
 items unjudged and judge_failed true; the driver stops on it. A fix whose diff alone is over
@@ -184,6 +187,60 @@ def source_check_record(before, after, isolated):
         if not check["same"]:
             check["attributed"] = ATTRIBUTED_OWNER
     return check
+
+
+def source_check_spans(before, pre, after, isolated, teardown_isolated, mid=None):
+    """source-check.json's object for an attempt whose source was compared immediately before teardown (pre) as
+    well as after teardown and the copy's removal (after). Two comparisons, each recorded under spans:
+
+    to_teardown, before to pre (and to mid, scoring's own comparison, when given): a difference is attributed to
+    the owner when isolated (the attempt's isolation proved for every step run so far, replayscore's
+    isolation_proved before teardown), else held, as source_check_record decides;
+    teardown, pre (else mid, else before) to after: a difference is attributed only when teardown_isolated
+    (isolated, and teardown ran wrapped with the Docker sockets masked), else held: a teardown that kept the
+    Docker sockets could have reached the source through the daemon, whatever the proof.
+
+    Each span holds other and remote_refs (replaycase.source_diff's), attributable, and attributed "owner" or
+    held true when it found a difference that counts. same is true when no span did; attributed "owner" is set
+    when some span did and none is held; remote_refs_moved is every remote-tracking ref that moved. pre None
+    (the source could not be read before teardown) leaves to_teardown to mid alone."""
+    first = [s for s in (mid, pre) if s is not None]
+    other1, refs1 = [], []
+    for state in first:
+        d = replaycase.source_diff(before, state)
+        other1 += [x for x in d["other"] if x not in other1]
+        refs1 += [x for x in d["remote_refs"] if x not in refs1]
+    start = pre if pre is not None else (mid if mid is not None else before)
+    d2 = replaycase.source_diff(start, after)
+
+    def span(other, refs, attributable):
+        sp = {"other": list(other), "remote_refs": list(refs), "attributable": bool(attributable)}
+        if other or (attributable and refs):
+            if attributable:
+                sp["attributed"] = ATTRIBUTED_OWNER
+            else:
+                sp["held"] = True
+        return sp
+
+    spans = {"to_teardown": span(other1, refs1, isolated),
+             "teardown": span(d2["other"], d2["remote_refs"], teardown_isolated)}
+    counted = [sp for sp in spans.values() if "held" in sp or "attributed" in sp]
+    check = {"before": before, "pre_teardown": pre, "after": after, "same": not counted,
+             "remote_refs_moved": sorted(set(refs1) | set(d2["remote_refs"])), "spans": spans}
+    if counted and not any(sp.get("held") for sp in counted):
+        check["attributed"] = ATTRIBUTED_OWNER
+    return check
+
+
+def held_differences(check):
+    """The differences a source-check.json object holds the run for, a teardown span's marked so."""
+    spans = check.get("spans") if isinstance(check, dict) and isinstance(check.get("spans"), dict) else {}
+    out = []
+    for name, suffix in (("to_teardown", ""), ("teardown", " (during teardown)")):
+        sp = spans.get(name) if isinstance(spans.get(name), dict) else {}
+        if sp.get("held"):
+            out += [str(x) + suffix for x in sp.get("other") or []]
+    return out
 
 
 def source_unchanged(check):

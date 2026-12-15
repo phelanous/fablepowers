@@ -13,13 +13,18 @@ operating-system wrapper (bubblewrap: a mount and a process namespace) in which 
 that exists is an empty in-memory directory (--tmpfs) or, for a file, /dev/null (--ro-bind), the user's
 runtime directory (/run/user/<uid>: the session bus, the user's systemd manager, agent sockets, rootless
 container sockets) is an empty in-memory directory, and the system D-Bus socket and the Docker sockets
-are /dev/null too; the rest of the file system is the same as outside (--dev-bind / /), and the network
-is not unshared. The wrapper program is REPLAY_BWRAP, else bwrap on the caller's PATH (wrapper_identity:
-its real path and the sha256 of its bytes, which the driver records); a launch with wrapping on and no
-wrapper program, one whose copy, plugin export or the session's own directory under projects would be
-hidden, or one whose PATH or session program lies under the runtime directory, is refused before
-anything starts. The driver runs every later command in the copy (the suite, the held-out command, its
-git reads, teardown) through wrap_argv too, teardown alone with the Docker sockets left usable.
+are /dev/null too; the rest of the file system is the same as outside (--dev-bind / /). What it does not
+hide: the network is not unshared, so services listening on the machine's local ports and sockets in the
+abstract namespace (the X server's, for one) stay reachable from inside; ~/.Xauthority is a denied location,
+so the cookie in it is not there inside (a cookie file kept elsewhere outside the runtime directory, or an X
+server that admits the local user without a cookie, is not covered). The wrapper program is
+REPLAY_BWRAP, else bwrap on the caller's PATH (wrapper_identity: its real path and the sha256 of its bytes,
+which the driver records); a launch with wrapping on and no wrapper program, one whose copy, plugin export
+or the session's own directory under projects would be hidden, one whose PATH or session program lies under
+the runtime directory, or one whose wrapper program no longer has the identity given (check_wrapper, taken
+immediately before the start), is refused before anything starts. The driver runs every later command in
+the copy (the suite, the held-out command, its git reads, teardown) through wrap_argv too, after the same
+identity check, teardown alone with the Docker sockets left usable.
 
 The program run is REPLAY_CLAUDE, else CLAUDE_BIN, else claude, taken from the caller's environment;
 the session itself gets exactly the environment it is given.
@@ -323,18 +328,47 @@ def _copy_session(copy, sid, out_dir):
             return
 
 
-def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo, wrap=True, program=None, undenied=()):
+class _Unchecked:
+    """launch's identity default: the wrapper program is not compared with a recorded identity."""
+
+
+UNCHECKED = _Unchecked()
+
+
+def check_wrapper(program, identity):
+    """The wrapper program's identity now (wrapper_identity: its real path and sha256, taken again), when it is
+    identity; else LaunchRefused naming the program and both identities. The driver calls it immediately before
+    every wrapped execution, so a wrapper replaced after it was identified is never run as the proved one."""
+    got = wrapper_identity(program)
+    if got != identity:
+        raise LaunchRefused("the wrapper program %s is not the one identified at the start (%s): it is now %s; "
+                            "nothing is run under it" % (program, identity_text(identity), identity_text(got)))
+    return got
+
+
+def identity_text(identity):
+    """A wrapper identity as one phrase: its path and sha256, or "none"."""
+    if not isinstance(identity, dict):
+        return "none"
+    return "%s, sha256 %s" % (identity.get("path"), identity.get("sha256"))
+
+
+def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo, wrap=True, program=None, undenied=(),
+           identity=UNCHECKED):
     """Run one session of case in copy; write transcript.jsonl, settings.json, stderr.txt, and
     session.jsonl and session/ when the session left them, into out_dir.
 
     wrap: run the session inside the wrapper (wrap_argv); out_dir is written by this process, outside it.
     program: the wrapper program (default wrapper_program()). undenied: as session_settings takes it.
-    Returns {"exit", "timed_out", "session_id", "cost_usd", "seconds", "wrapped"}: exit is the program's
-    exit status (negative for a signal), cost_usd the result line's total_cost_usd (None without one).
+    identity: with wrap, the wrapper program's recorded identity (wrapper_identity); its identity is taken
+    again immediately before the session starts (check_wrapper) and a difference refuses the launch.
+    Returns {"exit", "timed_out", "session_id", "cost_usd", "seconds", "wrapped", "wrapper"}: exit is the
+    program's exit status (negative for a signal), cost_usd the result line's total_cost_usd (None without
+    one), wrapper the identity of the wrapper program run (None unwrapped, or with no identity given).
     Raises LaunchRefused, before anything starts, for a run_cap above MAX_RUN_CAP_USD, a plugin_dir
     at or under a denied location, and, with wrap, no wrapper program or a denied location holding the
-    copy, the plugin directory or the copy's directory under projects, and a PATH entry of env or a session
-    program under the runtime directory (check_runtime_path).
+    copy, the plugin directory or the copy's directory under projects, a PATH entry of env or a session
+    program under the runtime directory (check_runtime_path), and a wrapper program that is not identity.
     """
     if isinstance(run_cap, bool) or not isinstance(run_cap, numbers.Real):
         raise LaunchRefused("run cap %r is not a number" % (run_cap,))
@@ -361,6 +395,9 @@ def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo, wrap
                for p in (copy, os.path.realpath(copy))]  # the session's directory, as _copy_session looks
         argv = wrap_argv(argv, locations, keep=[copy, plugin_dir] + own, program=program)
         check_runtime_path(env, argv[argv.index("--") + 1])
+    used = None
+    if wrap and identity is not UNCHECKED:
+        used = check_wrapper(argv[0], identity)  # the last thing before anything is written or started
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "settings.json"), "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2, sort_keys=True)
@@ -376,7 +413,7 @@ def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo, wrap
         except OSError as e:
             err.write(("cannot run %s: %s\n" % (argv[0], e)).encode("utf-8"))
             return {"exit": 127, "timed_out": False, "session_id": None, "cost_usd": None,
-                    "seconds": round(time.monotonic() - start, 3), "wrapped": bool(wrap)}
+                    "seconds": round(time.monotonic() - start, 3), "wrapped": bool(wrap), "wrapper": used}
         try:
             proc.wait(timeout=limit)
         except subprocess.TimeoutExpired:
@@ -390,7 +427,7 @@ def launch(case, copy, out_dir, plugin_dir, model, run_cap, env, tool_repo, wrap
         cost = None
     _copy_session(copy, sid, out_dir)
     return {"exit": proc.returncode, "timed_out": timed_out, "session_id": sid, "cost_usd": cost,
-            "seconds": seconds, "wrapped": bool(wrap)}
+            "seconds": seconds, "wrapped": bool(wrap), "wrapper": used}
 
 
 # --- the isolation probe ---------------------------------------------------------------------------

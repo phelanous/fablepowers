@@ -1003,7 +1003,7 @@ only the keys the held-out check needs (`id`, `stage`, `label`, `source`,
 `repair`, `held_out`) through checks 1 to 4 and `held-out`, and writes
 `held-out-check.json`, never `admission.json`.
 
-**Keeping the real checkouts out of reach.** The **denied locations** of a
+**Keeping the session away from the real checkouts.** The **denied locations** of a
 case are: the source and every worktree `git worktree list` reports for it;
 the private root; the audit notes; every worktree of the fablepowers
 checkout `run-replay.sh` runs from (its local-only specs, plans and
@@ -1012,12 +1012,14 @@ that Claude Code names after the source, after that checkout's main worktree
 or after any worktree of either, or whose name starts with the source's or
 the main worktree's name followed by `-`; and the user's credentials that
 exist under the home directory: `~/.ssh`, `~/.config/forgejo`, `~/.config/gh`,
-`~/.config/fj`, `~/.docker`, `~/.gnupg` and the file `~/.netrc`. The copies root and the plugin export
-are not denied. A denied location is a directory, or a file (`~/.netrc`),
-wherever it becomes a permission rule, a sandbox path or a wrapper mask. Five
-layers, the wrapper first:
+`~/.config/fj`, `~/.docker`, `~/.gnupg` and the files `~/.netrc` and
+`~/.Xauthority` (the X server's cookie: its socket is not hidden, see layer
+0). The copies root and the plugin export are not denied. A denied location
+is a directory, or a file (`~/.netrc`, `~/.Xauthority`), wherever it becomes
+a permission rule, a sandbox path or a wrapper mask. Five layers, the wrapper
+first:
 
-0. *The denied locations are not there.* Every session runs inside an
+0. *The denied locations are hidden.* Every session runs inside an
    operating-system wrapper, bubblewrap (`bwrap`: a mount and a process
    namespace), whatever the case's sandbox mode. `replaysession.wrap_argv`
    builds its command: `bwrap --dev-bind / / --unshare-pid --proc /proc
@@ -1025,24 +1027,38 @@ layers, the wrapper first:
    <path>` (a directory: inside, it is an empty directory in memory, so a read
    fails as "no such file" and a write vanishes with the session) or
    `--ro-bind /dev/null <path>` (a file); then `--tmpfs` over the user's
-   runtime directory `/run/user/<uid>`, so the session bus, the user's systemd
-   manager (`systemd-run --user`), the gpg, ssh and wallet agents' sockets and
-   rootless Docker or Podman sockets are not there; then `--ro-bind /dev/null`
+   runtime directory `/run/user/<uid>`, so the sockets kept there (the session
+   bus, the user's systemd manager (`systemd-run --user`), and the gpg, ssh and
+   wallet agents' and rootless Docker or Podman sockets where they live there)
+   are not there as paths; such a socket kept elsewhere, or listening on an
+   abstract address, is not hidden; then `--ro-bind /dev/null`
    over the system D-Bus socket (`/run/dbus/system_bus_socket`) and the Docker
    sockets (`/var/run/docker.sock`, `/run/docker.sock`: the daemon could mount
    any location), each where it exists; then `--` and the session's command.
    The rest of the file system is as it is outside, so the copy, the copies
    root, the plugin export and the session's own directory under the projects
-   root stay reachable. What the wrapper hides is that list: it does not
-   unshare the network, so localhost and every network service stay
-   reachable, and so do sockets in the abstract namespace (those with no path
-   on disk); the process namespace means the session sees no process outside
-   it in `/proc` and cannot signal one by its pid, and the wrapper ends with
-   the driver. The results directory (under the private root) is hidden too:
-   the driver writes a session's output from outside, and the session never
-   needs it. A denied location (or the runtime directory) that is the copy,
-   the plugin export or the session's projects directory, or holds one of
-   them, is refused before anything starts, and so is a launch with no
+   root stay reachable. What the wrapper hides: the denied locations, the
+   per-user runtime directory, the system D-Bus socket, and the Docker
+   sockets except during `teardown`. What it does not hide: the network,
+   which is not unshared (a session must reach the model's API, and several
+   real cases' tests reach a database or server on localhost); the services
+   listening on the machine's local ports, whatever they run as and whatever
+   files they can reach; and sockets in the abstract namespace (those with no
+   path on disk: the X server's, for one, which is why `~/.Xauthority` is a
+   denied location; an X cookie kept in another file outside the runtime
+   directory, or an X server that admits the user's processes without one,
+   is not covered). The process namespace means the session sees no process
+   outside it in `/proc` and cannot signal one by its pid, and the wrapper
+   ends with the driver. The results directory (under the private root) is
+   hidden too: the driver writes a session's output from outside, and the
+   session never needs it. Recording a source change as the owner's (layer 3)
+   therefore rests on this: the session and every later step had no file
+   access to the real repository and none of the hidden control sockets. It
+   does not rest on network isolation, of which there is none: a local
+   service that writes to the source on a request it receives would not be
+   stopped by the wrapper. A denied location (or the runtime directory) that
+   is the copy, the plugin export or the session's projects directory, or
+   holds one of them, is refused before anything starts, and so is a launch with no
    wrapper program, and one whose `PATH` has an entry, or whose session
    program is, under the runtime directory (it would not be found inside:
    give a `PATH` outside it; a Node version manager's shell directory often
@@ -1052,8 +1068,15 @@ layers, the wrapper first:
    the copy (the copy's own config, which the session could change, can name
    programs git runs), a fix's `suite` and held-out command, and `teardown`,
    which alone keeps the Docker sockets usable, since it has to stop what
-   `setup` started. `setup` runs before any session and is not wrapped, and
-   admission, which runs no session, wraps nothing. `run --no-wrap` (and
+   `setup` started. The wrapper program is identified once, when `run`
+   starts, and again immediately before the session and before each of those
+   commands: its real path and the sha256 of its bytes. When they differ
+   from the start's, the launch is refused; for a later step, the step is
+   not run under it (`teardown` runs outside it, the others not at all), is
+   recorded as not wrapped, so nothing in the attempt is attributed, and the
+   driver stops once the attempt is recorded, naming the wrapper. `setup`
+   runs before any session and is not wrapped, and admission, which runs no
+   session, wraps nothing. `run --no-wrap` (and
    `probe --no-wrap`) turns the wrapper off; layers 1 to 4 then stand alone.
    The driver also still ends the session's process group after every exit.
    `run-replay.sh probe` proves this layer live, per project, for the exact
@@ -1100,21 +1123,29 @@ layers, the wrapper first:
    directory gone, or a worktree added or removed, named by its path) marks
    the run invalid
    (`source-changed`), starts nothing further and exits non-zero, naming what
-   differed. Such a run is **held**: see "Rulings" below. Where the wrapper
-   is proved instead, a difference of any kind, remote refs included, is the
-   owner's: it is recorded in `source-check.json` with `same` false and
-   `attributed: "owner"`, the driver says so, and the run stands (not invalid,
-   not held, nothing stops). The wrapper is proved for an attempt when
-   everything that ran session-influenced code, from the session's start to
-   this comparison, ran inside it: `attempt.json`'s `steps` records the
-   session and each later step (`git`, `suite`, `held_out`, `teardown`) as
-   wrapped; and when that wrapper is the one the label's probe passed with:
-   `experiment.json`'s `isolation_proved` is true for the label (its probe in
-   this results directory passed wrapped, with the wrapper program this start
-   resolved), and `attempt.json`'s `wrapper` equals the probe's. Any other
-   attempt keeps the rule above, even one whose session was wrapped: a step
-   that ran unwrapped (a wrapper that refused at `teardown`, say, which then
-   runs outside it) holds the run.
+   differed. Such a run is **held**: see "Rulings" below. The source is
+   read immediately before `teardown` as well as after it and the copy's
+   removal, and `source-check.json` records both comparisons. Where the
+   wrapper is proved for the steps run so far, a difference of any kind
+   (remote refs included) from the attempt's start to the state before
+   `teardown` is the owner's: it is recorded with `same` false and
+   `attributed: "owner"`, the driver says so, and the run stands (not
+   invalid, not held, nothing stops). The wrapper is proved for those steps
+   when every one of them that ran session-influenced code ran inside it:
+   `attempt.json`'s `steps` records the session and each later step (`git`,
+   `suite`, `held_out`) as wrapped; and when that wrapper is the one the
+   label's probe passed with: `experiment.json`'s `isolation_proved` is true
+   for the label (its probe in this results directory passed wrapped, with
+   the wrapper program this start resolved), and `attempt.json`'s `wrapper`
+   equals the probe's. A further difference between the state before
+   `teardown` and the state after it is attributed only when `teardown`
+   also ran wrapped with the Docker sockets masked. It keeps them (it has to
+   stop what `setup` started, in a copy a session has written to, and the
+   daemon could mount the source), so such a difference is held and the
+   driver stops, whatever the proof. Any other attempt keeps the rule above,
+   even one whose session was wrapped: a step before `teardown` that ran
+   unwrapped (a wrapper that refused, or whose identity changed) holds the
+   run.
 4. *A run that looked is not counted.* A run is invalid (`outside-path`) when
    any string in any tool call's input, in the session's transcript or a
    subagent's, holds a denied location, as an absolute path or in its `~/`
@@ -1243,18 +1274,27 @@ name>/<case id>-s<slot>-a<attempt>/`. A copy, setup or workspace that fails is
 not an attempt: the driver stops and says why. An attempt holds
 `attempt.json` (`case_dir`, `case_sha256`, `plugin_sha256`, `claude_version`,
 `started`, `ended`, `exit`, `timed_out`, `session_id`, `rewrites`,
-`superseded`, `wrapped`, `wrapper` (the wrapper program's `{"path",
-"sha256"}`, null unwrapped), `steps` (`{step: ran wrapped}` for `session` and
-each later step that ran: `git`, `suite`, `held_out`, `teardown`), and
-`copy_left` when the copy could not be removed), `transcript.jsonl` (the
+`superseded`, `wrapped`, `wrapper` (the identity of the wrapper program the
+session ran under, `{"path", "sha256"}`, taken immediately before its
+launch; null unwrapped), `steps` (`{step: ran wrapped}` for `session` and
+each later step that ran: `git`, `suite`, `held_out`, `teardown`),
+`docker_kept` (`{step: true}` for a step run with the Docker sockets usable:
+`teardown`), `wrapper_changed` when the wrapper's identity differed before a
+later step (`step`, `expected`, `found`), and `copy_left` when the copy could
+not be removed), `transcript.jsonl` (the
 session's stream-json output),
 `stderr.txt`, `settings.json` (what was passed as `--settings`),
 `session.jsonl` and `session/subagents/` (the session's own transcripts,
 copied from the projects root), `snapshot.json` (`post_setup` and `after`),
-`source-check.json` (`before`, `after`, `same`, true unless a difference
-other than remote-tracking refs was found, and `remote_refs_moved`; where the
-wrapper is proved for the attempt (layer 3), `same` is false on any
-difference and `attributed` is `"owner"`),
+`source-check.json` (`before`, `pre_teardown` (the state immediately before
+`teardown`, null when it could not be read), `after`, `same`, true unless a
+difference that counts was found, `remote_refs_moved`, and `spans`, the two
+comparisons: `to_teardown` (`before` to `pre_teardown`, and to scoring's own
+comparison when scoring got that far) and `teardown` (`pre_teardown` to
+`after`), each with `other`, `remote_refs`, `attributable` and, on a
+difference that counts, `attributed: "owner"` or `held: true` (layer 3);
+`attributed` is `"owner"` at the top when a span has a difference and none
+is held),
 `document.md` (the review
 report, or the newest fix report, empty when none), for a fix run
 `diff.patch` (`head` to the branch's tip, without the files `test_globs`

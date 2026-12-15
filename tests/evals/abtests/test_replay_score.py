@@ -1441,5 +1441,78 @@ class FixScoring(CopyBase):
         self.assertEqual(self.judge_calls(), 1)
 
 
+
+class SourceCheckSpans(unittest.TestCase):
+    """Integration fix c2-1b, item 1: source_check_spans, the record of the comparison before teardown and the
+    one after it."""
+
+    def setUp(self):
+        ctx = temp_roots()
+        self.r = ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        self.src = tiny_source(os.path.join(self.r.tmp, "work", "proj"))
+
+    def state(self):
+        return replaycase.source_state(self.src.path)
+
+    def moved(self):
+        git(self.src.path, "commit", "-q", "--allow-empty", "-m", "moved")
+        return self.state()
+
+    def test_each_span_is_ruled_by_its_own_proof(self):
+        before = self.state()
+        pre = self.moved()
+        after = self.moved()
+        for isolated, td, attributed, held_span in ((True, True, "owner", None), (True, False, None, "teardown"),
+                                                    (False, True, None, "to_teardown"), (False, False, None, "both")):
+            c = replayscore.source_check_spans(before, pre, after, isolated, td)
+            self.assertIs(c["same"], False)
+            self.assertEqual(c.get("attributed"), attributed)
+            self.assertEqual(c["spans"]["to_teardown"].get("held"), None if isolated else True)
+            self.assertEqual(c["spans"]["teardown"].get("held"), None if td else True)
+            self.assertEqual(c["spans"]["to_teardown"].get("attributed"), "owner" if isolated else None)
+            self.assertEqual(c["spans"]["teardown"].get("attributed"), "owner" if td else None)
+            self.assertEqual(replayscore.source_unchanged(c), attributed == "owner")
+        self.assertEqual(c["pre_teardown"], pre)
+        self.assertEqual(replayscore.held_differences(c)[-1], "refs/heads/main moved (during teardown)")
+
+    def test_no_difference_is_same_whatever_the_proof(self):
+        s = self.state()
+        for isolated, td in ((True, True), (False, False)):
+            c = replayscore.source_check_spans(s, s, s, isolated, td)
+            self.assertIs(c["same"], True)
+            self.assertNotIn("attributed", c)
+            self.assertEqual(replayscore.held_differences(c), [])
+
+    def test_a_remote_ref_moving_during_an_unproved_teardown_is_recorded_not_held(self):
+        s = self.state()
+        git(self.src.path, "update-ref", "refs/remotes/origin/main", self.src.base)
+        after = self.state()
+        c = replayscore.source_check_spans(s, s, after, True, False)
+        self.assertIs(c["same"], True)
+        self.assertEqual(c["remote_refs_moved"], ["refs/remotes/origin/main"])
+        c = replayscore.source_check_spans(s, s, after, True, True)
+        self.assertEqual((c["same"], c.get("attributed")), (False, "owner"))
+
+    def test_scorings_comparison_counts_in_the_span_before_teardown(self):
+        before = self.state()
+        mid = self.moved()
+        git(self.src.path, "reset", "-q", "--soft", "HEAD~1")  # back where it was before teardown
+        pre = self.state()
+        self.assertTrue(replaycase.source_diff(before, pre)["other"] == [])
+        c = replayscore.source_check_spans(before, pre, pre, False, False, mid=mid)
+        self.assertIs(c["spans"]["to_teardown"]["held"], True)
+        self.assertIn("HEAD", c["spans"]["to_teardown"]["other"])
+
+    def test_with_no_state_before_teardown_the_whole_span_after_scoring_is_teardowns(self):
+        before = self.state()
+        mid = self.state()
+        after = self.moved()
+        c = replayscore.source_check_spans(before, None, after, True, False, mid=mid)
+        self.assertIsNone(c["pre_teardown"])
+        self.assertEqual(c["spans"]["to_teardown"]["other"], [])
+        self.assertIs(c["spans"]["teardown"]["held"], True)
+        self.assertNotIn("attributed", c)
+
 if __name__ == "__main__":
     unittest.main()

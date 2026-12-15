@@ -380,10 +380,11 @@ def workspace_key(case):
 
 # --- where a session must not look ------------------------------------------------------------------
 
-# The user's credentials a session could clone, fetch, push or sign with, or reach a registry or a Docker
-# daemon with, under the home directory: denied when they exist (~/.netrc is a file, the others
-# directories).
-CREDENTIALS = (".ssh", ".config/forgejo", ".config/gh", ".config/fj", ".netrc", ".docker", ".gnupg")
+# The user's credentials a session could clone, fetch, push or sign with, reach a registry or a Docker
+# daemon with, or authenticate to the X server with (its socket is in the abstract namespace, which the
+# wrapper does not hide), under the home directory: denied when they exist (~/.netrc and ~/.Xauthority are
+# files, the others directories).
+CREDENTIALS = (".ssh", ".config/forgejo", ".config/gh", ".config/fj", ".netrc", ".docker", ".gnupg", ".Xauthority")
 
 
 def credential_locations():
@@ -399,7 +400,7 @@ def credential_locations():
 
 def denied_locations(case, tool_repo):
     """The denied locations of a case, sorted: see the plan's Shared contracts, plus credential_locations().
-    CR is not among them. A location is a directory, or a file (~/.netrc)."""
+    CR is not among them. A location is a directory, or a file (~/.netrc, ~/.Xauthority)."""
     r = roots()
     src_trees = [case.source] + worktrees(case.source)
     tool_trees = worktrees(tool_repo)

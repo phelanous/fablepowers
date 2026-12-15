@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import time
 import unittest
@@ -236,6 +237,17 @@ class TestArgvAndSettings(Base):
             self.assertIn(p, s["sandbox"]["filesystem"]["denyRead"])
             self.assertIn(p, s["sandbox"]["filesystem"]["denyWrite"])
         self.assertNotIn(os.path.join(h, ".config", "gh"), json.dumps(s))
+
+    def test_an_x_authority_file_gets_a_file_rule(self):
+        # integration fix c2-1b, item 3: ~/.Xauthority is a credential file, ruled as a file
+        xauth = os.path.join(self.roots.home, ".Xauthority")
+        write(xauth, "not a cookie\n")
+        s = replaysession.session_settings(self.case, self.copy, self.tool)
+        deny = s["permissions"]["deny"]
+        self.assertIn("Read(/%s)" % xauth, deny)
+        self.assertIn("Edit(/%s)" % xauth, deny)
+        self.assertNotIn("Read(/%s/**)" % xauth, deny)
+        self.assertIn(xauth, s["sandbox"]["filesystem"]["denyRead"])
 
     def test_the_session_gets_git_allow_protocol_file(self):
         self.launch()
@@ -538,6 +550,58 @@ class TestLaunchWrapped(Base):
         args = bwrap_calls(self.roots)[0]
         i = args.index(netrc)
         self.assertEqual(args[i - 2:i], ["--ro-bind", "/dev/null"])
+
+    def test_an_x_authority_file_is_bound_to_dev_null(self):
+        # integration fix c2-1b, item 3: masked as a file, not as a directory
+        xauth = os.path.join(self.roots.home, ".Xauthority")
+        write(xauth, "not a cookie\n")
+        self.launch()
+        args = bwrap_calls(self.roots)[0]
+        i = args.index(xauth)
+        self.assertEqual(args[i - 2:i], ["--ro-bind", "/dev/null"])
+        self.assertNotIn(["--tmpfs", xauth], [args[j:j + 2] for j in range(len(args) - 1)])
+
+    def launch_with(self, identity):
+        return replaysession.launch(self.case, self.copy, self.out, self.plugin, "claude-opus-5-5", 5, self.env(),
+                                    self.tool, identity=identity)
+
+    def test_the_identity_given_is_taken_again_and_recorded_as_used(self):
+        # integration fix c2-1b, item 2
+        ident = replaysession.wrapper_identity(self.roots.bwrap)
+        res = self.launch_with(ident)
+        self.assertEqual(res["wrapper"], ident)
+        self.assertEqual(len(bwrap_calls(self.roots)), 1)
+        self.assertIsNone(self.launch()["wrapper"])  # no identity given: none recorded
+
+    def test_a_wrapper_whose_bytes_changed_since_it_was_identified_refuses_the_launch(self):
+        # integration fix c2-1b, item 2
+        ident = replaysession.wrapper_identity(self.roots.bwrap)
+        with open(self.roots.bwrap, "a") as f:
+            f.write("# changed\n")
+        with self.assertRaises(LaunchRefused) as cm:
+            self.launch_with(ident)
+        self.assertIn("the wrapper program %s is not the one identified at the start" % self.roots.bwrap,
+                      str(cm.exception))
+        self.assertIn(ident["sha256"], str(cm.exception))
+        self.assertEqual(bwrap_calls(self.roots), [])
+        self.assertFalse(os.path.exists(self.record))
+        self.assertFalse(os.path.exists(self.out))
+        # with wrap off there is no wrapper to compare
+        res = replaysession.launch(self.case, self.copy, self.out, self.plugin, "claude-opus-5-5", 5, self.env(),
+                                   self.tool, wrap=False, identity=ident)
+        self.assertEqual((res["exit"], res["wrapper"]), (0, None))
+
+    def test_check_wrapper_compares_the_real_path_and_the_sha256(self):
+        ident = replaysession.wrapper_identity(self.roots.bwrap)
+        link = os.path.join(self.roots.tmp, "bwrap-link")
+        os.symlink(self.roots.bwrap, link)
+        self.assertEqual(replaysession.check_wrapper(link, ident), ident)
+        copy = os.path.join(self.roots.tmp, "bwrap-copy")
+        shutil.copy2(self.roots.bwrap, copy)
+        with self.assertRaises(LaunchRefused):
+            replaysession.check_wrapper(copy, ident)  # same bytes, another program
+        with self.assertRaises(LaunchRefused):
+            replaysession.check_wrapper(self.roots.bwrap, None)
 
     def test_no_wrap_does_not_use_the_wrapper(self):
         res = replaysession.launch(self.case, self.copy, self.out, self.plugin, "claude-opus-5-5", 5,

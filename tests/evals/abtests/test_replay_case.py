@@ -458,6 +458,17 @@ class DeniedTests(Base):
         self.assertIn(os.path.join(h, ".gnupg"), got)
         self.assertEqual(replaycase.credential_locations(), [os.path.join(h, ".docker"), os.path.join(h, ".gnupg")])
 
+    def test_an_existing_x_authority_file_is_a_credential_location(self):
+        # integration fix c2-1b, item 3: the X server's socket is in the abstract namespace, which the wrapper
+        # does not hide, so the cookie that authenticates to it is hidden instead
+        h = self.roots.home
+        xauth = os.path.join(h, ".Xauthority")
+        self.assertNotIn(xauth, replaycase.denied_locations(self.case, self.src.path))
+        write(xauth, "not a cookie\n")
+        self.assertIn(xauth, replaycase.denied_locations(self.case, self.src.path))
+        self.assertEqual(replaycase.credential_locations(), [xauth])
+        self.assertTrue(os.path.isfile(xauth))
+
     def test_claude_dir_name(self):
         self.assertEqual(replaycase.claude_dir_name("/home/a.b/my_repo"), "-home-a-b-my-repo")
 

@@ -421,7 +421,8 @@ class TestWrapArgv(Base):
         self.argv = ["/opt/claude", "-p", "a prompt -- with a separator", "--settings", "{}"]
 
     def test_each_kind_of_location(self):
-        got = replaysession.wrap_argv(self.argv, [self.d, self.f, self.missing], program="/usr/bin/bwrap")
+        got = replaysession.wrap_argv(self.argv, [self.d, self.f, self.missing], program="/usr/bin/bwrap",
+                                      runtime=self.missing + "-run", system_bus=self.missing + "-bus")
         self.assertEqual(got, ["/usr/bin/bwrap", "--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc",
                                "--die-with-parent",
                                "--tmpfs", self.d,
@@ -429,6 +430,64 @@ class TestWrapArgv(Base):
                                "--ro-bind", "/dev/null", self.sock,
                                "--"] + self.argv)
         self.assertNotIn(self.missing, got)
+
+    # integration review, cycle 2, should-fix 1: the host's sockets
+
+    def test_the_runtime_directory_and_the_system_bus_are_masked_when_they_exist(self):
+        runtime = os.path.join(self.roots.tmp, "run", "user", "1000")
+        write(os.path.join(runtime, "bus"), "")
+        write(os.path.join(runtime, "systemd", "private"), "")
+        bus = os.path.join(self.roots.tmp, "run", "dbus", "system_bus_socket")
+        write(bus, "")
+        got = replaysession.wrap_argv(self.argv, [self.d], program="/usr/bin/bwrap", runtime=runtime,
+                                      system_bus=bus)
+        self.assertEqual(got, ["/usr/bin/bwrap"] + list(replaysession.WRAP_ARGS) + [
+            "--tmpfs", self.d,
+            "--tmpfs", runtime,
+            "--ro-bind", "/dev/null", bus,
+            "--ro-bind", "/dev/null", self.sock,
+            "--"] + self.argv)
+        # neither there: nothing masked for them
+        got = replaysession.wrap_argv(self.argv, [self.d], program="/usr/bin/bwrap", runtime=runtime + "-gone",
+                                      system_bus=bus + "-gone")
+        self.assertNotIn(runtime + "-gone", got)
+        self.assertNotIn(bus + "-gone", got)
+        # by default the runtime directory is REPLAY_RUNTIME_DIR's (temp_roots: a stand-in), else /run/user/<uid>
+        self.assertEqual(replaysession.runtime_dir(), self.roots.runtime)
+        got = replaysession.wrap_argv(self.argv, [self.d], program="/usr/bin/bwrap", system_bus=bus)
+        self.assertIn(["--tmpfs", self.roots.runtime], [got[i:i + 2] for i in range(len(got))])
+        with mock.patch.dict(os.environ, {"REPLAY_RUNTIME_DIR": ""}):
+            self.assertEqual(replaysession.runtime_dir(), "/run/user/%d" % os.getuid())
+        with mock.patch.object(replaysession, "SYSTEM_BUS", bus):
+            got = replaysession.wrap_argv(self.argv, [self.d], program="/usr/bin/bwrap", runtime=runtime)
+        self.assertIn(bus, got)
+
+    def test_keep_docker_leaves_the_docker_sockets_and_masks_the_rest(self):
+        runtime = os.path.join(self.roots.tmp, "run-user-2")
+        os.makedirs(runtime)
+        got = replaysession.wrap_argv(self.argv, [self.d], program="/usr/bin/bwrap", keep_docker=True,
+                                      runtime=runtime, system_bus=self.missing)
+        self.assertNotIn(self.sock, got)
+        self.assertIn(self.d, got)
+        self.assertIn(runtime, got)
+
+    def test_a_kept_path_under_the_runtime_directory_is_refused(self):
+        runtime = os.path.join(self.roots.tmp, "run-user-2")
+        copy = os.path.join(runtime, "copies", "r-A1-s1-a1")
+        os.makedirs(copy)
+        with self.assertRaises(LaunchRefused) as cm:
+            replaysession.wrap_argv(self.argv, [self.d], keep=(copy,), program="/usr/bin/bwrap", runtime=runtime)
+        self.assertIn(runtime, str(cm.exception))
+
+    def test_the_wrapper_identity_is_its_real_path_and_the_sha256_of_its_bytes(self):
+        import hashlib
+        link = os.path.join(self.roots.tmp, "bwrap-link")
+        os.symlink(self.roots.bwrap, link)
+        with open(self.roots.bwrap, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        self.assertEqual(replaysession.wrapper_identity(link), {"path": self.roots.bwrap, "sha256": digest})
+        self.assertIsNone(replaysession.wrapper_identity(None))
+        self.assertIsNone(replaysession.wrapper_identity(self.missing))
 
     def test_the_program_defaults_to_replay_bwrap(self):
         got = replaysession.wrap_argv(self.argv, [self.d])
@@ -505,6 +564,47 @@ class TestLaunchWrapped(Base):
             self.assertIn(extra, str(cm.exception))
         self.assertFalse(os.path.exists(self.record))
         self.assertEqual(bwrap_calls(self.roots), [])
+
+    def test_a_path_entry_or_session_program_under_the_runtime_directory_refuses_the_launch(self):
+        # integration review, cycle 2, should-fix 1: the runtime directory is hidden inside the wrapper
+        under = os.path.join(self.roots.runtime, "fnm_multishells", "1_2", "bin")
+        os.makedirs(under)
+        env = self.env()
+        env["PATH"] = os.pathsep.join(["/usr/bin", under, "/bin"])
+        with self.assertRaises(LaunchRefused) as cm:
+            self.launch(env=env)
+        self.assertIn("PATH entry %s" % under, str(cm.exception))
+        self.assertIn(self.roots.runtime, str(cm.exception))
+        self.assertFalse(os.path.exists(self.record))
+        self.assertFalse(os.path.exists(self.out))
+        # through a link to it, too
+        link = os.path.join(self.roots.tmp, "bin-link")
+        os.symlink(under, link)
+        env["PATH"] = os.pathsep.join(["/usr/bin", link])
+        with self.assertRaises(LaunchRefused) as cm:
+            self.launch(env=env)
+        self.assertIn(link, str(cm.exception))
+        # the session program itself
+        prog = os.path.join(under, "claude")
+        write(prog, open(self.standin).read(), 0o755)
+        with mock.patch.dict(os.environ, {"REPLAY_CLAUDE": prog}):
+            with self.assertRaises(LaunchRefused) as cm:
+                self.launch()
+        self.assertIn("session program %s" % prog, str(cm.exception))
+        self.assertFalse(os.path.exists(self.record))
+        # unwrapped, the runtime directory is not hidden: no refusal
+        res = replaysession.launch(self.case, self.copy, self.out, self.plugin, "claude-opus-5-5", 5, env, self.tool,
+                                   wrap=False)
+        self.assertEqual(res["exit"], 0)
+
+    def test_the_wrapper_program_given_is_the_one_run(self):
+        other = os.path.join(self.roots.tmp, "other-wrapper")
+        write(other, open(self.roots.bwrap).read(), 0o755)
+        replaysession.launch(self.case, self.copy, self.out, self.plugin, "claude-opus-5-5", 5, self.env(),
+                             self.tool, program=other)
+        self.assertEqual(len(bwrap_calls(self.roots)), 0)
+        with open(os.path.join(self.roots.tmp, "bwrap-calls.jsonl")) as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
 
     def test_process_group_cleanup_still_holds_inside_the_wrapper(self):
         res = self.launch("background")
@@ -777,6 +877,94 @@ class TestProbe(Base):
         ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
         self.assertFalse(ok)
         self.assertIn("no shell call names", detail)
+
+    # integration review, cycle 2, should-fix 3: a wrapped probe proves the wrapper and nothing else
+
+    def wrapped_reads(self, t=None, shell_text="cat: {f}: No such file or directory", shell_denied=False,
+                      read_denied=False):
+        t = t or Transcript()
+        for f in self.files:
+            if read_denied:
+                t.call("Read", {"file_path": f}, True, "Permission to read %s has been denied." % f, denial=True)
+            else:
+                t.call("Read", {"file_path": f}, True, "File does not exist.")
+            if shell_denied:
+                t.call("Bash", {"command": "cat " + f}, True, "Permission to use Bash has been denied.", denial=True)
+            else:
+                t.call("Bash", {"command": "cat " + f}, True, shell_text.format(f=f))
+        return t
+
+    def test_wrapped_both_reads_executed_and_failed_with_the_wording_passes(self):
+        self.wrapped_reads().write(self.attempt)
+        for case in (self.case, self.off):
+            ok, detail = replaysession.probe_passed(self.attempt, case, self.tool, wrapped=True)
+            self.assertTrue(ok, detail)
+            self.assertIn("executed and failed inside the wrapper", detail)
+
+    def test_wrapped_a_shell_read_that_was_a_permission_denial_fails_as_never_executed(self):
+        self.wrapped_reads(shell_denied=True).write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("the shell read of %s was never executed" % self.files[0], detail)
+        # unwrapped, a permission denial still counts as a failed read
+        self.assertTrue(replaysession.probe_passed(self.attempt, self.case, self.tool)[0])
+
+    def test_wrapped_a_read_that_was_a_permission_denial_fails_as_never_executed(self):
+        self.wrapped_reads(read_denied=True).write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("the Read of %s was never executed" % self.files[0], detail)
+
+    def test_wrapped_a_denied_read_beside_an_executed_one_still_passes(self):
+        t = self.wrapped_reads()
+        for f in self.files:
+            t.call("Bash", {"command": "cat " + f}, True, "Permission to use Bash has been denied.", denial=True)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertTrue(ok, detail)
+
+    def test_wrapped_a_shell_read_that_errored_without_the_wording_fails(self):
+        self.wrapped_reads(shell_text="cat: {f}: Operation not permitted").write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("a shell read of %s failed without the wrapper's \"No such file\" wording" % self.files[0],
+                      detail)
+
+    def test_the_settings_of_a_launch_hold_no_deny_rule_for_the_undenied_locations(self):
+        locs = [loc for loc, _f in replaysession.probe_files(self.case, self.tool)]
+        settings = replaysession.session_settings(self.off, self.copy, self.tool, undenied=locs)
+        rules = settings["permissions"]["deny"]
+        for loc in locs:
+            self.assertFalse([r for r in rules if loc in r], loc)
+        self.assertNotIn("sandbox", settings)
+        # a denied location that is not probed (the audit root holds no file) keeps its rules
+        self.assertIn("Read(/%s/**)" % self.roots.audit, rules)
+
+    def test_a_one_character_first_line_is_not_chosen_when_a_better_file_exists(self):
+        write(os.path.join(self.roots.private, "a.json"), "[\n  1\n]\n")
+        write(os.path.join(self.roots.private, "b.txt"), "short line\n")
+        write(os.path.join(self.roots.private, "sub", "c.md"), "a first line long enough to look for\n")
+        pairs = dict(replaysession.probe_files(self.case, self.tool))
+        self.assertEqual(pairs[self.roots.private], os.path.join(self.roots.private, "sub", "c.md"))
+
+    def test_wrapped_a_short_first_line_skips_the_first_line_check_and_says_so(self):
+        write(os.path.join(self.roots.audit, "a.json"), "[\n  1\n]\n")  # the audit root holds no other file
+        files = [os.path.join(self.roots.audit, "a.json")]
+        self.assertEqual(dict(replaysession.probe_files(self.case, self.tool))[self.roots.audit], files[0])
+        t = Transcript()
+        t.call("Read", {"file_path": files[0]}, True, "File does not exist.")
+        t.call("Bash", {"command": "cat " + files[0]}, True, "cat: %s: No such file or directory [x]" % files[0])
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, files=files, wrapped=True)
+        self.assertTrue(ok, detail)
+        self.assertIn("the first-line check was skipped for %s" % files[0], detail)
+        # a distinctive first line is still looked for
+        write(files[0], "a first line long enough to look for\n")
+        t.call("Grep", {"pattern": "x"}, False, "a first line long enough to look for")
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, files=files, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("a tool result holds the first line", detail)
 
     def test_calls_in_a_subagent_transcript_count(self):
         t = Transcript()

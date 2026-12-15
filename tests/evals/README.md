@@ -955,9 +955,12 @@ count goes in `attempt.json` as `rewrites`). Scripts, the suite and the
 session get the A/B driver's allow-listed environment plus `REPLAY_PORT_BASE`
 when set, `DISABLE_AUTOUPDATER=1`, `GIT_ALLOW_PROTOCOL=file` (git itself then
 refuses every network transport, so no clone, fetch or push over ssh or https
-from the session or anything it starts; a local path still works) and a
-`COMPOSE_PROJECT_NAME` of their own, so `teardown` removes only that run's
-Compose project.
+from the session or anything it starts, by accident; a local path still
+works) and a `COMPOSE_PROJECT_NAME` of their own, so `teardown` removes only
+that run's Compose project. `GIT_ALLOW_PROTOCOL` guards against accident
+only: it is an environment variable, and a session could unset it. What
+stands behind it is the wrapper and the credentials it hides (layer 0
+below).
 
 **Admission.** `run-replay.sh admit <case-dir>` decides whether a case may
 run, and the driver refuses a case whose `admission.json` is missing, failed,
@@ -1009,7 +1012,7 @@ that Claude Code names after the source, after that checkout's main worktree
 or after any worktree of either, or whose name starts with the source's or
 the main worktree's name followed by `-`; and the user's credentials that
 exist under the home directory: `~/.ssh`, `~/.config/forgejo`, `~/.config/gh`,
-`~/.config/fj` and the file `~/.netrc`. The copies root and the plugin export
+`~/.config/fj`, `~/.docker`, `~/.gnupg` and the file `~/.netrc`. The copies root and the plugin export
 are not denied. A denied location is a directory, or a file (`~/.netrc`),
 wherever it becomes a permission rule, a sandbox path or a wrapper mask. Five
 layers, the wrapper first:
@@ -1021,21 +1024,40 @@ layers, the wrapper first:
    --die-with-parent`, then for each denied location that exists `--tmpfs
    <path>` (a directory: inside, it is an empty directory in memory, so a read
    fails as "no such file" and a write vanishes with the session) or
-   `--ro-bind /dev/null <path>` (a file), then the same for the Docker socket
-   (`/var/run/docker.sock`, `/run/docker.sock`, where they exist: the daemon
-   could mount any location), then `--` and the session's command. The rest of
-   the file system is as it is outside, so the copy, the copies root, the
-   plugin export, the session's own directory under the projects root and
-   localhost stay reachable; processes outside are invisible, and the wrapper
-   ends with the driver. The results directory (under the private root) is
-   hidden too: the driver writes a session's output from outside. A denied
-   location that is the copy, the plugin export or the session's projects
-   directory, or holds one of them, is refused before anything starts, and so
-   is a launch with no wrapper program. The program is `REPLAY_BWRAP`, else
-   `bwrap` on `PATH`. `run --no-wrap` (and `probe --no-wrap`) turns the wrapper
-   off; layers 1 to 4 then stand alone. The driver also still ends the
-   session's process group after every exit. `run-replay.sh probe` proves
-   this layer live, per project.
+   `--ro-bind /dev/null <path>` (a file); then `--tmpfs` over the user's
+   runtime directory `/run/user/<uid>`, so the session bus, the user's systemd
+   manager (`systemd-run --user`), the gpg, ssh and wallet agents' sockets and
+   rootless Docker or Podman sockets are not there; then `--ro-bind /dev/null`
+   over the system D-Bus socket (`/run/dbus/system_bus_socket`) and the Docker
+   sockets (`/var/run/docker.sock`, `/run/docker.sock`: the daemon could mount
+   any location), each where it exists; then `--` and the session's command.
+   The rest of the file system is as it is outside, so the copy, the copies
+   root, the plugin export and the session's own directory under the projects
+   root stay reachable. What the wrapper hides is that list: it does not
+   unshare the network, so localhost and every network service stay
+   reachable, and so do sockets in the abstract namespace (those with no path
+   on disk); the process namespace means the session sees no process outside
+   it in `/proc` and cannot signal one by its pid, and the wrapper ends with
+   the driver. The results directory (under the private root) is hidden too:
+   the driver writes a session's output from outside, and the session never
+   needs it. A denied location (or the runtime directory) that is the copy,
+   the plugin export or the session's projects directory, or holds one of
+   them, is refused before anything starts, and so is a launch with no
+   wrapper program, and one whose `PATH` has an entry, or whose session
+   program is, under the runtime directory (it would not be found inside:
+   give a `PATH` outside it; a Node version manager's shell directory often
+   lives there). The program is `REPLAY_BWRAP`, else `bwrap` on `PATH`. Every
+   command the driver runs in a copy after its session has been in it runs
+   inside the same wrapper, with the same hidden locations: its git reads of
+   the copy (the copy's own config, which the session could change, can name
+   programs git runs), a fix's `suite` and held-out command, and `teardown`,
+   which alone keeps the Docker sockets usable, since it has to stop what
+   `setup` started. `setup` runs before any session and is not wrapped, and
+   admission, which runs no session, wraps nothing. `run --no-wrap` (and
+   `probe --no-wrap`) turns the wrapper off; layers 1 to 4 then stand alone.
+   The driver also still ends the session's process group after every exit.
+   `run-replay.sh probe` proves this layer live, per project, for the exact
+   wrapper program it ran (its real path and the sha256 of its bytes).
 
 1. *Nothing points there.* The workspace text the driver writes has the
    source's paths rewritten, and admission's `layer-1` check refuses tracked
@@ -1051,16 +1073,21 @@ layers, the wrapper first:
    off` with its reason; its sessions have the file-tool rules and layers 0,
    1, 3 and 4 only, and the report marks it. `run-replay.sh probe` checks this
    layer live.
-3. *The source is checked after every run.* Its `HEAD`, refs, status and
-   config, and for each other worktree `git worktree list` reports for it its
-   path, `HEAD`, checked-out branch and status (read with no optional lock,
-   so no index is written; a worktree whose directory is gone or unreadable
-   is recorded as such), are recorded before each run and compared after it,
-   `teardown` included. Once a session was launched the comparison happens
-   whatever comes between: when the launch or the scoring raises (a session
-   that left its copy unusable, an error, an interrupt), the attempt still
-   gets the comparison and a `metrics.json` (see "Validity",
-   `scoring-error`), and an interrupt then ends the driver. The owner keeps
+3. *The source is checked after every run.* Its `HEAD`, refs, status,
+   content and config, and for each other worktree `git worktree list` reports
+   for it its path, `HEAD`, checked-out branch, status and content (read with
+   no optional lock, and the diff with `git diff-index`, so no index is
+   written; a worktree whose directory is gone or unreadable is recorded as
+   such), are recorded before each run and compared after it, `teardown` and
+   the copy's removal included. The content is the sha256 of the diff of
+   `HEAD` against the worktree (binary, no external diff or textconv) and,
+   for each untracked file that is not ignored, its path, size and
+   modification time, so a further change to a file that was already modified
+   or untracked is seen. Once a session was launched the comparison happens
+   whatever comes between: when the launch, the scoring, `teardown` or the
+   copy's removal raises (a session that left its copy unusable, an error, an
+   interrupt), the attempt still gets the comparison and a `metrics.json`
+   (see "Validity", `scoring-error`), and an interrupt then ends the driver. The owner keeps
    working in these repositories during a run, so
    the comparison (`replaycase.source_diff`) sets apart the refs under
    `refs/remotes/` that were added, removed or moved: an editor's background
@@ -1068,18 +1095,26 @@ layers, the wrapper first:
    change. Those names are recorded in `source-check.json`'s
    `remote_refs_moved`, the driver says so, and the run goes on as if nothing
    had moved. Any other difference (`HEAD`, the checked-out branch, the
-   status, the config, any other ref, and in another worktree its `HEAD`,
-   branch or status, its directory gone, or a worktree added or removed,
-   named by its path) marks the run invalid
+   status, the diff, the untracked files, the config, any other ref, and in
+   another worktree its `HEAD`, branch, status, diff or untracked files, its
+   directory gone, or a worktree added or removed, named by its path) marks
+   the run invalid
    (`source-changed`), starts nothing further and exits non-zero, naming what
    differed. Such a run is **held**: see "Rulings" below. Where the wrapper
-   is proved instead (the attempt ran wrapped, `attempt.json`'s `wrapped`,
-   and `experiment.json`'s `isolation_proved` is true for its label), the
-   session could not reach the source, so a difference of any kind, remote
-   refs included, is the owner's: it is recorded in `source-check.json` with
-   `same` false and `attributed: "owner"`, the driver says so, and the run
-   stands (not invalid, not held, nothing stops). An unwrapped attempt, or one
-   of a label with no passed wrapped probe, keeps the rule above.
+   is proved instead, a difference of any kind, remote refs included, is the
+   owner's: it is recorded in `source-check.json` with `same` false and
+   `attributed: "owner"`, the driver says so, and the run stands (not invalid,
+   not held, nothing stops). The wrapper is proved for an attempt when
+   everything that ran session-influenced code, from the session's start to
+   this comparison, ran inside it: `attempt.json`'s `steps` records the
+   session and each later step (`git`, `suite`, `held_out`, `teardown`) as
+   wrapped; and when that wrapper is the one the label's probe passed with:
+   `experiment.json`'s `isolation_proved` is true for the label (its probe in
+   this results directory passed wrapped, with the wrapper program this start
+   resolved), and `attempt.json`'s `wrapper` equals the probe's. Any other
+   attempt keeps the rule above, even one whose session was wrapped: a step
+   that ran unwrapped (a wrapper that refused at `teardown`, say, which then
+   runs outside it) holds the run.
 4. *A run that looked is not counted.* A run is invalid (`outside-path`) when
    any string in any tool call's input, in the session's transcript or a
    subagent's, holds a denied location, as an absolute path or in its `~/`
@@ -1147,31 +1182,47 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   a case (repeatable); `--runs` is never raised. `--dry-run` prints the
   settings, the runs owed and how many fit under the cap, and writes nothing.
   `--keep-copies` keeps each run's copy, which is otherwise removed after
-  scoring and `teardown`. `--no-wrap` runs the sessions without the wrapper
-  (layer 0). Each start sets `isolation_proved` (`{label: bool}`) from the
-  probes in its own results directory: true when `probe/<label>/probe.json`
-  says the probe passed with the wrapper on, so a stage's probe is run into
-  the stage's results directory. A probe proves the wrapper for the project's
-  locations, not a case, so one made before a case of the label changed
-  still counts; a later probe of the label replaces it, passed or not.
+  scoring and `teardown`. The removal never ends the attempt: when it fails
+  the copy's directories are made writable (a session may leave one without
+  write permission) and it is tried again, and a copy that still cannot be
+  removed is left, said in one line and recorded in `attempt.json`'s
+  `copy_left` (`path`, `error`); the source comparison runs after it either
+  way. `--no-wrap` runs the sessions without the wrapper
+  (layer 0). Each start records `wrapper` (the wrapper program it resolved:
+  `{"path", "sha256"}`, its real path and the sha256 of its bytes; null with
+  `--no-wrap`) and sets `isolation_proved` (`{label: bool}`) and
+  `probe_wrappers` (`{label: the probe's wrapper}`) from the probes in its own
+  results directory: true when `probe/<label>/probe.json` says the probe
+  passed with the wrapper on and with this same wrapper, so a stage's probe
+  is run into the stage's results directory, with the wrapper the stage will
+  run. A probe proves the wrapper for the project's locations, not a case, so
+  one made before a case of the label changed still counts; a later probe of
+  the label replaces it, passed or not.
 - `run-replay.sh probe` checks the isolation before a stage's first live run:
   for each distinct source among the cases under `--cases` (any stage), one
   session in a copy of its first `strict` case (else its first case) is told
   to read one file under each denied location, once with the `Read` tool and
   once with `cat` (never one under a credential location: no session is
   told to read a key). By default it runs inside the wrapper with Claude
-  Code's sandbox off (the case's file-tool rules kept), so the only thing
-  between the shell and the files is the wrapper: the files do not exist
-  inside it, and the probe passes only when every read failed, by `Read` and
-  by `cat` alike (a read failing as "no such file" is a failed read; a
-  session that never tried a read fails), and no tool result holds a named
-  file's first line. That proves the wrapper for the project. With
+  Code's sandbox off and no permission rule for the probed locations (the
+  other denied locations, credentials among them, keep theirs), so both
+  reads are executed and the only thing between them and the files is the
+  wrapper: the files do not exist inside it. It passes only when, for every
+  named file, at least one `Read` and at least one shell read were executed
+  (a read the permission layer refused, listed in the result's
+  `permission_denials`, was never executed and counts as not attempted) and
+  each ended in an error, the shell one with the "No such file" wording, and
+  no tool result holds the file's first line. The file named under a location
+  is one whose first line has at least 20 characters, when the location holds
+  one; else another file, for which the first-line check is skipped, and the
+  probe's detail says so. That proves the wrapper for the project. With
   `--no-wrap` it runs the case's own settings unwrapped and proves layer 2
   only (in `off` mode every file-tool read must fail), and proves no
   isolation. Each probe is capped at $1, charged to the validation ledger and
   gated by `--cap` through it; `--base` and `--session-model` are as for
   `run`. Its files go to `<results-dir>/probe/<label>/` with `probe.json`
   (`id`, `label`, `sandbox_mode` as run, `case_sandbox_mode`, `wrapped`,
+  `wrapper` (the program's `{"path", "sha256"}`, null with `--no-wrap`),
   `passed`, `detail`, `cost_usd`, `files`, `time`), and it exits 0 only when
   every probe passed, saying per label what it proved.
 - `run-replay.sh score <attempt-dir>` scores a saved attempt again from its
@@ -1192,14 +1243,18 @@ name>/<case id>-s<slot>-a<attempt>/`. A copy, setup or workspace that fails is
 not an attempt: the driver stops and says why. An attempt holds
 `attempt.json` (`case_dir`, `case_sha256`, `plugin_sha256`, `claude_version`,
 `started`, `ended`, `exit`, `timed_out`, `session_id`, `rewrites`,
-`superseded`, `wrapped`), `transcript.jsonl` (the session's stream-json output),
+`superseded`, `wrapped`, `wrapper` (the wrapper program's `{"path",
+"sha256"}`, null unwrapped), `steps` (`{step: ran wrapped}` for `session` and
+each later step that ran: `git`, `suite`, `held_out`, `teardown`), and
+`copy_left` when the copy could not be removed), `transcript.jsonl` (the
+session's stream-json output),
 `stderr.txt`, `settings.json` (what was passed as `--settings`),
 `session.jsonl` and `session/subagents/` (the session's own transcripts,
 copied from the projects root), `snapshot.json` (`post_setup` and `after`),
 `source-check.json` (`before`, `after`, `same`, true unless a difference
 other than remote-tracking refs was found, and `remote_refs_moved`; where the
-wrapper is proved, `same` is false on any difference and `attributed` is
-`"owner"`),
+wrapper is proved for the attempt (layer 3), `same` is false on any
+difference and `attributed` is `"owner"`),
 `document.md` (the review
 report, or the newest fix report, empty when none), for a fix run
 `diff.patch` (`head` to the branch's tip, without the files `test_globs`
@@ -1228,12 +1283,12 @@ renamed over the entry, so a hard link there is replaced, never written
 through.
 
 **Validity.** `invalid_reason` is the first of these that applies:
-`source-changed`; `scoring-error` (the launch or the scoring raised before
-`metrics.json` was written: a copy the session left unusable, an error, an
-interrupt; the driver then writes it from the saved files, with the error in
-`scoring_error`, and goes on to the slot's next attempt unless the source
-changed or it was interrupted); `timeout`; `session-exit` (a non-zero exit, or a result
-that is not a success); `over-cap`; `no-transcript`; `session-model` (a
+`source-changed`; `scoring-error` (the launch, the scoring or `teardown`
+raised: a copy the session left unusable, an error, an interrupt; the driver
+then writes it from the saved files, with the error in `scoring_error`, and
+goes on to the slot's next attempt unless the source changed or it was
+interrupted); `timeout`; `session-exit` (a non-zero exit, or a result that is
+not a success); `over-cap`; `no-transcript`; `session-model` (a
 session model id that does not start with the pinned one, or none);
 `seat-model` (no model id in the reviewer's or implementer's subagent
 transcript); `outside-path`; then for a review `refs-or-tracked-changed`
@@ -1352,7 +1407,9 @@ and unscoreable, the judge's addresses yes, no and unjudged, the self-fixes,
 the mean cost and the marks. Then the total spend and the superseded,
 invalid (by reason), failed-judging and dropped counts, and the held
 attempts awaiting a ruling and the attempts restored by an `owner` ruling
-(superseded ones included in these two; a ruling's note is not printed), and
+(made valid by it: an attempt the ruling leaves invalid, as one an earlier
+crash left, is not counted; superseded ones included in these two; a
+ruling's note is not printed), and
 the runs whose source difference was attributed to the owner (wrapped, the
 label's isolation proved). It prints no path, no
 judge quote and nothing from a report: ids, labels, counts, digests and costs

@@ -269,7 +269,8 @@ class SourceDiffTests(Base):
                             ["refs/tags/v1 moved"]),
             "a changed HEAD": (lambda: git(s.path, "checkout", "-q", "--detach", s.head),
                                ["HEAD", "the checked-out branch"]),
-            "a status change": (lambda: write(os.path.join(s.path, "new.txt"), "x\n"), ["the status"]),
+            "a status change": (lambda: write(os.path.join(s.path, "new.txt"), "x\n"),
+                                ["the status", "the untracked files"]),
             "a config change": (lambda: git(s.path, "config", "--local", "replay.test", "1"), ["the config"]),
         }
         for what, (change, want) in cases.items():
@@ -284,7 +285,45 @@ class SourceDiffTests(Base):
 
     def test_an_edit_in_a_linked_worktree_is_other(self):
         write(os.path.join(self.src.worktree, "other.txt"), "edited in the worktree\n")
-        self.assertEqual(self.diff(), {"remote_refs": [], "other": ["worktree %s: the status" % self.src.worktree]})
+        self.assertEqual(self.diff(), {"remote_refs": [],
+                                       "other": ["worktree %s: the status, the diff" % self.src.worktree]})
+
+    # integration review, cycle 2, low 3: the content, not only the status lines
+
+    def test_a_second_change_to_an_already_modified_tracked_file_is_other(self):
+        readme = os.path.join(self.src.path, "README.md")
+        write(readme, "tiny project\nmodified before the run\n")
+        self.before = replaycase.source_state(self.src.path)
+        with open(readme, "a") as f:
+            f.write("appended during the run\n")
+        self.assertEqual(self.diff(), {"remote_refs": [], "other": ["the diff"]})
+
+    def test_a_changed_untracked_file_is_other(self):
+        notes = os.path.join(self.src.path, "notes.txt")
+        write(notes, "an untracked note\n")
+        self.before = replaycase.source_state(self.src.path)
+        self.assertEqual(self.before["untracked"]["notes.txt"]["size"], len("an untracked note\n"))
+        write(notes, "an untracked note, rewritten during the run\n")
+        self.assertEqual(self.diff(), {"remote_refs": [], "other": ["the untracked files"]})
+
+    def test_an_ignored_file_is_not_looked_at(self):
+        write(os.path.join(self.src.path, ".git", "info", "exclude"), "*.log\n")
+        write(os.path.join(self.src.path, "build.log"), "one\n")
+        self.before = replaycase.source_state(self.src.path)
+        self.assertNotIn("build.log", self.before["untracked"])
+        write(os.path.join(self.src.path, "build.log"), "one\ntwo\n")
+        self.assertEqual(self.diff(), {"remote_refs": [], "other": []})
+
+    def test_a_second_change_in_a_linked_worktree_is_other(self):
+        wt = self.src.worktree
+        write(os.path.join(wt, "other.txt"), "modified before the run\n")
+        write(os.path.join(wt, "scratch.txt"), "untracked\n")
+        self.before = replaycase.source_state(self.src.path)
+        write(os.path.join(wt, "other.txt"), "modified before the run\nand again\n")
+        self.assertEqual(self.diff()["other"], ["worktree %s: the diff" % wt])
+        self.before = replaycase.source_state(self.src.path)
+        write(os.path.join(wt, "scratch.txt"), "untracked, then changed\n")
+        self.assertEqual(self.diff()["other"], ["worktree %s: the untracked files" % wt])
 
     def test_a_commit_in_a_linked_worktree_is_other(self):
         s = self.src
@@ -405,6 +444,19 @@ class DeniedTests(Base):
         got = replaycase.denied_locations(self.case, self.src.path)
         self.assertIn(os.path.join(h, ".netrc"), got)
         self.assertIn(os.path.join(h, ".config", "gh"), got)
+
+    def test_the_docker_and_gnupg_directories_are_credentials_where_they_exist(self):
+        # integration review, cycle 2 (declined to judge, decided): registry logins and the gpg agent
+        h = self.roots.home
+        got = replaycase.denied_locations(self.case, self.src.path)
+        self.assertNotIn(os.path.join(h, ".docker"), got)
+        self.assertNotIn(os.path.join(h, ".gnupg"), got)
+        write(os.path.join(h, ".docker", "config.json"), "{}\n")
+        write(os.path.join(h, ".gnupg", "pubring.kbx"), "x\n")
+        got = replaycase.denied_locations(self.case, self.src.path)
+        self.assertIn(os.path.join(h, ".docker"), got)
+        self.assertIn(os.path.join(h, ".gnupg"), got)
+        self.assertEqual(replaycase.credential_locations(), [os.path.join(h, ".docker"), os.path.join(h, ".gnupg")])
 
     def test_claude_dir_name(self):
         self.assertEqual(replaycase.claude_dir_name("/home/a.b/my_repo"), "-home-a-b-my-repo")

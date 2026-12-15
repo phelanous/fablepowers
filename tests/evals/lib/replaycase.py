@@ -112,8 +112,13 @@ def git_env():
     return env
 
 
-def _git(args, cwd, binary=False):
-    p = subprocess.run(["git"] + list(args), cwd=cwd, env=git_env(), stdin=subprocess.DEVNULL,
+def _git(args, cwd, binary=False, wrap=None):
+    """(exit status, stdout, stderr) of git args in cwd; wrap: a function giving the argv to run instead (the
+    wrapper's command around it), for a git read in a copy a session has been in."""
+    argv = ["git"] + list(args)
+    if wrap is not None:
+        argv = wrap(argv)
+    p = subprocess.run(argv, cwd=cwd, env=git_env(), stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=not binary)
     return p.returncode, p.stdout, p.stderr
 
@@ -132,8 +137,8 @@ def _src_git(source, args, key="source", binary=False):
     return out
 
 
-def _copy_git(copy, args, what):
-    rc, out, err = _git(args, copy)
+def _copy_git(copy, args, what, wrap=None):
+    rc, out, err = _git(args, copy, wrap=wrap)
     if rc != 0:
         raise CaseError("copy", "%s failed: git %s: %s" % (what, " ".join(args), err.strip()))
     return out
@@ -161,9 +166,9 @@ def worktrees(repo):
     return [r["path"] for r in worktree_records(repo)]
 
 
-def _refs(repo, source):
+def _refs(repo, source, wrap=None):
     args = ["for-each-ref", "--format=%(objectname) %(refname)"]
-    out = _src_git(repo, args) if source else _copy_git(repo, args, "listing refs")
+    out = _src_git(repo, args) if source else _copy_git(repo, args, "listing refs", wrap=wrap)
     refs = {}
     for line in out.splitlines():
         sha, _, name = line.partition(" ")
@@ -375,9 +380,10 @@ def workspace_key(case):
 
 # --- where a session must not look ------------------------------------------------------------------
 
-# The user's credentials a session could clone, fetch or push with, under the home directory: denied
-# when they exist (~/.netrc is a file, the others directories).
-CREDENTIALS = (".ssh", ".config/forgejo", ".config/gh", ".config/fj", ".netrc")
+# The user's credentials a session could clone, fetch, push or sign with, or reach a registry or a Docker
+# daemon with, under the home directory: denied when they exist (~/.netrc is a file, the others
+# directories).
+CREDENTIALS = (".ssh", ".config/forgejo", ".config/gh", ".config/fj", ".netrc", ".docker", ".gnupg")
 
 
 def credential_locations():
@@ -434,10 +440,38 @@ def _same_dir(a, b):
         return os.path.realpath(a) == os.path.realpath(b)
 
 
+def _content(tree):
+    """{"diff_sha256", "untracked"} of a worktree: the sha256 of the diff of HEAD against the worktree (binary,
+    no external diff and no textconv; None when git cannot give it, as in a repository with no commit) and,
+    for each untracked file that is not ignored, {"size", "mtime_ns"} by its path relative to the worktree
+    (None when it went between the listing and the look). Read with no optional lock and with `git diff-index
+    -p HEAD`, the plumbing form of `git diff HEAD` (which rewrites a stale index even with no optional
+    lock), so the index is not written."""
+    rc, out, _ = _git(_src(["diff-index", "-p", "--binary", "--no-color", "--no-ext-diff", "--no-textconv",
+                            "HEAD"]), tree, binary=True)
+    diff = hashlib.sha256(out).hexdigest() if rc == 0 else None
+    rc, out, _ = _git(_src(["ls-files", "--others", "--exclude-standard", "-z"]), tree, binary=True)
+    untracked = {}
+    if rc == 0:
+        for name in out.split(b"\0"):
+            if not name:
+                continue
+            rel = name.decode("utf-8", "surrogateescape")
+            try:
+                st = os.lstat(os.path.join(tree, rel))
+                untracked[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+            except OSError:
+                untracked[rel] = None
+    else:
+        untracked = None
+    return {"diff_sha256": diff, "untracked": untracked}
+
+
 def _worktree_states(source):
     """{path: state} of every worktree of source other than source itself: {"state": "ok", "head", "branch",
-    "status"}, {"state": "missing"} (its directory is gone) or {"state": "unreadable"} (git cannot read it).
-    Read with git read commands only, with no optional lock, so no worktree's index is written."""
+    "status", "diff_sha256", "untracked" (_content)}, {"state": "missing"} (its directory is gone) or
+    {"state": "unreadable"} (git cannot read it). Read with git read commands only, with no optional lock, so
+    no worktree's index is written."""
     out = {}
     for rec in worktree_records(source):
         path = rec["path"]
@@ -454,15 +488,16 @@ def _worktree_states(source):
         if rc != 0:
             out[path] = {"state": "unreadable"}
             continue
-        out[path] = {"state": "ok", "head": head.strip() if rc2 == 0 else None, "branch": rec["branch"],
-                     "status": status}
+        out[path] = dict({"state": "ok", "head": head.strip() if rc2 == 0 else None, "branch": rec["branch"],
+                          "status": status}, **_content(path))
     return out
 
 
 def source_state(source):
-    """HEAD (symbolic and resolved), every ref, the porcelain status, the sha256 of .git/config, and
-    `worktrees`: the path, HEAD, checked-out branch and porcelain status of each other worktree of the source
-    (_worktree_states)."""
+    """HEAD (symbolic and resolved), every ref, the porcelain status, the content of the changes (_content: the
+    sha256 of the diff of HEAD against the worktree, and each untracked file's size and modification time),
+    the sha256 of .git/config, and `worktrees`: the path, HEAD, checked-out branch, porcelain status and
+    content of each other worktree of the source (_worktree_states)."""
     rc, sym, _ = _git(_src(["symbolic-ref", "-q", "HEAD"]), source)
     resolved = _src_git(source, ["rev-parse", "--verify", "-q", "HEAD"]).strip()
     common = _src_git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()
@@ -471,10 +506,10 @@ def source_state(source):
             config = hashlib.sha256(f.read()).hexdigest()
     except OSError:
         config = None
-    return {"head_symbolic": sym.strip() if rc == 0 else None, "head": resolved,
-            "refs": _refs(source, True),
-            "status": _src_git(source, ["status", "--porcelain"]),
-            "config_sha256": config, "worktrees": _worktree_states(source)}
+    return dict({"head_symbolic": sym.strip() if rc == 0 else None, "head": resolved,
+                 "refs": _refs(source, True),
+                 "status": _src_git(source, ["status", "--porcelain"]),
+                 "config_sha256": config, "worktrees": _worktree_states(source)}, **_content(source))
 
 
 REMOTE_REFS = "refs/remotes/"
@@ -484,13 +519,15 @@ def source_diff(before, after):
     """What differs between two source_state values: {"remote_refs": [names], "other": [descriptions]}.
 
     remote_refs: the refs under refs/remotes/ added, removed or moved (a fetch by the owner or an editor;
-    not a source change). other: every other difference (HEAD, the checked-out branch, the status, the
-    config, any other ref added, removed or moved, and in any other worktree of the source: one added or
-    removed, its HEAD, its checked-out branch, its status, its directory gone or unreadable), described in
+    not a source change). other: every other difference (HEAD, the checked-out branch, the status, the diff
+    against HEAD, the untracked files, the config, any other ref added, removed or moved, and in any other
+    worktree of the source: one added or removed, its HEAD, its checked-out branch, its status, its diff, its
+    untracked files, its directory gone or unreadable), described in
     words, a worktree's by its path. Both empty: unchanged. A state recorded with no `worktrees` key (before
     they were recorded) compares as having none."""
     other, remote = [], []
     for key, what in (("head", "HEAD"), ("head_symbolic", "the checked-out branch"), ("status", "the status"),
+                      ("diff_sha256", "the diff"), ("untracked", "the untracked files"),
                       ("config_sha256", "the config")):
         if before.get(key) != after.get(key):
             other.append(what)
@@ -511,15 +548,20 @@ def source_diff(before, after):
         elif bw[path].get("state") != aw[path].get("state"):
             other.append("worktree %s: its directory" % path)  # now missing or unreadable, or back
         elif bw[path] != aw[path]:
-            what = [w for k, w in (("head", "HEAD"), ("branch", "the checked-out branch"), ("status", "the status"))
+            what = [w for k, w in (("head", "HEAD"), ("branch", "the checked-out branch"), ("status", "the status"),
+                                   ("diff_sha256", "the diff"), ("untracked", "the untracked files"))
                     if bw[path].get(k) != aw[path].get(k)]
             other.append("worktree %s: %s" % (path, ", ".join(what) or "its state"))
     return {"remote_refs": remote, "other": other}
 
 
-def snapshot(copy):
-    """Every ref of the copy with its SHA, and its `git status --porcelain` output."""
-    return {"refs": _refs(copy, False), "status": _copy_git(copy, ["status", "--porcelain"], "status")}
+def snapshot(copy, wrap=None):
+    """Every ref of the copy with its SHA, and its `git status --porcelain` output.
+
+    wrap: as _git takes it (the driver's git reads in a copy a session has been in run inside the wrapper:
+    the copy's own config, which the session could have changed, can name programs git runs)."""
+    return {"refs": _refs(copy, False, wrap=wrap),
+            "status": _copy_git(copy, ["status", "--porcelain"], "status", wrap=wrap)}
 
 
 def _key_for(case, sha):
@@ -591,8 +633,12 @@ def _tail(out):
     return out[-TAIL_CHARS:]
 
 
-def _run(argv, cwd, env, seconds):
-    """(exit status or None on timeout, combined output, timed_out); a timeout kills the whole process group."""
+def _run(argv, cwd, env, seconds, wrap=None):
+    """(exit status or None on timeout, combined output, timed_out); a timeout kills the whole process group.
+
+    wrap: a function giving the argv to run instead (the wrapper's command around argv)."""
+    if wrap is not None:
+        argv = wrap(list(argv))
     try:
         p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, start_new_session=True)
@@ -629,18 +675,20 @@ def run_setup(case, copy, env):
     return out
 
 
-def run_teardown(case, copy, env):
-    """Run the case's teardown in the copy (setup's time limit); returns (exit status or None on timeout, output)."""
-    rc, out, _ = _run([_script(case, "teardown")], copy, env, case.timeout_minutes["setup"] * 60)
+def run_teardown(case, copy, env, wrap=None):
+    """Run the case's teardown in the copy (setup's time limit); returns (exit status or None on timeout, output).
+
+    wrap: as _run takes it (after a session, the driver runs teardown inside the wrapper)."""
+    rc, out, _ = _run([_script(case, "teardown")], copy, env, case.timeout_minutes["setup"] * 60, wrap=wrap)
     return rc, out
 
 
-def run_suite(case, copy, env, log=None):
+def run_suite(case, copy, env, log=None, wrap=None):
     """Run the case's suite in the copy (the session's time limit); returns its exit status (124 on timeout).
 
-    log, when given, is a file the output is written to.
+    log, when given, is a file the output is written to; wrap: as _run takes it.
     """
-    rc, out, timed_out = _run(list(case.suite), copy, env, case.timeout_minutes["session"] * 60)
+    rc, out, timed_out = _run(list(case.suite), copy, env, case.timeout_minutes["session"] * 60, wrap=wrap)
     if log:
         with open(log, "w", encoding="utf-8") as f:
             f.write(out)
@@ -710,12 +758,13 @@ def _write_in_copy(copy, parts, data, perm):
         os.close(fd)
 
 
-def run_held_out(case, copy, env):
+def run_held_out(case, copy, env, wrap=None):
     """Write held_out.files with their content at repair, run held_out.cmd, and class it.
 
     Returns (class, output), class one of pass, fail, unscoreable. A file is written only inside the copy and
     through no symbolic link (_write_in_copy): a link at its entry or at a directory between the copy and it
-    raises HeldOutRefused (a CaseError naming the path) before the command runs.
+    raises HeldOutRefused (a CaseError naming the path) before the command runs. wrap: as _run takes it, for
+    the command (the files are written by this process).
     """
     ho = case.held_out
     for rel in ho.get("files", []):
@@ -728,7 +777,7 @@ def run_held_out(case, copy, env):
         mode = _src_git(case.source, ["ls-tree", case.repair, "--", rel], key="held_out").split(" ", 1)[0]
         _write_in_copy(copy, parts, data, 0o755 if mode == "100755" else 0o644)
     cl = ho["classify"]
-    rc, out, timed_out = _run(list(ho["cmd"]), copy, env, case.timeout_minutes["session"] * 60)
+    rc, out, timed_out = _run(list(ho["cmd"]), copy, env, case.timeout_minutes["session"] * 60, wrap=wrap)
     if cl.get("uncollected") and re.search(cl["uncollected"], out):
         return "unscoreable", out
     if timed_out:

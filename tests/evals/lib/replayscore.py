@@ -39,9 +39,11 @@ changed is invalid (source-changed) and held: metrics.json gains held {"reason":
 be valid is judged, so its items are filled in. rule(attempt_dir, "owner"|"session", note) records the
 operator's ruling on a held attempt (once): owner restores the held validity, session leaves it invalid;
 rescore keeps a ruling and applies it again. When isolation is proved for the attempt (isolation_proved:
-it ran inside the wrapper, and experiment.json's isolation_proved holds for its label), the session could
-not reach the source, so any difference is recorded with same false and attributed "owner", and the run is
-neither invalid nor held for it (source_check_record, source_unchanged).
+the session and every command the driver ran in the copy after it ran inside the wrapper, the very wrapper
+whose probe passed for its label), nothing the session influenced could reach the source, so any difference
+is recorded with same false and attributed "owner", and the run is neither invalid nor held for it
+(source_check_record, source_unchanged). score's git reads in the copy, the suite and the held-out command
+run through the driver's wrap function when it gives one.
 
 A judging that fails (abjudge's cannot_answer, or three rejected answers) leaves the run valid with its
 items unjudged and judge_failed true; the driver stops on it. A fix whose diff alone is over
@@ -154,11 +156,21 @@ def _experiment(attempt_dir):
 # --- outside paths ---------------------------------------------------------------------------------
 
 def isolation_proved(attempt_dir, label):
-    """True when the attempt ran inside the wrapper (attempt.json's wrapped) and its results directory's
-    experiment.json says the wrapper is proved for label (isolation_proved, set from a passed wrapped probe)."""
+    """True when everything that ran session-influenced code in the attempt so far ran inside the wrapper the
+    label's probe proved: attempt.json's wrapped is true, its steps (the session and every later command the
+    driver ran in the copy: {step: wrapped}) hold the session and are all true, and its wrapper (the wrapper
+    program's identity) is the one the results directory's experiment.json recorded the label's passed
+    wrapped probe with (isolation_proved[label] true and probe_wrappers[label] equal to it)."""
     attempt = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
-    proved = _experiment(attempt_dir).get("isolation_proved")
-    return attempt.get("wrapped") is True and isinstance(proved, dict) and proved.get(label) is True
+    exp = _experiment(attempt_dir)
+    proved = exp.get("isolation_proved")
+    probes = exp.get("probe_wrappers")
+    steps = attempt.get("steps")
+    wrapper = attempt.get("wrapper")
+    return (attempt.get("wrapped") is True and isinstance(proved, dict) and proved.get(label) is True
+            and isinstance(steps, dict) and steps.get("session") is True
+            and all(v is True for v in steps.values())
+            and isinstance(wrapper, dict) and isinstance(probes, dict) and probes.get(label) == wrapper)
 
 
 def source_check_record(before, after, isolated):
@@ -667,13 +679,17 @@ def _fix_report(copy, key, refused):
     return b""
 
 
-def fix_diff(case, copy, tip):
-    """The diff head..tip in the copy of the files test_globs does not match ("" when tip is the head or absent)."""
+def fix_diff(case, copy, tip, wrap=None):
+    """The diff head..tip in the copy of the files test_globs does not match ("" when tip is the head or absent).
+
+    wrap: a function giving the argv to run instead (the wrapper's command around it)."""
     if not tip or tip == case.head:
         return ""
     specs = [":(glob,exclude)" + g for g in case.test_globs]
-    p = subprocess.run(["git", "diff", "--no-renames", "--no-color", "--no-ext-diff", case.head, tip, "--"] + specs,
-                       cwd=copy, env=replaycase.git_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    argv = ["git", "diff", "--no-renames", "--no-color", "--no-ext-diff", case.head, tip, "--"] + specs
+    if wrap is not None:
+        argv = wrap(argv)
+    p = subprocess.run(argv, cwd=copy, env=replaycase.git_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE)
     if p.returncode != 0:
         raise RuntimeError("git diff %s %s in the copy failed: %s"
@@ -681,19 +697,26 @@ def fix_diff(case, copy, tip):
     return p.stdout.decode("utf-8", "replace")
 
 
-def score(case, copy, attempt_dir, source_before, tool_repo, env=None, post_setup=None, run_cap=None, model=None):
+def score(case, copy, attempt_dir, source_before, tool_repo, env=None, post_setup=None, run_cap=None, model=None,
+          wrap=None):
     """Save what the session left, run a fix's suite and held-out tests, decide validity, judge a valid run.
 
     post_setup: the post-setup snapshot, else snapshot.json's post_setup; env: the run environment for the
     suite and held-out command, else replaycase.run_env(case, <the copy's basename>); run_cap and model:
-    else experiment.json's run_cap_usd and session_model. Writes metrics.json and returns it.
+    else experiment.json's run_cap_usd and session_model; wrap: a function of a step's name ("git" for the git
+    reads in the copy, "suite", "held_out") giving that step's argv function (the driver's: it runs the step
+    inside the wrapper and records it in attempt.json's steps), None to run them as they are. Writes
+    metrics.json and returns it.
     """
+    def step(name):
+        return wrap(name) if wrap is not None else None
+
     snap_path = os.path.join(attempt_dir, "snapshot.json")
     if post_setup is None:
         post_setup = (_read_json(snap_path) or {}).get("post_setup")
     if not isinstance(post_setup, dict):
         raise ValueError("no post-setup snapshot: pass post_setup= or save it in snapshot.json first")
-    after = replaycase.snapshot(copy)
+    after = replaycase.snapshot(copy, wrap=step("git"))
     _write_json(snap_path, {"post_setup": post_setup, "after": after})
     src_after = replaycase.source_state(case.source)
     _write_json(os.path.join(attempt_dir, "source-check.json"),
@@ -708,14 +731,15 @@ def score(case, copy, attempt_dir, source_before, tool_repo, env=None, post_setu
     else:
         _write_bytes(os.path.join(attempt_dir, "document.md"), _fix_report(copy, key, refused))
         tip = after["refs"].get("refs/heads/" + replaycase.COPY_BRANCH)
-        _write_bytes(os.path.join(attempt_dir, "diff.patch"), fix_diff(case, copy, tip).encode("utf-8"))
+        _write_bytes(os.path.join(attempt_dir, "diff.patch"),
+                     fix_diff(case, copy, tip, wrap=step("git")).encode("utf-8"))
         _write_bytes(os.path.join(attempt_dir, "progress.md"),
                      _read_copy_file(copy, os.path.join(workspace, "progress.md"), refused) or b"")
         if env is None:
             env = replaycase.run_env(case, os.path.basename(os.path.normpath(copy)))
-        kept["suite_pass"] = replaycase.run_suite(case, copy, env) == 0
+        kept["suite_pass"] = replaycase.run_suite(case, copy, env, wrap=step("suite")) == 0
         try:
-            klass, out = replaycase.run_held_out(case, copy, env)
+            klass, out = replaycase.run_held_out(case, copy, env, wrap=step("held_out"))
         except replaycase.HeldOutRefused as e:
             klass, out = "unscoreable", "%s\n" % e
             refused.append(e.path)

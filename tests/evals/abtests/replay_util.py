@@ -6,7 +6,9 @@ defaults would give under that HOME, so the copies root extends the private
 root as a string, as it does for real), and REPLAY_BWRAP at a stand-in wrapper
 (BWRAP_STANDIN: it appends its arguments as one JSON line to bwrap-calls.jsonl
 beside itself, then runs what follows `--`, so no test ever runs the real
-bwrap); it restores them and removes the directory on exit. tiny_source(dest):
+bwrap), and REPLAY_RUNTIME_DIR at a stand-in runtime directory (so no test
+depends on the machine's /run/user, which may hold entries of its PATH); it
+restores them and removes the directory on exit. tiny_source(dest):
 a small git repository (see its docstring). Every git call runs with the
 user's global and system config off.
 """
@@ -19,14 +21,14 @@ import tempfile
 import types
 
 ROOT_VARS = ("HOME", "CLAUDE_CONFIG_DIR", "REPLAY_PRIVATE_ROOT", "REPLAY_COPIES_ROOT", "REPLAY_AUDIT_NOTES",
-             "REPLAY_BWRAP")
+             "REPLAY_BWRAP", "REPLAY_RUNTIME_DIR")
 BWRAP_STANDIN = r'''#!%(python)s
 import json, os, sys
 args = sys.argv[1:]
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bwrap-calls.jsonl"), "a") as f:
     f.write(json.dumps(args) + "\n")
 rest = args[args.index("--") + 1:]
-os.execv(rest[0], rest)
+os.execvp(rest[0], rest)  # as bwrap does: the command is looked up on PATH
 '''
 IDENT = ["-c", "user.name=Replay Test", "-c", "user.email=replay-test@example.invalid",
          "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "init.defaultBranch=main"]
@@ -52,7 +54,8 @@ def git(cwd, *args):
 @contextlib.contextmanager
 def temp_roots():
     """Yield a namespace: tmp, home, config, private, copies, audit, projects (all absolute, made), bwrap (the
-    stand-in wrapper) and bwrap_log (its calls, one JSON list of arguments per line, once it was run)."""
+    stand-in wrapper), bwrap_log (its calls, one JSON list of arguments per line, once it was run) and runtime
+    (the stand-in runtime directory, made)."""
     saved = {k: os.environ.get(k) for k in ROOT_VARS}
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="replay-test-"))
     home = os.path.join(tmp, "home")
@@ -63,7 +66,8 @@ def temp_roots():
         copies=os.path.join(state, "fablepowers-replay-copies"),
         audit=os.path.join(state, "fablepowers-ab", "2026-12-14-records-audit"))
     r.projects = os.path.join(r.config, "projects")
-    for d in (r.private, r.copies, r.audit, r.projects):
+    r.runtime = os.path.join(tmp, "run-user")
+    for d in (r.private, r.copies, r.audit, r.projects, r.runtime):
         os.makedirs(d)
     r.bwrap = os.path.join(tmp, "wrapper", "bwrap-stand-in")
     r.bwrap_log = os.path.join(tmp, "wrapper", "bwrap-calls.jsonl")
@@ -72,7 +76,8 @@ def temp_roots():
         f.write(BWRAP_STANDIN % {"python": sys.executable})
     os.chmod(r.bwrap, 0o755)
     os.environ.update(HOME=home, CLAUDE_CONFIG_DIR=r.config, REPLAY_PRIVATE_ROOT=r.private,
-                      REPLAY_COPIES_ROOT=r.copies, REPLAY_AUDIT_NOTES=r.audit, REPLAY_BWRAP=r.bwrap)
+                      REPLAY_COPIES_ROOT=r.copies, REPLAY_AUDIT_NOTES=r.audit, REPLAY_BWRAP=r.bwrap,
+                      REPLAY_RUNTIME_DIR=r.runtime)
     try:
         yield r
     finally:

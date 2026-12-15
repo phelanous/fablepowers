@@ -429,13 +429,23 @@ class Runs(unittest.TestCase):
         self.assertIn("Total spend: $1.10", self.review_report)
         self.assertIn("Invalid attempts: 0", self.review_report)
         self.assertEqual(os.listdir(self.review_copies), [], "the copies are removed")
-        # every session ran through the stand-in wrapper (never the real bwrap), the source hidden
+        # every session, and every command after it in the copy (the git reads, a fix's suite and held-out command,
+        # teardown), ran through the stand-in wrapper (never the real bwrap), the source hidden
         with open(self.r.bwrap_log) as f:
             calls = [json.loads(ln) for ln in f if ln.strip()]
-        self.assertEqual(len(calls), 5)  # two review sessions, three fix sessions
+        sessions = [args for args in calls if os.path.basename(args[args.index("--") + 1]).startswith("claude")]
+        self.assertEqual(len(sessions), 5)  # two review sessions, three fix sessions
+        self.assertGreater(len(calls), 5)
         for args in calls:
             self.assertIn(self.s.source, args[:args.index("--")])
-        self.assertIs(read_json(os.path.join(self.attempt(self.review, "r-A1", 1), "attempt.json"))["wrapped"], True)
+        for slot in (1, 2):
+            a = read_json(os.path.join(self.attempt(self.review, "r-A1", slot), "attempt.json"))
+            self.assertIs(a["wrapped"], True)
+            self.assertEqual(a["steps"], {"session": True, "git": True, "teardown": True})
+        for slot in (1, 2, 3):
+            a = read_json(os.path.join(self.attempt(self.fix, "f-A1", slot), "attempt.json"))
+            self.assertEqual(a["steps"], {"session": True, "git": True, "suite": True, "held_out": True,
+                                          "teardown": True})
         self.assertIn("; wrap on", self.review_report.splitlines()[0])
 
     def test_the_fix_runs_are_scored_pass_fail_and_unscoreable(self):

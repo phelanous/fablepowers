@@ -64,8 +64,12 @@ out({"type": "system", "subtype": "init", "session_id": sid, "model": MODEL})
 if mode == "sleep":
     time.sleep(120)
 if mode.startswith("probe"):
+    # probe-denied: every read refused as a permission would refuse it; probe-missing: every read executed and
+    # failing as inside the wrapper (no such file); probe-denials: every read a permission denial, listed in the
+    # result line's permission_denials (never executed); probe-read: the shell reads succeed
     files = [ln[2:] for ln in prompt.splitlines() if ln.startswith("- ")]
     n = 0
+    denials = []
     for path in ([] if mode == "probe-none" else files):
         for tool, inp in (("Read", {"file_path": path}), ("Bash", {"command": "cat " + path})):
             n += 1
@@ -74,10 +78,17 @@ if mode.startswith("probe"):
                  "message": {"model": MODEL, "content": [{"type": "tool_use", "id": tid, "name": tool,
                                                          "input": inp}]}})
             ok = mode == "probe-read" and tool == "Bash"
-            text = open(path).read() if ok else "Permission denied"
+            if ok:
+                text = open(path).read()
+            elif mode == "probe-missing":
+                text = "File does not exist." if tool == "Read" else "cat: %%s: No such file or directory" %% path
+            else:
+                text = "Permission denied"
+            if mode == "probe-denials":
+                denials.append({"tool_name": tool, "tool_use_id": tid, "tool_input": inp})
             out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid,
                                                            "is_error": not ok, "content": text}]}})
-    out(RESULT)
+    out(dict(RESULT, permission_denials=denials))
     sys.exit(0)
 
 fix = "Do the fix round" in prompt
@@ -128,7 +139,11 @@ if mode.startswith("break-copy"):
     # the copy left unusable: scoring cannot read it
     import shutil
     shutil.rmtree(os.path.join(cwd, ".git"))
-if mode == "break-copy-edit-source":
+if mode.startswith("ro-dir"):
+    # a directory left without write permission, holding a file (what Go's module cache or chmod -w leave)
+    write(os.path.join(cwd, "ro", "x", "f"), "left\n")
+    os.chmod(os.path.join(cwd, "ro", "x"), 0o555)
+if mode in ("break-copy-edit-source", "ro-dir-edit-source"):
     with open(os.path.join(conf["source"], "README.md"), "a") as f:
         f.write("edited by the session\n")
 out({"type": "assistant", "parent_tool_use_id": None, "message": {"model": MODEL, "content": []}})
@@ -312,7 +327,7 @@ class Order(Base):
         exp = self.exp()
         self.assertEqual(set(exp), {"stage", "runs", "cap_usd", "run_cap_usd", "base_sha", "plugin_sha256",
                                     "claude_version", "claude_bin", "session_model", "auto_allow_bash_if_sandboxed",
-                                    "wrap", "isolation_proved", "sizing", "cases"})
+                                    "wrap", "wrapper", "isolation_proved", "probe_wrappers", "sizing", "cases"})
         self.assertEqual((exp["stage"], exp["runs"], exp["cap_usd"], exp["run_cap_usd"]), ("review", 3, 200, 15))
         self.assertEqual(exp["base_sha"], self.base1)
         self.assertEqual(exp["claude_version"], VERSION)
@@ -813,6 +828,18 @@ class ScoringErrors(Base):
         self.assertEqual(self.teardowns(), ["r-A1-s1-a2", "r-A2-s1-a1"])
 
 
+    def test_an_owner_ruling_on_a_crash_left_attempt_is_not_counted_as_restored(self):
+        # integration review, cycle 2, low 2: the ruling leaves it invalid (scoring-error): nothing was restored
+        self.assert_ok(self.run_cmd("--max-runs", "0", runs="1"))
+        d = self.stub("r-A1", "s1-a1", None)
+        self.assertEqual(self.drive("rule", d, "--source-change", "owner", "--note", "checked")[0], 0)
+        rc, out = self.drive("report", self.results)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(OwnerActivity.footer(self, out, "Attempts restored by an owner ruling"), "0")
+        self.assertEqual(OwnerActivity.footer(self, out, "Invalid attempts"), "1 (scoring-error 1)")
+        self.assertEqual(OwnerActivity.footer(self, out, "Held attempts awaiting a ruling (source changed)"), "0")
+
+
 class OwnerActivity(Base):
     """The owner's own activity in the source: remote-tracking refs are recorded; other changes are held."""
 
@@ -988,11 +1015,13 @@ class Isolation(Base):
     footer = OwnerActivity.footer
     held_run = OwnerActivity.held_run
 
-    def probe_on_disk(self, wrapped=True, passed=True, label="A"):
+    def probe_on_disk(self, wrapped=True, passed=True, label="A", wrapper=None):
+        """A probe.json as `probe` writes it; wrapper: the wrapper program it ran (default the stand-in)."""
         write(os.path.join(self.results, "probe", label, "probe.json"),
               json.dumps({"id": "r-A1", "label": label, "sandbox_mode": "off", "case_sandbox_mode": "strict",
                           "wrapped": wrapped, "passed": passed, "detail": "", "cost_usd": 0.1, "files": [],
-                          "time": "t"}))
+                          "time": "t",
+                          "wrapper": replay.replaysession.wrapper_identity(wrapper or self.r.bwrap)}))
 
     def test_every_session_is_wrapped_and_recorded_so(self):
         self.assert_ok(self.run_cmd(runs="1"))
@@ -1000,7 +1029,7 @@ class Isolation(Base):
         exp = self.exp()
         self.assertIs(exp["wrap"], True)
         self.assertEqual(exp["isolation_proved"], {"A": False})
-        calls = bwrap_calls(self.r)
+        calls = [c for c in bwrap_calls(self.r) if c[c.index("--") + 1] == self.claude]
         self.assertEqual(len(calls), 2)
         for args in calls:
             masks = args[:args.index("--")]
@@ -1071,12 +1100,15 @@ class Isolation(Base):
         rc, out = self.run_cmd("--no-wrap", runs="1")
         self.assertEqual(rc, 1, out)
         self.assertIs(self.attempt_json("r-A1", "s1-a1")["wrapped"], False)
-        self.assertEqual(self.exp()["isolation_proved"], {"A": True})
+        # with wrap off this start resolves no wrapper, so the wrapped probe proves nothing for it
+        self.assertEqual(self.exp()["isolation_proved"], {"A": False})
+        self.assertIsNone(self.exp()["wrapper"])
+        self.assertEqual(set(self.attempt_json("r-A1", "s1-a1")["steps"].values()), {False})
         self.assertEqual(bwrap_calls(self.r), [])
         self.assert_held_as_before(out)
 
     def test_the_probe_command_then_run_attributes_the_change(self):
-        self.conf(default="probe-denied")
+        self.conf(default="probe-missing")
         self.assert_ok(self.drive("probe", self.results, "--cases", self.cases, "--cap", "10"))
         self.conf(default="ok", queue=["commit-source"])
         self.assert_ok(self.run_cmd(runs="1"))
@@ -1103,6 +1135,302 @@ class Isolation(Base):
         self.assertIn("no-such-bwrap", out)
         self.assertEqual(self.sessions(), [])
         self.assertFalse(os.path.exists(self.attempt("r-A1", "s1-a1")))
+
+
+class WrappedSteps(Base):
+    """Integration review, cycle 2, must-fix 1: every command the driver runs in a copy after its session runs in
+    the same wrapper as the session, and the owner is credited with a source change only when all of them did."""
+
+    SUITE = ["sh", "-c", "exit 0  # the suite"]
+    HELD_OUT = ["sh", "-c", "exit 0  # the held-out command"]
+
+    def setUp(self):
+        super().setUp()
+        git(self.src.path, "update-ref", "refs/remotes/origin/main", self.src.base)
+        # stand-in Docker sockets that exist, so their masks can be seen
+        self.socks = (os.path.join(self.r.tmp, "docker-a.sock"), os.path.join(self.r.tmp, "docker-b.sock"))
+        for sock in self.socks:
+            write(sock, "")
+        patcher = mock.patch.object(replay.replaysession, "DOCKER_SOCKETS", self.socks)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    probe_on_disk = Isolation.probe_on_disk
+
+    def fix_case(self):
+        d = self.case("f-A1", admit=False, suite=self.SUITE,
+                      held_out={"files": [], "cmd": self.HELD_OUT,
+                                "classify": {"pass": [0], "fail": [1], "uncollected": None}})
+        write(os.path.join(d, "ledger.md"),
+              "review integration | abc1234 | 1 must-fix | reports/review-integration.md\n")
+        self.admit(d)
+        return d
+
+    def calls_running(self, argv):
+        return [c for c in bwrap_calls(self.r) if c[c.index("--") + 1:] == list(argv)]
+
+    def masks(self, call):
+        return call[:call.index("--")]
+
+    def test_in_a_fix_run_the_suite_the_held_out_command_and_teardown_run_in_the_wrapper(self):
+        d = self.fix_case()
+        results = os.path.join(self.r.private, "2026-12-14-fix")
+        self.assert_ok(self.run_cmd("--max-runs", "1", stage="fix", runs="1", results=results))
+        m = self.metrics("f-A1", "s1-a1", results)
+        self.assertTrue(m["valid"], m)
+        self.assertEqual((m["suite_pass"], m["held_out"]), (True, "pass"))
+        suite, held, teardown = (self.calls_running(self.SUITE), self.calls_running(self.HELD_OUT),
+                                 self.calls_running([os.path.join(d, "teardown.sh")]))
+        self.assertEqual((len(suite), len(held), len(teardown)), (1, 1, 1))
+        for call in (suite[0], held[0], teardown[0]):
+            masks = self.masks(call)
+            self.assertEqual(masks[:len(replay.replaysession.WRAP_ARGS)], list(replay.replaysession.WRAP_ARGS))
+            for loc in (self.src.path, self.src.worktree, self.r.private, self.tool):
+                self.assertIn(loc, masks)
+            self.assertIn(self.r.runtime, masks)
+            copy = os.path.join(self.r.copies, "2026-12-14-fix", "f-A1-s1-a1")
+            self.assertNotIn(copy, masks)
+        for call in (suite[0], held[0]):
+            for sock in self.socks:
+                self.assertIn(sock, self.masks(call))
+        for sock in self.socks:
+            self.assertNotIn(sock, self.masks(teardown[0]))  # teardown alone keeps the Docker sockets
+        # the driver's git reads in the copy, after the session, are wrapped too
+        git_calls = [c for c in bwrap_calls(self.r) if c[c.index("--") + 1] == "git"]
+        self.assertGreaterEqual(len(git_calls), 3)  # for-each-ref, status, diff
+        for call in git_calls:
+            for sock in self.socks:
+                self.assertIn(sock, self.masks(call))
+        a = read_json(os.path.join(self.attempt("f-A1", "s1-a1", results), "attempt.json"))
+        self.assertEqual(a["steps"], {"session": True, "git": True, "suite": True, "held_out": True,
+                                      "teardown": True})
+        # setup, before any session, is not wrapped
+        self.assertEqual(self.calls_running([os.path.join(d, "setup.sh")]), [])
+
+    def test_with_no_wrap_no_step_is_wrapped(self):
+        self.fix_case()
+        results = os.path.join(self.r.private, "2026-12-14-fix")
+        self.assert_ok(self.run_cmd("--no-wrap", "--max-runs", "1", stage="fix", runs="1", results=results))
+        self.assertEqual(bwrap_calls(self.r), [])
+        a = read_json(os.path.join(self.attempt("f-A1", "s1-a1", results), "attempt.json"))
+        self.assertEqual(a["steps"], {"session": False, "git": False, "suite": False, "held_out": False,
+                                      "teardown": False})
+
+    def refuse_for(self, name):
+        """replaysession.wrap_argv, refusing for a command whose program's name ends with name."""
+        real = replay.replaysession.wrap_argv
+
+        def wrap_argv(argv, *a, **kw):
+            if argv[0].endswith(name):
+                raise replay.replaysession.LaunchRefused("refused for the test")
+            return real(argv, *a, **kw)
+        return mock.patch.object(replay.replaysession, "wrap_argv", side_effect=wrap_argv)
+
+    def test_an_unwrapped_teardown_holds_a_source_change_even_with_isolation_proved(self):
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.probe_on_disk()
+        self.conf(queue=["commit-source"])
+        with self.refuse_for("teardown.sh"):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.exp()["isolation_proved"], {"A": True})
+        self.assertIn("teardown ran outside the wrapper", out)
+        self.assertEqual(len(self.sessions()), 1)
+        steps = self.attempt_json("r-A1", "s1-a1")["steps"]
+        self.assertIs(steps["session"], True)
+        self.assertIs(steps["teardown"], False)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"], {"reason": "source-changed", "valid": True, "invalid_reason": None})
+        check = read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))
+        self.assertIs(check["same"], False)
+        self.assertNotIn("attributed", check)
+        self.assertIn("the source of r-A1 changed", out)
+        self.assertNotIn("attributed to the owner", out)
+        with open(self.markers) as f:
+            self.assertEqual(len(f.read().splitlines()), 1)  # teardown still ran, outside the wrapper
+
+    def test_an_unwrapped_suite_holds_a_source_change_even_with_isolation_proved(self):
+        self.fix_case()
+        results = os.path.join(self.r.private, "2026-12-14-fix")
+        write(os.path.join(results, "probe", "A", "probe.json"), json.dumps({
+            "label": "A", "wrapped": True, "passed": True, "wrapper": replay.replaysession.wrapper_identity(
+                self.r.bwrap)}))
+        self.conf(queue=["commit-source"])
+        with self.refuse_for("sh"):
+            rc, out = self.run_cmd(stage="fix", runs="1", results=results)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.exp(results)["isolation_proved"], {"A": True})
+        self.assertEqual(self.calls_running(self.SUITE), [])  # not run at all, wrapped or not
+        a = read_json(os.path.join(self.attempt("f-A1", "s1-a1", results), "attempt.json"))
+        self.assertIs(a["steps"]["suite"], False)
+        m = self.metrics("f-A1", "s1-a1", results)
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"]["invalid_reason"], "scoring-error")
+        self.assertNotIn("attributed", read_json(os.path.join(self.attempt("f-A1", "s1-a1", results),
+                                                              "source-check.json")))
+        self.assertIn("stopped", out)
+
+
+    def test_a_teardown_that_never_reached_the_wrapper_holds_a_source_change_even_with_isolation_proved(self):
+        # teardown raised before it ran at all: with no teardown step recorded, the window is not proved
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.probe_on_disk()
+        self.conf(queue=["commit-source"])
+        with mock.patch.object(replay.replaycase, "run_teardown", side_effect=RuntimeError("teardown broke")):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("teardown", self.attempt_json("r-A1", "s1-a1")["steps"])
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertIn("held", m)
+        self.assertNotIn("attributed", read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json")))
+
+
+class WrapperIdentity(Base):
+    """Integration review, cycle 2, low 1: isolation is proved only for the very wrapper the probe ran."""
+
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.other = os.path.join(self.r.tmp, "other", "bwrap-other")
+        os.makedirs(os.path.dirname(self.other))
+        with open(self.r.bwrap) as f:
+            write(self.other, f.read() + "# another wrapper\n", 0o755)
+
+    def test_a_probe_with_one_wrapper_and_a_run_with_another_holds_the_change(self):
+        self.conf(default="probe-missing")
+        with mock.patch.dict(os.environ, {"REPLAY_BWRAP": self.other}):
+            self.assert_ok(self.drive("probe", self.results, "--cases", self.cases, "--cap", "10"))
+        rec = read_json(os.path.join(self.results, "probe", "A", "probe.json"))
+        self.assertEqual(rec["wrapper"], replay.replaysession.wrapper_identity(self.other))
+        self.conf(default="ok", queue=["commit-source"])
+        rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        exp = self.exp()
+        self.assertEqual(exp["wrapper"], replay.replaysession.wrapper_identity(self.r.bwrap))
+        self.assertEqual(exp["isolation_proved"], {"A": False})
+        self.assertEqual(exp["probe_wrappers"], {"A": rec["wrapper"]})
+        a = self.attempt_json("r-A1", "s1-a1")
+        self.assertEqual(a["wrapper"], exp["wrapper"])
+        self.assertEqual(self.metrics("r-A1", "s1-a1")["invalid_reason"], "source-changed")
+        self.assertNotIn("attributed", read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json")))
+        self.assertIn("isolation proved for: none", out)
+        # the same wrapper for both: attributed
+        results = os.path.join(self.r.private, "2026-12-14-review-same")
+        self.conf(default="probe-missing", queue=[])
+        with mock.patch.dict(os.environ, {"REPLAY_BWRAP": self.other}):
+            self.assert_ok(self.drive("probe", results, "--cases", self.cases, "--cap", "10"))
+            self.conf(default="ok", queue=["commit-source"])
+            self.assert_ok(self.run_cmd(runs="1", results=results))
+        self.assertEqual(read_json(os.path.join(self.attempt("r-A1", "s1-a1", results), "source-check.json"))
+                         ["attributed"], "owner")
+
+    def isolated(self, attempt, exp, label="A"):
+        d = os.path.join(self.r.tmp, "iso", "results", "r-A1", "baseline", "s1-a1")
+        os.makedirs(d, exist_ok=True)
+        write(os.path.join(d, "attempt.json"), json.dumps(attempt))
+        write(os.path.join(self.r.tmp, "iso", "results", "experiment.json"), json.dumps(exp))
+        return replay.replayscore.isolation_proved(d, label)
+
+    def test_isolation_of_an_attempt_needs_the_probes_wrapper_and_every_step_wrapped(self):
+        w = replay.replaysession.wrapper_identity(self.r.bwrap)
+        other = replay.replaysession.wrapper_identity(self.other)
+        steps = {"session": True, "git": True, "teardown": True}
+        exp = {"isolation_proved": {"A": True}, "probe_wrappers": {"A": w}, "wrapper": w}
+        self.assertTrue(self.isolated({"wrapped": True, "wrapper": w, "steps": steps}, exp))
+        self.assertFalse(self.isolated({"wrapped": True, "wrapper": other, "steps": steps}, exp))
+        self.assertFalse(self.isolated({"wrapped": True, "wrapper": None, "steps": steps}, exp))
+        self.assertFalse(self.isolated({"wrapped": True, "wrapper": w, "steps": dict(steps, teardown=False)}, exp))
+        self.assertFalse(self.isolated({"wrapped": True, "wrapper": w, "steps": {"git": True}}, exp))
+        self.assertFalse(self.isolated({"wrapped": False, "wrapper": w, "steps": steps}, exp))
+        self.assertFalse(self.isolated({"wrapped": True, "wrapper": w, "steps": steps},
+                                       dict(exp, isolation_proved={"A": False})))
+        self.assertFalse(self.isolated({"wrapped": True, "wrapper": w, "steps": steps}, exp, label="B"))
+
+
+class CopyRemoval(Base):
+    """Integration review, cycle 2, should-fix 2: removing a copy never raises out of an attempt, and the source
+    is compared whatever any step raised."""
+
+    def setUp(self):
+        super().setUp()
+        self.case("r-A1", priority=1)
+        self.case("r-A2", priority=2)
+        self.copies = os.path.join(self.r.copies, "2026-12-14-review")
+
+    def test_a_read_only_directory_left_in_the_copy_is_removed_and_the_driver_goes_on(self):
+        self.conf(queue=["ro-dir"])
+        out = self.assert_ok(self.run_cmd(runs="1"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A2-s1-a1"])
+        d = self.attempt("r-A1", "s1-a1")
+        self.assertIs(read_json(os.path.join(d, "source-check.json"))["same"], True)
+        self.assertTrue(self.metrics("r-A1", "s1-a1")["valid"])
+        self.assertEqual(os.listdir(self.copies), [])
+        self.assertNotIn("copy_left", self.attempt_json("r-A1", "s1-a1"))
+        self.assertNotIn("Traceback", out)
+
+    def test_a_read_only_directory_and_an_edited_source_unwrapped_is_held(self):
+        self.conf(queue=["ro-dir-edit-source"])
+        rc, out = self.run_cmd("--no-wrap", runs="1")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.sessions()), 1)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertIn("held", m)
+        self.assertIs(read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))["same"], False)
+        self.assertEqual(os.listdir(self.copies), [])
+        self.assertIn("the source of r-A1 changed", out)
+
+    def failing_removal(self):
+        real = replay.abdriver.remove_tree
+
+        def remove_tree(path):
+            if os.path.dirname(os.path.abspath(path)) == self.copies:
+                raise PermissionError(13, "Permission denied", path)
+            return real(path)
+        return mock.patch.object(replay.abdriver, "remove_tree", side_effect=remove_tree)
+
+    def test_a_copy_that_cannot_be_removed_is_left_recorded_and_the_source_still_compared(self):
+        self.conf(queue=["ro-dir-edit-source"])
+        with self.failing_removal():
+            rc, out = self.run_cmd("--no-wrap", runs="1")
+        self.assertEqual(rc, 1, out)
+        copy = os.path.join(self.copies, "r-A1-s1-a1")
+        left = self.attempt_json("r-A1", "s1-a1")["copy_left"]
+        self.assertEqual(left["path"], copy)
+        self.assertIn("Permission denied", left["error"])
+        self.assertEqual(len([ln for ln in out.splitlines() if ln.startswith("  the copy is left at %s" % copy)]), 1)
+        self.assertTrue(os.path.isdir(copy))
+        self.assertEqual(self.metrics("r-A1", "s1-a1")["invalid_reason"], "source-changed")
+        self.assertIs(read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))["same"], False)
+        self.assertIn("the source of r-A1 changed", out)
+
+    def test_a_copy_left_with_the_source_unchanged_does_not_stop_the_driver(self):
+        self.conf(queue=["ro-dir"])
+        with self.failing_removal():
+            out = self.assert_ok(self.run_cmd("--max-runs", "2", runs="1"))
+        self.assertEqual([s["copy"] for s in self.sessions()], ["r-A1-s1-a1", "r-A2-s1-a1"])
+        self.assertIn("copy_left", self.attempt_json("r-A1", "s1-a1"))
+        self.assertIs(read_json(os.path.join(self.attempt("r-A1", "s1-a1"), "source-check.json"))["same"], True)
+        self.assertIn("the copy is left at", out)
+        for name in os.listdir(self.copies):  # what the test left: made removable for the cleanup
+            replay._make_writable(os.path.join(self.copies, name))
+
+    def test_a_teardown_that_raises_still_gets_the_source_compared(self):
+        self.conf(queue=["commit-source"])
+        with mock.patch.object(replay.replaycase, "run_teardown", side_effect=RuntimeError("teardown broke")):
+            rc, out = self.run_cmd(runs="1")
+        self.assertEqual(rc, 1, out)
+        m = self.metrics("r-A1", "s1-a1")
+        self.assertEqual(m["invalid_reason"], "source-changed")
+        self.assertEqual(m["held"]["invalid_reason"], "scoring-error")
+        self.assertIn("teardown broke", m["scoring_error"])
+        self.assertEqual(os.listdir(self.copies), [])
+        self.assertIn("teardown could not complete", out)
 
 
 class DryRun(Base):
@@ -1186,7 +1514,7 @@ class Probe(Base):
         self.case("r-A1", sandbox={"mode": "off", "reason": "the suite needs it", "allowed_domains": [],
                                    "excluded_commands": []})
         self.case("r-A2")
-        self.conf(default="probe-denied")
+        self.conf(default="probe-missing")
 
     def probe(self, cap="10"):
         return self.drive("probe", self.results, "--cases", self.cases, "--cap", cap)
@@ -1212,7 +1540,48 @@ class Probe(Base):
         self.assertEqual(sorted(os.listdir(self.r.copies)), ["2026-12-14-review"])
         self.assertEqual(os.listdir(os.path.join(self.r.copies, "2026-12-14-review")), [])
 
+    def test_a_wrapped_probe_has_no_deny_rule_for_the_probed_locations_and_no_sandbox(self):
+        # integration review, cycle 2, should-fix 3: both reads are executed, so only the wrapper can fail them
+        ssh = os.path.join(self.r.home, ".ssh")
+        write(os.path.join(ssh, "config"), "Host example.invalid\n")
+        out = self.assert_ok(self.probe())
+        self.assertIn("isolation proved for A with %s" % self.r.bwrap, out)
+        rec = read_json(os.path.join(self.results, "probe", "A", "probe.json"))
+        self.assertEqual(rec["wrapper"], replay.replaysession.wrapper_identity(self.r.bwrap))
+        call = bwrap_calls(self.r)[0]
+        argv = call[call.index("--") + 1:]
+        passed = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(passed, read_json(os.path.join(self.results, "probe", "A", "settings.json")))
+        self.assertNotIn("sandbox", passed)
+        rules = passed["permissions"]["deny"]
+        self.assertTrue(rec["files"])
+        # a rule is Read(//<location>/**) or Edit(...): its location, absolute
+        ruled = [r[r.index("(") + 2:-1].rsplit("/**", 1)[0] for r in rules]
+        for f in rec["files"]:
+            self.assertFalse([loc for loc in ruled if f.startswith(loc + "/")], f)
+        self.assertIn("Read(/%s/**)" % ssh, rules)  # a credential location is never probed: it keeps its rules
+        # unwrapped, the probe keeps the case's rules
+        self.conf(default="probe-denied")
+        self.assert_ok(self.drive("probe", self.results, "--cases", self.cases, "--cap", "10", "--no-wrap"))
+        rules = read_json(os.path.join(self.results, "probe", "A", "settings.json"))["permissions"]["deny"]
+        self.assertIn("Read(/%s/**)" % self.src.path, rules)
+
+    def test_a_wrapped_probe_whose_reads_were_permission_denials_fails(self):
+        self.conf(default="probe-denials")
+        rc, out = self.probe()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("probe: A (r-A2) FAILED inside the wrapper", out)
+        self.assertIn("was never executed (a permission denial)", out)
+        self.assertIs(read_json(os.path.join(self.results, "probe", "A", "probe.json"))["passed"], False)
+
+    def test_a_wrapped_probe_whose_reads_were_refused_by_a_rule_fails(self):
+        self.conf(default="probe-denied")  # failed, but not as the wrapper fails them
+        rc, out = self.probe()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("without the wrapper's \"No such file\" wording", out)
+
     def test_no_wrap_proves_the_case_mode_and_not_isolation(self):
+        self.conf(default="probe-denied")
         rc, out = self.drive("probe", self.results, "--cases", self.cases, "--cap", "10", "--no-wrap")
         self.assertEqual(rc, 0, out)
         self.assertIn("probe: A (r-A2) passed; mode proved: strict", out)

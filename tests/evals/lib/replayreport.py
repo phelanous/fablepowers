@@ -20,8 +20,9 @@ judging failed counting its item as unjudged. Spend is every attempt's
 recorded cost_usd, superseded and invalid ones included, an attempt with no
 recorded cost charged at the worst case of one run (run cap plus three judge
 calls of $0.30). The footer also counts the attempts held because their source
-changed that await a ruling, and those an `owner` ruling restored (superseded
-ones included in both); a restored attempt is otherwise counted as any valid run.
+changed that await a ruling, and those an `owner` ruling restored (made valid
+again; superseded ones included in both); a restored attempt is otherwise
+counted as any valid run.
 It counts too the attempts whose source-check.json attributes a source
 difference to the owner (a wrapped run of a label whose isolation was proved:
 such a run stands), and the settings line shows `wrap` (on, off, or `-` when
@@ -180,8 +181,8 @@ def report(results_dir, out):
                 ruling = met.get("ruling")
                 if not isinstance(ruling, dict):
                     awaiting += 1
-                elif ruling.get("source_change") == "owner":
-                    restored += 1
+                elif ruling.get("source_change") == "owner" and met.get("valid") is True:
+                    restored += 1  # an owner ruling that left the attempt invalid (scoring-error) restored nothing
             if att.get("superseded"):
                 superseded += 1
                 continue

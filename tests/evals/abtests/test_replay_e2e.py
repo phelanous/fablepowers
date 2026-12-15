@@ -536,6 +536,16 @@ class Readme(unittest.TestCase):
         self.assertIn("docs/specs/2026-12-14-real-project-replay.md", body)
         self.assertIn("tests/evals/replay-sample/build.py", body)
 
+    def test_the_probe_overview_says_what_a_wrapped_probe_asks_for(self):
+        # integration review c3, L5: the probe item's first sentence says a wrapped probe asks for the cat of at
+        # most three files, not of every one
+        body = " ".join(self.section().split())
+        item = body.split("- `run-replay.sh probe` ", 1)[1]
+        overview = item.split(". By default", 1)[0]
+        self.assertNotIn("once with the `Read` tool and once with `cat`", overview)
+        self.assertIn("with the `Read` tool, and with `cat` too: wrapped (the default), the `cat` of at most three "
+                      "of them; with `--no-wrap`, of every one", overview)
+
 
 # --- the real roots (last) -------------------------------------------------------------------------------------
 

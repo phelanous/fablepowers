@@ -1373,13 +1373,18 @@ def cmd_probe(args):
                             **counts, time=now()))
             if ok:
                 if wrap:
+                    if counts["shell_reads_executed"]:
+                        shell = ("shell reads: %d executed, each failing as \"%s\", %d refused by the permission "
+                                 "layer" % (counts["shell_reads_executed"], replaysession.NO_SUCH_FILE,
+                                            counts["shell_reads_refused"]))
+                    else:
+                        shell = ("shell reads: none executed, %d refused by the permission layer"
+                                 % counts["shell_reads_refused"])
                     proved = ("the wrapper: with no deny rule for the probed locations and the sandbox off, the "
                               "file-tool read of every named file was executed and failed as \"%s\" (%d executed; "
-                              "shell reads: %d executed, each failing as \"%s\", %d refused by the permission "
-                              "layer); isolation proved for %s with %s"
-                              % (replaysession.FILE_DOES_NOT_EXIST, counts["file_reads_executed"],
-                                 counts["shell_reads_executed"], replaysession.NO_SUCH_FILE,
-                                 counts["shell_reads_refused"], case.label, wrapper["path"] if wrapper else "-"))
+                              "%s); isolation proved for %s with %s"
+                              % (replaysession.FILE_DOES_NOT_EXIST, counts["file_reads_executed"], shell,
+                                 case.label, wrapper["path"] if wrapper else "-"))
                 else:
                     proved = ("strict: every file-tool and shell read was denied" if mode == "strict"
                               else "off: every file-tool read was denied (the shell is not sandboxed)")

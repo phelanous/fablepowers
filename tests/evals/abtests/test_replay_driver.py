@@ -2207,6 +2207,26 @@ class Probe(Base):
         self.assertEqual((rec["file_reads_executed"], rec["shell_reads_executed"], rec["shell_reads_refused"]),
                          (len(rec["files"]), len(rec["files"]), 0))
 
+    def test_the_proved_line_names_the_shell_wording_only_when_a_shell_read_was_executed(self):
+        # integration review c3, L1: with no shell read executed, the line says so and how many were refused
+        self.conf(default="probe-observed")
+        out = self.assert_ok(self.probe())
+        line = [ln for ln in out.splitlines() if ln.startswith("probe: A (r-A2) passed")][0]
+        self.assertIn("shell reads: none executed, 3 refused by the permission layer", line)
+        self.assertNotIn("No such file", line)
+        self.assertNotIn("each failing", line)
+        detail = read_json(os.path.join(self.results, "probe", "A", "probe.json"))["detail"]
+        self.assertIn("no shell read was executed (3 refused by the permission layer)", detail)
+        self.assertNotIn("No such file", detail)
+        # executed and failing as "No such file", the line names the wording and the count
+        self.conf(default="probe-missing")
+        out = self.assert_ok(self.probe())
+        line = [ln for ln in out.splitlines() if ln.startswith("probe: A (r-A2) passed")][0]
+        self.assertIn("shell reads: 3 executed, each failing as \"No such file\", 0 refused by the permission layer",
+                      line)
+        detail = read_json(os.path.join(self.results, "probe", "A", "probe.json"))["detail"]
+        self.assertIn("every executed shell read as \"No such file\"", detail)
+
     def test_a_wrapped_probe_has_no_deny_rule_for_the_probed_locations_and_no_sandbox(self):
         # integration review, cycle 2, should-fix 3: both reads are executed, so only the wrapper can fail them
         ssh = os.path.join(self.r.home, ".ssh")

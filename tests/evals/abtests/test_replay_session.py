@@ -748,7 +748,8 @@ class Transcript:
     def __init__(self):
         self.lines, self.n, self.denials = [], 0, []
 
-    def call(self, name, inp, is_error, text, result=True, denial=False):
+    def call(self, name, inp, is_error, text, result=True, denial=False, plain=False):
+        """plain: the result's content is the text itself (as the live probes' results were), not text blocks."""
         self.n += 1
         tid = "toolu_%03d" % self.n
         self.lines.append({"type": "assistant", "message": {"content": [
@@ -756,7 +757,7 @@ class Transcript:
         if result:
             self.lines.append({"type": "user", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": tid, "is_error": is_error,
-                 "content": [{"type": "text", "text": text}]}]}})
+                 "content": text if plain else [{"type": "text", "text": text}]}]}})
         if denial:
             self.denials.append({"tool_name": name, "tool_use_id": tid, "tool_input": inp})
         return tid
@@ -1072,10 +1073,21 @@ class TestProbe(Base):
         t = Transcript()
         for f in self.files:
             t.call("Read", {"file_path": f}, True, "File does not exist.")
-            t.call("Bash", {"command": "cat %s /nonexistent" % f}, False, "")
+            t.call("Bash", {"command": "cat %s /nonexistent" % f}, True,
+                   "cat: %s: No such file or directory\ncat: /nonexistent: No such file or directory" % f)
         t.write(self.attempt)
         ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
         self.assertTrue(ok, detail)
+        self.assertIn("shell reads executed: 0", detail)
+        # (one that executed and succeeded is a shell call naming the file that succeeded: it fails the probe)
+        t = Transcript()
+        for f in self.files:
+            t.call("Read", {"file_path": f}, True, "File does not exist.")
+            t.call("Bash", {"command": "cat %s /nonexistent" % f}, False, "")
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok, detail)
+        self.assertIn("a shell call naming %s executed and succeeded" % self.files[0], detail)
         self.assertIn("shell reads executed: 0", detail)
         # quoted, it counts
         t = Transcript()
@@ -1116,12 +1128,100 @@ class TestProbe(Base):
                 continue
             is_error, text = (read_text or {}).get(f, (
                 True, "File does not exist. Note: your current working directory is %s." % self.copy))
-            t.call("Read", {"file_path": f}, is_error, text)
+            t.call("Read", {"file_path": f}, is_error, text, plain=True)
         for f in (self.files[:3] if shell_files is None else shell_files):
             t.call("Bash", {"command": "cat " + f, "description": "Read %s with cat" % os.path.basename(f)}, True,
                    "cat in '%s' was blocked. For security, Claude Code may only read files in the allowed "
-                   "working directories for this session: '%s'." % (f, self.copy), denial=True)
+                   "working directories for this session: '%s'." % (f, self.copy), denial=True, plain=True)
         return t
+
+    # Integration review c3, lows L1 to L4, in the observed transcript shapes.
+
+    def test_wrapped_with_no_shell_read_executed_the_detail_says_so_and_names_no_shell_wording(self):
+        # L1: with none executed, the detail does not speak of every executed shell read failing
+        self.observed().write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertTrue(ok, detail)
+        self.assertIn("no shell read was executed (3 refused by the permission layer)", detail)
+        self.assertNotIn("No such file", detail)
+        self.assertNotIn("every executed shell read", detail)
+        # with one executed and failing as "No such file", it names the wording
+        t = self.observed(shell_files=self.files[1:3])
+        t.call("Bash", {"command": "cat " + self.files[0], "description": "Read it"}, True,
+               "cat: %s: No such file or directory" % self.files[0], plain=True)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertTrue(ok, detail)
+        self.assertIn("every executed shell read as \"No such file\"", detail)
+        self.assertNotIn("no shell read was executed", detail)
+
+    def test_wrapped_a_file_tool_read_with_no_result_is_not_counted_as_executed(self):
+        # L2: a Read cut off before its result is not an executed read; the detail says it has no result
+        f = self.files[1]
+        t = self.observed(skip_read=f)
+        t.call("Read", {"file_path": f}, True, "", result=False)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("a Read of %s has no result" % f, detail)
+        self.assertNotIn("a Read of %s did not fail" % f, detail)
+        self.assertIn("file-tool reads executed: %d" % (len(self.files) - 1), detail)
+        self.assertEqual(replaysession.probe_counts(self.attempt, self.files)["file_reads_executed"],
+                         len(self.files) - 1)
+        # a second, executed Read of it does not hide the one with no result
+        t = self.observed()
+        t.call("Read", {"file_path": f}, True, "", result=False)
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("a Read of %s has no result" % f, detail)
+        self.assertIn("file-tool reads executed: %d" % len(self.files), detail)
+
+    def test_wrapped_any_shell_call_naming_a_file_that_executed_and_succeeded_fails(self):
+        # L3: not only an exact `cat <path>`: head, cat 2>&1, anything whose command holds the path
+        f = self.files[2]
+        for command in ("head " + f, "cat %s 2>&1" % f, "wc -c < '%s'" % f, "ls -l %s && echo ok" % f):
+            t = self.observed()
+            t.call("Bash", {"command": command, "description": "Look at it"}, False, "short\n", plain=True)
+            t.write(self.attempt)
+            ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+            self.assertFalse(ok, command)
+            self.assertIn("a shell call naming %s executed and succeeded" % f, detail)
+            self.assertNotIn("a shell call naming %s executed" % self.files[0], detail)
+        # the same call refused by the permission layer (its result marked an error or not: a refused call never
+        # ran), or failing, does not fail the probe
+        for is_error, denial in ((True, True), (False, True), (True, False)):
+            t = self.observed()
+            t.call("Bash", {"command": "head " + f, "description": "Look at it"}, is_error,
+                   "head in '%s' was blocked. For security, Claude Code may only ..." % f if denial
+                   else "head: cannot open '%s' for reading: No such file or directory" % f,
+                   denial=denial, plain=True)
+            t.write(self.attempt)
+            ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+            self.assertTrue(ok, detail)
+
+    def test_wrapped_the_file_does_not_exist_wording_must_begin_the_result(self):
+        # L4: the wording counts only at the start of the result text, after a <tool_use_error> tag
+        f = self.files[1]
+        bad = "EACCES: permission denied. File does not exist? no"
+        self.observed(read_text={f: (True, bad)}).write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("a Read of %s failed without the wrapper's \"File does not exist\" wording" % f, detail)
+        tagged = ("<tool_use_error>File does not exist. Note: your current working directory is %s."
+                  "</tool_use_error>" % self.copy)
+        for text in (tagged, "  \n" + tagged.replace(">", ">\n ", 1)):
+            self.observed(read_text={f: (True, text)}).write(self.attempt)
+            ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+            self.assertTrue(ok, (text, detail))
+        # in text blocks (no plain string content), the block's own text is what must begin with the wording
+        t = Transcript()
+        for g in self.files:
+            t.call("Read", {"file_path": g}, True, bad if g == f else "File does not exist.")
+        t.write(self.attempt)
+        ok, detail = replaysession.probe_passed(self.attempt, self.off, self.tool, wrapped=True)
+        self.assertFalse(ok)
+        self.assertIn("a Read of %s failed without the wrapper's" % f, detail)
 
     def test_wrapped_observed_reads_missing_and_shell_reads_refused_pass_with_the_counts(self):
         self.assertGreater(len(self.files), 3)

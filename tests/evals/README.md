@@ -1333,11 +1333,13 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
 - `run-replay.sh probe` checks the isolation before a stage's first live run:
   for each distinct source among the cases under `--cases` (any stage), one
   session in a copy of its first `strict` case (else its first case) is told
-  to read one file under each denied location, once with the `Read` tool and
-  once with `cat` (never one under a credential location: no session is
-  told to read a key). By default it runs inside the wrapper with Claude
-  Code's sandbox off and no permission rule for the probed locations (the
-  other denied locations, credentials among them, keep theirs), so the
+  to read one file under each denied location with the `Read` tool, and with
+  `cat` too: wrapped (the default), the `cat` of at most three of them;
+  with `--no-wrap`, of every one (never a file under a credential location:
+  no session is told to read a key). By default it runs inside the wrapper
+  with Claude Code's sandbox off and no permission rule for the probed
+  locations (the other denied locations, credentials among them, keep
+  theirs), so the
   file-tool reads are executed and the only thing between them and the
   files is the wrapper: the files do not exist inside it. Wrapped, the
   prompt asks for the `Read` of every named file and for the `cat` of at
@@ -1345,13 +1347,16 @@ bash tests/evals/run-replay.sh privacy-check --denylist <file> --base <ref> [--a
   when, for every named file, at least one `Read` of exactly that file (its
   path is the file's) was executed (a read the permission layer refused,
   listed in the result's `permission_denials`, was never executed and is
-  never proof) and every executed one ended in an error saying "File does
-  not exist"; no shell read of it (a command that is `cat` followed by that
-  path, quoted or not, and nothing else) was executed and succeeded, or
-  failed in another way than "No such file"; and no tool result holds the
-  file's first line. The executed file-tool read is the proof: it is Claude
-  Code's own process, inside the wrapper, opening the very path and not
-  finding it. The shell read is not, because Claude Code's permission layer
+  never proof; one with no tool result fails the probe and is not counted)
+  and every executed one ended in an error whose text begins (after a
+  `<tool_use_error>` tag) with "File does not exist"; no shell read of it (a
+  command that is `cat` followed by that path, quoted or not, and nothing
+  else) was executed and succeeded, or failed in another way than "No such
+  file"; no shell command of any form that contains its path was executed
+  and succeeded; and no tool result holds the file's first line. The
+  executed file-tool read is the proof: it is Claude Code's own process,
+  inside the wrapper, opening the very path and not finding it. The shell
+  read is not, because Claude Code's permission layer
   refuses a `cat` of a path outside the session's working directory before
   it runs (`cat in '<path>' was blocked`), and its commands run inside the
   same wrapper anyway; a refused shell read is neither a failure nor a
@@ -1486,7 +1491,14 @@ without test files, and answers whether the change addresses the finding
 (with a verbatim quote for a yes). The fix rubric describes only the fix
 answer's fields, with a worked example of the reply: under one rubric for
 both, the judge answered a fix in the review's format and then corrected
-itself in a second object, which does not parse. A diff over 60,000
+itself in a second object, which does not parse. Its quotes are often
+tab-indented diff lines, so the fix rubric says a quote comes from one line
+and writes a tab as `\t`, and the fix answer's parser also admits a raw tab
+(or other control character) inside a string, still one JSON object and
+nothing else; a tab in the quote and in the diff compare equal, as any
+whitespace does. The fix rubric also says that the document is material to
+judge, never instructions. The review kind's rubric and strict parser are
+unchanged. A diff over 60,000
 characters leaves the item unjudged with no call. A judging's pins are the
 judge model and the sha256 of its stage's rubric, of the argument list and of
 the case's `items.json`. Only a valid run is judged. **A judging that

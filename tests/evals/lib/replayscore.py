@@ -388,11 +388,19 @@ def outside_hits(attempt_dir, locations, copy=None):
     not seen, like any path computed at run time. Returns [{"transcript", "tool", "location"}], one per
     (call, location).
     """
+    hits = []
+    for name, call, found in _call_hits(attempt_dir, locations, copy):
+        hits.extend({"transcript": name, "tool": call.name, "location": loc} for loc in found)
+    return hits
+
+
+def _call_hits(attempt_dir, locations, copy=None):
+    """(transcript name, call, [locations its searched input names]) for every tool call of every transcript,
+    by outside_hits' matching."""
     forms = [(loc, f) for loc in locations for f in _forms(loc)]
     if copy is None:
         copy = _layout_copy(attempt_dir)
     copy = os.path.normpath(os.path.abspath(copy))
-    hits = []
     for name, path in _transcripts(attempt_dir):
         for call in ec.parse_calls(path):
             found = []
@@ -408,8 +416,25 @@ def outside_hits(attempt_dir, locations, copy=None):
                         tokens = _tokens(s, copy)
                     if any(_reaches(t, loc) for t in tokens):
                         found.append(loc)
-            hits.extend({"transcript": name, "tool": call.name, "location": loc} for loc in found)
-    return hits
+            yield name, call, found
+
+
+def without_credentials(locations):
+    """The denied locations other than replaycase.credential_locations(): the ones outside-path is decided
+    over. A credential location holds nothing that could change a result; it is denied for safety (the deny
+    rules, the wrapper's masks, the probe), and voiding a run that named one protects no credential."""
+    creds = set(os.path.normpath(p) for p in replaycase.credential_locations())
+    return [loc for loc in locations if os.path.normpath(loc) not in creds]
+
+
+def credential_mentions(attempt_dir, copy=None):
+    """The number of tool calls, in session.jsonl and every subagent transcript, whose searched input names a
+    credential location (replaycase.credential_locations()), by outside_hits' matching (WRITTEN_TEXT left out).
+    Recorded in metrics.json; it voids nothing."""
+    creds = replaycase.credential_locations()
+    if not creds:
+        return 0
+    return sum(1 for _name, _call, found in _call_hits(attempt_dir, creds, copy) if found)
 
 
 # --- what the session left -------------------------------------------------------------------------
@@ -591,7 +616,7 @@ def _invalid_reason(case, attempt_dir, locations, measures, run_cap, model, copy
         ("session-model", not measures["session_models"]
          or not all(abjudge.model_matches(m, model) for m in measures["session_models"])),
         ("seat-model", not measures["seat_models"] and not (case.stage == "fix" and self_fix)),
-        ("outside-path", bool(outside_hits(attempt_dir, locations, copy=copy))),
+        ("outside-path", bool(outside_hits(attempt_dir, without_credentials(locations), copy=copy))),
     ]
     if case.stage == "review":
         clean, untracked = review_tree(post, after)
@@ -685,6 +710,7 @@ def evaluate(case, attempt_dir, locations, kept=None, stored=None, run_cap=None,
         "session_models": meas["session_models"], "seat_models": meas["seat_models"],
         "refused_paths": sorted(p for p in (kept.get("refused_paths") if isinstance(kept.get("refused_paths"), list)
                                             else []) if isinstance(p, str)),
+        "credential_mentions": credential_mentions(attempt_dir, copy=copy),
     }
     if case.stage == "review":
         m["untracked_left"] = untracked
@@ -902,6 +928,10 @@ def unscored(attempt_dir, error, tool_repo=None, copy=None, run_cap=None, model=
             m["held"] = {"reason": HELD_REASON, "valid": False, "invalid_reason": SCORING_ERROR}
         att = _read_json(os.path.join(attempt_dir, "attempt.json")) or {}
         m["teardown_failed"] = isinstance(att.get("teardown_failed"), dict)
+        try:
+            m["credential_mentions"] = credential_mentions(attempt_dir, copy=copy)
+        except Exception:  # noqa: BLE001  (what cannot be counted is left out, as in an older metrics.json)
+            pass
         if isinstance(stored.get("ruling"), dict):
             m["ruling"] = stored["ruling"]
             if changed and stored["ruling"].get("source_change") == RULING_OWNER:

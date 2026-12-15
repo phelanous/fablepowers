@@ -31,6 +31,9 @@ experiment.json predates the wrapper). An attempt whose attempt.json is not `fin
 ruling (a crash or a signal ended the driver before its last source comparison; `run` refuses to go on
 from it) is left out of every count, superseded or not, its cost alone counting in spend, and is counted
 in a footer line of its own, "Attempts never finished, awaiting a ruling".
+The footer counts too the attempts, not superseded, whose metrics.json records credential_mentions above
+0 (tool calls that named a credential location: recorded, not voided); a metrics.json that predates the
+field counts as 0.
 
 privacy_check(denylist, base, also, repo, out) matches every term of the
 denylist (each non-empty line not starting with `#`, a literal string,
@@ -164,6 +167,7 @@ def report(results_dir, out):
     out.write(_settings_line(exp))
     superseded = 0
     awaiting = restored = attributed = torn = 0
+    credential = 0
     invalid = {}
     judge_failed = 0
     unscored = 0
@@ -198,6 +202,9 @@ def report(results_dir, out):
             if att.get("superseded"):
                 superseded += 1
                 continue
+            mentions = met.get("credential_mentions") if met else None
+            if isinstance(mentions, int) and not isinstance(mentions, bool) and mentions > 0:
+                credential += 1  # an older metrics.json, without the field, counts as 0
             if met is None:
                 unscored += 1
                 continue
@@ -276,6 +283,7 @@ def report(results_dir, out):
     if unscored:
         out.write("Attempts with no metrics: %d\n" % unscored)
     out.write("Runs whose judging failed: %d\n" % judge_failed)
+    out.write("Attempts whose tool calls named a credential location (recorded, not voided): %d\n" % credential)
     out.write("Held attempts awaiting a ruling (source changed): %d\n" % awaiting)
     out.write("Attempts restored by an owner ruling: %d\n" % restored)
     out.write("Runs with a source difference attributed to the owner (wrapped, isolation proved): %d\n"

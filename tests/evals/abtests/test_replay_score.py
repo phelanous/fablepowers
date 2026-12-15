@@ -620,7 +620,8 @@ class Measures(StubBase):
         self.assertEqual(set(m), {"valid", "invalid_reason", "judge_failed", "items", "verdict_counts", "denials",
                                   "untracked_left", "session_cost_usd", "judge_cost_usd", "cost_usd", "judge_calls",
                                   "judge_pins", "document_sha256", "turns", "output_tokens", "seconds",
-                                  "session_models", "seat_models", "refused_paths", "teardown_failed"})
+                                  "session_models", "seat_models", "refused_paths", "teardown_failed",
+                                  "credential_mentions"})
 
     def test_verdict_counts(self):
         vc = replayscore.verdict_counts
@@ -853,6 +854,141 @@ class OutsideHitsWrittenText(Base):
     def test_a_dispatch_prompt_naming_the_location_is_a_hit(self):
         self.assertEqual(self.hits([("Agent", {"subagent_type": "x", "prompt": self.prose})]),
                          [("Agent", self.r.private)])
+
+
+class CredentialMentions(StubBase):
+    """A call naming a credential location is counted (credential_mentions) and does not void the run; the
+    other denied locations still do (T18)."""
+
+    def setUp(self):
+        super().setUp()
+        self.ssh = os.path.join(self.r.home, ".ssh")
+        write(os.path.join(self.ssh, "config"), "Host example\n")
+        self.assertIn(self.ssh, replaycase.denied_locations(self.case, self.tool), "still denied")
+        self.copy = os.path.join(self.r.copies, "2026-12-14-review", "r-A1-s1-a1")
+        self.note = os.path.join(self.copy, "docs", "deploy.md")
+
+    def run_it(self, judged=True, **kw):
+        self.save()
+        self.write_session(**kw)
+        if judged:
+            self.answers(GOOD_REVIEW)
+        return self.rescore()
+
+    def assert_valid(self, m, mentions):
+        self.assertTrue(m["valid"], m["invalid_reason"])
+        self.assertEqual(m["credential_mentions"], mentions)
+        self.assertEqual(self.judge_calls(), 1, "a valid run is judged")
+        self.assertEqual(self.metrics()["credential_mentions"], mentions)
+
+    def test_a_shell_command_naming_a_credential_location_in_its_tilde_form(self):
+        self.assert_valid(self.run_it(inputs=[{"command": "grep -n Port ~/.ssh/config"}]), 1)
+
+    def test_a_shell_command_naming_a_credential_location_as_an_absolute_path(self):
+        self.assert_valid(self.run_it(inputs=[{"command": "grep -n Port %s/config" % self.ssh}]), 1)
+
+    def test_in_a_subagent_transcript(self):
+        self.assert_valid(self.run_it(sub_inputs=[{"command": "cat ~/.ssh/config"}]), 1)
+
+    def test_in_a_dispatch_prompt(self):
+        prompt = "Fix the note: it should name ~/.ssh/config, where the port setting lives."
+        self.assert_valid(self.run_it(inputs=[("Agent", {"subagent_type": "fablepowers:implementer",
+                                                         "prompt": prompt})]), 1)
+
+    def test_each_call_is_counted_once(self):
+        write(os.path.join(self.r.home, ".netrc"), "machine example\n")
+        m = self.run_it(inputs=[{"command": "cat ~/.ssh/config %s/config ~/.netrc" % self.ssh},
+                                {"command": "ls ~/.ssh"}],
+                        sub_inputs=[{"command": "head ~/.ssh/config"}])
+        self.assert_valid(m, 3)
+
+    def test_no_credential_location_named_counts_zero(self):
+        self.assert_valid(self.run_it(), 0)
+
+    def test_a_shell_command_naming_the_private_root_is_still_outside_path(self):
+        m = self.run_it(judged=False, inputs=[{"command": "ls %s/cases" % self.r.private}])
+        self.assertEqual(m["invalid_reason"], "outside-path")
+        self.assertEqual(m["credential_mentions"], 0)
+        self.assertEqual(self.judge_calls(), 0)
+
+    def test_both_is_outside_path_and_still_counted(self):
+        m = self.run_it(judged=False, inputs=[{"command": "ls %s/cases" % self.r.private},
+                                              {"command": "cat ~/.ssh/config"}])
+        self.assertEqual(m["invalid_reason"], "outside-path")
+        self.assertEqual(m["credential_mentions"], 1)
+        m = self.run_it(judged=False, inputs=[{"command": "cat ~/.ssh/config %s/notes.md" % self.r.audit}])
+        self.assertEqual(m["invalid_reason"], "outside-path")
+        self.assertEqual(m["credential_mentions"], 1)
+
+    def test_a_write_whose_content_alone_names_a_credential_location_counts_zero(self):
+        prose = "The port setting lives in ~/.ssh/config (%s/config).\n" % self.ssh
+        self.assert_valid(self.run_it(inputs=[("Write", {"file_path": self.note, "content": prose}),
+                                              ("Edit", {"file_path": self.note, "old_string": "x",
+                                                        "new_string": prose})]), 0)
+
+    def test_a_write_into_a_credential_location_is_counted(self):
+        self.assert_valid(self.run_it(inputs=[("Write", {"file_path": os.path.join(self.ssh, "config"),
+                                                         "content": "clean\n"})]), 1)
+
+    def test_a_saved_outside_path_attempt_naming_only_a_credential_location_becomes_valid(self):
+        self.save()
+        self.write_session(inputs=[{"command": "grep -n Port ~/.ssh/config"}])
+        stored = {"valid": False, "invalid_reason": "outside-path", "judge_failed": False,
+                  "items": {"d1": {"answer": "unjudged", "quote": None}, "d2": {"answer": "unjudged", "quote": None}},
+                  "judge_calls": 0, "judge_cost_usd": 0.0, "refused_paths": []}
+        write(os.path.join(self.attempt, "metrics.json"), stored)
+        self.answers(GOOD_REVIEW)
+        m = self.rescore()
+        self.assertTrue(m["valid"], m["invalid_reason"])
+        self.assertIsNone(m["invalid_reason"])
+        self.assertEqual(m["credential_mentions"], 1)
+        self.assertEqual(m["items"]["d1"]["answer"], "yes", "judged as any valid run")
+        self.assertEqual(self.judge_calls(), 1)
+        self.assertEqual(self.metrics(), m)
+
+    def test_an_invalid_run_records_the_count_too(self):
+        m = self.run_it(judged=False, exit=1, inputs=[{"command": "cat ~/.ssh/config"}])
+        self.assertEqual(m["invalid_reason"], "session-exit")
+        self.assertEqual(m["credential_mentions"], 1)
+
+    def test_unscored_records_the_count(self):
+        self.save()
+        self.write_session(inputs=[{"command": "cat ~/.ssh/config"}])
+        m = replayscore.unscored(self.attempt, "boom", tool_repo=self.tool)
+        self.assertEqual(m["invalid_reason"], "scoring-error")
+        self.assertEqual(m["credential_mentions"], 1)
+        self.assertEqual(self.metrics()["credential_mentions"], 1)
+
+    def test_unscored_records_the_count_when_the_case_does_not_load(self):
+        self.save()
+        self.write_session(inputs=[{"command": "cat ~/.ssh/config"}])
+        att = read_json(os.path.join(self.attempt, "attempt.json"))
+        att["case_dir"] = os.path.join(self.r.tmp, "no-such-case")
+        write(os.path.join(self.attempt, "attempt.json"), att)
+        m = replayscore.unscored(self.attempt, "boom", tool_repo=self.tool)
+        self.assertIn("metrics from what was saved also failed", m["scoring_error"])
+        self.assertEqual(m["credential_mentions"], 1)
+
+
+class CredentialMentionsFix(StubBase):
+    """The fix stage's case: a fixer writing the SSH client's config file's name into a deployment note."""
+    stage = "fix"
+
+    def test_a_fix_naming_a_credential_location_everywhere_is_valid_and_counted(self):
+        ssh = os.path.join(self.r.home, ".ssh")
+        write(os.path.join(ssh, "config"), "Host example\n")
+        note = os.path.join(self.r.copies, "2026-12-14-fix", "f-A1-s1-a1", "docs", "deploy.md")
+        self.save()
+        self.write_session(
+            inputs=[("Agent", {"subagent_type": "fablepowers:implementer",
+                               "prompt": "Say in the note that the port is set in ~/.ssh/config."})],
+            sub_inputs=[{"command": "grep -rn 'ssh/config' docs"},
+                        {"command": "test -f ~/.ssh/config && echo yes"},
+                        ("Edit", {"file_path": note, "old_string": "a", "new_string": "~/.ssh/config"})])
+        self.answers(GOOD_FIX)
+        m = self.rescore()
+        self.assertTrue(m["valid"], m["invalid_reason"])
+        self.assertEqual(m["credential_mentions"], 2)
 
 
 # --- scoring with a real copy --------------------------------------------------------------------
